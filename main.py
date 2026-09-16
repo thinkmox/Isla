@@ -1,11 +1,14 @@
 """
 入口：读取 config.json，启动 AgentLoop + CLI channel
+用法：python main.py [config.json] | python main.py --once "文本" | python main.py veda-reset
 """
+import argparse
 import asyncio
 import logging
 import sys
 from pathlib import Path
 
+from bus.events import InboundMessage
 from bus.queue import MessageBus
 from agent.config import Config
 from agent.loop import AgentLoop
@@ -98,6 +101,29 @@ async def main(config_path: str = "config.json") -> None:
     )
 
 
+async def run_once(text: str, config_path: str = "config.json") -> None:
+    """一次性模式：处理一条输入、打印回复、退出（供自动验收）。"""
+    agent_loop, _bus = build_agent(config_path)
+    reply = await agent_loop.handle_message(InboundMessage(
+        channel="cli",
+        sender="user",
+        chat_id="default",
+        content=text,
+    ))
+    print(reply.text)
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="isla", description="Isla 虚拟人核心")
+    parser.add_argument(
+        "--once", metavar="TEXT", default=None,
+        help="一次性模式：处理一条输入、打印回复后退出",
+    )
+    parser.add_argument("config", nargs="?", default="config.json",
+                        help="配置文件路径（默认 config.json）")
+    return parser.parse_args(argv)
+
+
 if __name__ == "__main__":
     args = sys.argv[1:]
 
@@ -106,8 +132,12 @@ if __name__ == "__main__":
         run_veda_reset()
         sys.exit(0)
 
-    path = args[0] if args else "config.json"
-    if not Path(path).exists():
-        print(f"找不到配置文件 {path!r}，请先复制 config.example.json 为 config.json 并填写 API Key。")
+    ns = parse_args(args)
+    if not Path(ns.config).exists():
+        print(f"找不到配置文件 {ns.config!r}，请先复制 config.example.json 为 config.json 并填写 API Key。")
         sys.exit(1)
-    asyncio.run(main(path))
+
+    if ns.once is not None:
+        asyncio.run(run_once(ns.once, ns.config))
+    else:
+        asyncio.run(main(ns.config))

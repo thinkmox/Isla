@@ -55,7 +55,8 @@ class CLIChannel:
         print("再见！")
 
     async def _on_response(self, msg) -> None:
-        self._last_response = msg.content
+        # 适配器只消费结构化出站事件（agent.outbound.OutboundMessage），不读裸字符串
+        self._last_response = msg.text
         self._response_ready.set()
 
 
