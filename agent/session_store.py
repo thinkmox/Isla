@@ -1,0 +1,76 @@
+"""append-only 会话事件存储（sqlite3）。
+
+这是事件日志模型，不是聊天线程模型：一行即一条事件，
+seq 为渠道内单调递增序号，delivery_status 记录投递状态。
+只追加、不更新、不删除（E5 的投递状态机在此日志之上演化）。
+"""
+from __future__ import annotations
+
+import sqlite3
+from dataclasses import replace
+from datetime import datetime
+from pathlib import Path
+
+from agent.outbound import OutboundMessage
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    seq INTEGER,
+    channel TEXT,
+    role TEXT,
+    content TEXT,
+    delivery_status TEXT,
+    created_at TEXT
+)
+"""
+
+
+class SessionStore:
+    """单个 sqlite 库承载全部渠道的事件日志。"""
+
+    def __init__(self, db_path: str | Path | None = None) -> None:
+        # 默认 ./data/isla.db，可被 agent/config.py 的 db_path 配置覆盖
+        self.db_path = Path(db_path) if db_path else Path("./data/isla.db")
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(str(self.db_path))
+        self._conn.execute(_SCHEMA)
+        self._conn.commit()
+
+    def next_seq(self, channel: str) -> int:
+        """返回该渠道下一个可用序号（从 1 开始单调递增）。"""
+        row = self._conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE channel = ?",
+            (channel,),
+        ).fetchone()
+        return int(row[0])
+
+    def append_event(self, msg: OutboundMessage) -> OutboundMessage:
+        """追加一条事件，分配 seq，返回带 seq 的新 OutboundMessage。"""
+        seq = self.next_seq(msg.channel)
+        created_at = datetime.now().isoformat(timespec="milliseconds")
+        self._conn.execute(
+            "INSERT INTO events (seq, channel, role, content, delivery_status, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (seq, msg.channel, msg.role, msg.text, msg.delivery_status, created_at),
+        )
+        self._conn.commit()
+        return replace(msg, seq=seq)
+
+    def load_history(self, channel: str, limit: int = 100) -> list[OutboundMessage]:
+        """按 seq 升序返回该渠道最近 limit 条事件。"""
+        rows = self._conn.execute(
+            "SELECT seq, channel, role, content, delivery_status"
+            " FROM events WHERE channel = ? ORDER BY seq DESC LIMIT ?",
+            (channel, limit),
+        ).fetchall()
+        return [
+            OutboundMessage(
+                channel=row[1], role=row[2], text=row[3],
+                seq=row[0], delivery_status=row[4],
+            )
+            for row in reversed(rows)
+        ]
+
+    def close(self) -> None:
+        self._conn.close()

@@ -1,0 +1,20 @@
+"""出站接口的结构化消息模型。
+
+turn 的输出不是裸字符串，而是 OutboundMessage：适配器层只消费这种
+结构化事件（E1 预埋，为 E5 渠道分发语义锁界）。seq 由存储层分配，
+渠道内单调递增。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass
+class OutboundMessage:
+    """agent 对一轮输入的结构化输出事件。"""
+
+    channel: str                        # 目标渠道（如 "cli"）
+    role: str = "assistant"             # 事件角色（user / assistant / system）
+    text: str = ""                      # 完整文本内容
+    seq: int | None = None              # 渠道内序号，由 SessionStore 分配
+    delivery_status: str = "pending"    # 投递状态（E5 前只有 pending/delivered）

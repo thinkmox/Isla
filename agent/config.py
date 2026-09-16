@@ -26,6 +26,7 @@ class Config:
     max_tokens: int = 8192
     max_iterations: int = 10
     base_url: str | None = None     # 内置预设或显式指定
+    db_path: str = "./data/isla.db"  # 会话事件存储（sqlite）路径
 
     @classmethod
     def load(cls, path: str | Path = "config.json") -> Config:
@@ -46,6 +47,7 @@ class Config:
             max_tokens=data.get("max_tokens", 8192),
             max_iterations=data.get("max_iterations", 10),
             base_url=base_url,
+            db_path=data.get("db_path", "./data/isla.db"),
         )
 
 

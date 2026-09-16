@@ -10,6 +10,7 @@ from bus.queue import MessageBus
 from agent.config import Config
 from agent.loop import AgentLoop
 from agent.provider import LLMProvider
+from agent.session_store import SessionStore
 from agent.tools.registry import ToolRegistry
 from agent.tools.shell import ShellTool
 from agent.tools.web_fetch import WebFetchTool
@@ -41,6 +42,11 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
         max_iterations=config.max_iterations,
         max_tokens=config.max_tokens,
     )
+
+    # 装配会话事件存储（append-only，路径可由 config.db_path 覆盖）
+    store = SessionStore(config.db_path)
+    loop.session_store = store
+
     return loop, bus
 
 
