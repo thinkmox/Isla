@@ -45,11 +45,13 @@ class LLMProvider:
         tools: list[dict],
         model: str,
         max_tokens: int,
+        system: str | None = None,
     ) -> LLMResponse:
-        # 系统提示作为第一条消息
+        # system prompt：优先用调用方按组装块渲染的文本，否则退回构造时的固定提示
+        sys_text = self._system if system is None else system
         full_messages = (
-            [{"role": "system", "content": self._system}, *messages]
-            if self._system else messages
+            [{"role": "system", "content": sys_text}, *messages]
+            if sys_text else messages
         )
         kwargs: dict = dict(model=model, max_tokens=max_tokens, messages=full_messages)
         if tools:

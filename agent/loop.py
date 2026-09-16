@@ -1,9 +1,12 @@
+from __future__ import annotations
+
 import asyncio
 import json
 import logging
 
 from bus.events import InboundMessage, OutboundMessage
 from bus.queue import MessageBus
+from agent.prompting import PromptAssembler
 from agent.provider import LLMProvider
 from agent.tools.registry import ToolRegistry
 
@@ -25,6 +28,7 @@ class AgentLoop:
         model: str = "deepseek-chat",
         max_iterations: int = 10,
         max_tokens: int = 8192,
+        prompts: PromptAssembler | None = None,
     ) -> None:
         self.bus = bus
         self.provider = provider
@@ -32,6 +36,7 @@ class AgentLoop:
         self.model = model
         self.max_iterations = max_iterations
         self.max_tokens = max_tokens
+        self.prompts = prompts
         self._running = False
         self._history: dict[str, list[dict]] = {}  # session_key → OpenAI messages
 
@@ -63,7 +68,7 @@ class AgentLoop:
     async def _process(self, msg: InboundMessage) -> OutboundMessage:
         history = self._history.setdefault(msg.session_key, [])
         history.append({"role": "user", "content": msg.content})
-        reply = await self._run_agent_loop(history)
+        reply = await self._run_agent_loop(history, ctx={"channel": msg.channel})
         return OutboundMessage(
             channel=msg.channel,
             chat_id=msg.chat_id,
@@ -71,14 +76,18 @@ class AgentLoop:
             metadata=msg.metadata,
         )
 
-    async def _run_agent_loop(self, history: list[dict]) -> str:
+    async def _run_agent_loop(self, history: list[dict], ctx: dict | None = None) -> str:
         """迭代调用 LLM，直到无工具调用或达到上限"""
+        ctx = ctx or {}
+        # system prompt 由组装块按 priority 渲染；未装配块时退回 provider 默认
+        system = self.prompts.render_system(ctx) if self.prompts is not None else None
         for _ in range(self.max_iterations):
             response = await self.provider.chat(
                 messages=history,
                 tools=self.tools.get_schemas(),
                 model=self.model,
                 max_tokens=self.max_tokens,
+                system=system,
             )
 
             if response.tool_calls:

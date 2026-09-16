@@ -9,6 +9,7 @@ from pathlib import Path
 from bus.queue import MessageBus
 from agent.config import Config
 from agent.loop import AgentLoop
+from agent.prompting import PromptAssembler, behavior_rules_block, session_context_block, veda_slot_block
 from agent.provider import LLMProvider
 from agent.session_store import SessionStore
 from agent.tools.registry import ToolRegistry
@@ -31,8 +32,13 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
     provider = LLMProvider(
         api_key=config.api_key,
         base_url=config.base_url,
-        system_prompt=config.system_prompt,
     )
+
+    # system prompt 组装块：按 priority 升序拼接（veda 空位在 s1-veda 接入内容）
+    prompts = PromptAssembler()
+    prompts.add(veda_slot_block())                          # priority 10：人格（最高）
+    prompts.add(behavior_rules_block(config.system_prompt)) # priority 100：行为规范
+    prompts.add(session_context_block())                    # priority 200：渠道与时间
 
     loop = AgentLoop(
         bus=bus,
@@ -41,6 +47,7 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
         model=config.model,
         max_iterations=config.max_iterations,
         max_tokens=config.max_tokens,
+        prompts=prompts,
     )
 
     # 装配会话事件存储（append-only，路径可由 config.db_path 覆盖）
