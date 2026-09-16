@@ -5,3 +5,7 @@ venv/
 logs/
 data/
 *.sqlite3
+*.db
+automation/night_log.md
+automation/failures.md
+automation/prompt.txt
