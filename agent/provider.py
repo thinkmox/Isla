@@ -1,12 +1,18 @@
 """
-LLM Provider — OpenAI 兼容格式
+LLM Provider — OpenAI 兼容格式（流式）
 支持所有兼容 OpenAI Chat Completions API 的服务：DeepSeek、Qwen、OpenAI 等。
+api_key / base_url 由 main.py 从 agent/config.py 读取后注入；
+工具以原生 function calling 的 tools 参数传递。
 """
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import dataclass, field
+
 from openai import AsyncOpenAI
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -47,18 +53,36 @@ class LLMProvider:
         )
         kwargs: dict = dict(model=model, max_tokens=max_tokens, messages=full_messages)
         if tools:
-            kwargs["tools"] = tools  # 已是 OpenAI 格式，直接传
+            kwargs["tools"] = tools  # 已是 OpenAI function calling 格式，直接传
 
-        resp = await self._client.chat.completions.create(**kwargs)
-        msg = resp.choices[0].message
+        # 流式响应：逐 chunk 累积文本与工具调用，结束后组装完整 LLMResponse
+        stream = await self._client.chat.completions.create(**kwargs, stream=True)
+        content_parts: list[str] = []
+        pending: dict[int, dict] = {}  # tool_call index → {id, name, arguments}
 
-        tool_calls = []
-        if msg.tool_calls:
-            for tc in msg.tool_calls:
-                tool_calls.append(ToolCall(
-                    id=tc.id,
-                    name=tc.function.name,
-                    arguments=json.loads(tc.function.arguments),
-                ))
+        async for chunk in stream:
+            if not chunk.choices:
+                continue
+            delta = chunk.choices[0].delta
+            if delta is None:
+                continue
+            if delta.content:
+                content_parts.append(delta.content)
+            for tc in delta.tool_calls or []:
+                slot = pending.setdefault(tc.index, {"id": "", "name": "", "arguments": ""})
+                if tc.id:
+                    slot["id"] = tc.id
+                if tc.function is not None:
+                    if tc.function.name:
+                        slot["name"] += tc.function.name
+                    if tc.function.arguments:
+                        slot["arguments"] += tc.function.arguments
 
-        return LLMResponse(content=msg.content, tool_calls=tool_calls)
+        tool_calls: list[ToolCall] = []
+        for index in sorted(pending):
+            slot = pending[index]
+            # 模型侧错误或截断会产生非法 JSON：记录后抛出，由上层统一报错
+            arguments = json.loads(slot["arguments"] or "{}")
+            tool_calls.append(ToolCall(id=slot["id"], name=slot["name"], arguments=arguments))
+
+        return LLMResponse(content="".join(content_parts) or None, tool_calls=tool_calls)
