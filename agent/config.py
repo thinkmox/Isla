@@ -32,6 +32,11 @@ class Config:
     embedding_dimensions: int = 1024
     embedding_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     embedding_api_key: str = ""
+    # compaction（长对话压缩）：均有默认，数值参考
+    context_window_tokens: int = 32768
+    compaction_soft_limit_ratio: float = 0.74
+    compaction_keep_recent_tokens: int = 20000
+    compaction_summary_max_tokens: int = 8192
 
     @classmethod
     def load(cls, path: str | Path = "config.json") -> Config:
@@ -60,6 +65,10 @@ class Config:
                 "https://dashscope.aliyuncs.com/compatible-mode/v1",
             ),
             embedding_api_key=_resolve(data.get("embedding_api_key", "")),
+            context_window_tokens=data.get("context_window_tokens", 32768),
+            compaction_soft_limit_ratio=data.get("compaction_soft_limit_ratio", 0.74),
+            compaction_keep_recent_tokens=data.get("compaction_keep_recent_tokens", 20000),
+            compaction_summary_max_tokens=data.get("compaction_summary_max_tokens", 8192),
         )
 
 
