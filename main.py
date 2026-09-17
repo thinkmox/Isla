@@ -27,6 +27,7 @@ from agent.prompting import (
     PromptAssembler,
     PromptBlock,
     behavior_rules_block,
+    long_term_memory_block,
     memory_block,
     session_context_block,
 )
@@ -81,6 +82,7 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
     prompts.add(PromptBlock(
         "veda", 10, lambda ctx: read_veda(WORKSPACE),
     ))                                                       # priority 10：人格（最高）
+    prompts.add(long_term_memory_block())                    # priority 30：MEMORY/SELF 长期档案
     prompts.add(memory_block())                              # priority 50：图记忆
     prompts.add(behavior_rules_block(config.system_prompt))  # priority 100：行为规范
     prompts.add(session_context_block())                     # priority 200：渠道与时间

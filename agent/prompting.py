@@ -5,9 +5,11 @@
 升序拼接所有非空块，得到最终 system prompt。
 
 预置块：
-- behavior_rules  基本行为规范（自拟简短版）
-- session_context 当前渠道与时间
-- veda            为 VEDA 人格预留的空位（未接入时渲染为空）
+- behavior_rules      基本行为规范（自拟简短版）
+- session_context     当前渠道与时间
+- veda                为 VEDA 人格预留的空位（未接入时渲染为空）
+- memory              图记忆注入位（priority 50）
+- long_term_memory    MEMORY/SELF 长期档案注入位（priority 30）
 """
 from __future__ import annotations
 
@@ -86,3 +88,14 @@ def memory_block(priority: int = 50) -> PromptBlock:
     无召回（键缺失或空串）时本块渲染为空。
     """
     return PromptBlock("memory", priority, lambda ctx: ctx.get("memory_block") or "")
+
+
+def long_term_memory_block(priority: int = 30) -> PromptBlock:
+    """长期档案注入位（priority 位于 veda=10 与 memory memory=50 之间）。
+
+    ctx['long_term_memory'] 由 AgentLoop 预取放入（MEMORY/SELF 拼接文本，
+    首行 '# 长期档案'）；键缺失或为空时本块渲染为空。
+    """
+    return PromptBlock(
+        "long_term_memory", priority, lambda ctx: ctx.get("long_term_memory") or "",
+    )

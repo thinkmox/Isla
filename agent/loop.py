@@ -27,6 +27,22 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def long_term_memory_text(store) -> str:
+    """拼接 MEMORY/SELF 为注入文本（缺文件为空段；两者皆缺返回空串）。
+
+    格式：首行 '# 长期档案' + MEMORY.md 正文；有 SELF.md 再接
+    '# Isla 自我认知' 与其正文。
+    """
+    parts = []
+    memory_text = (store.read_memory() or "").strip()
+    if memory_text:
+        parts.append("# 长期档案\n" + memory_text)
+    self_text = (store.read_self() or "").strip()
+    if self_text:
+        parts.append("# Isla 自我认知\n" + self_text)
+    return "\n\n".join(parts)
+
+
 class AgentLoop:
     """
     主循环：从 MessageBus 消费 InboundMessage，
@@ -140,6 +156,15 @@ class AgentLoop:
         if self.memory is not None:
             hits = self.memory.recall(msg.content)
             ctx["memory_block"] = self.memory.context_block(hits)
+
+        # 长期档案预取（consolidation 已装配时；缺文件为空，读取失败本轮不注入）
+        if self.consolidation is not None:
+            try:
+                text = long_term_memory_text(self.consolidation)
+                if text:
+                    ctx["long_term_memory"] = text
+            except Exception as e:
+                logger.warning(f"长期档案读取失败（本轮不注入）: {e}", exc_info=True)
 
         reply = await self._run_agent_loop(history, ctx=ctx)
         self._pad_seqs(msg.session_key, history)
