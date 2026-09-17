@@ -77,3 +77,12 @@ def session_context_block(priority: int = 200) -> PromptBlock:
 def veda_slot_block(priority: int = 10) -> PromptBlock:
     """为 VEDA 人格预留的最高优先级空位；内容未接入时渲染为空。"""
     return PromptBlock("veda", priority, lambda ctx: "")
+
+
+def memory_block(priority: int = 50) -> PromptBlock:
+    """图记忆注入位（priority 介于 veda=10 与 behavior_rules=100 之间）。
+
+    ctx['memory_block'] 由 AgentLoop 在调用 LLM 前召回预取放入；
+    无召回（键缺失或空串）时本块渲染为空。
+    """
+    return PromptBlock("memory", priority, lambda ctx: ctx.get("memory_block") or "")

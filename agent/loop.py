@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from typing import TYPE_CHECKING
 
 from bus.events import InboundMessage
 from bus.queue import MessageBus
@@ -11,6 +12,9 @@ from agent.prompting import PromptAssembler
 from agent.provider import LLMProvider
 from agent.session_store import SessionStore
 from agent.tools.registry import ToolRegistry
+
+if TYPE_CHECKING:
+    from agent.memory.engine import MemoryEngine
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +37,7 @@ class AgentLoop:
         max_tokens: int = 8192,
         prompts: PromptAssembler | None = None,
         session_store: SessionStore | None = None,
+        memory: "MemoryEngine | None" = None,
     ) -> None:
         self.bus = bus
         self.provider = provider
@@ -42,6 +47,7 @@ class AgentLoop:
         self.max_tokens = max_tokens
         self.prompts = prompts
         self.session_store = session_store
+        self.memory = memory
         self._running = False
         self._history: dict[str, list[dict]] = {}  # session_key → OpenAI messages
 
@@ -83,8 +89,33 @@ class AgentLoop:
         history.append({"role": "user", "content": msg.content})
         self._log_event(msg.channel, "user", msg.content)
 
-        reply = await self._run_agent_loop(history, ctx={"channel": msg.channel})
+        # 读写闭环：LLM 调用前召回（pre-turn 查询），结果既注入 prompt
+        # 也以内存传递供 commit 复用（RetrievalTicket 语义的简化）。
+        ctx = {"channel": msg.channel}
+        hits = None
+        if self.memory is not None:
+            hits = self.memory.recall(msg.content)
+            ctx["memory_block"] = self.memory.context_block(hits)
+
+        reply = await self._run_agent_loop(history, ctx=ctx)
         stored = self._log_event(msg.channel, "assistant", reply, delivery_status="delivered")
+
+        if self.memory is not None:
+            try:
+                self.memory.commit_turn(
+                    channel=msg.channel,
+                    user_text=msg.content,
+                    assistant_text=reply,
+                    evidence=(
+                        {hit.node_id: hit.seed for hit in hits if hit.direct}
+                        if hits
+                        else None
+                    ),
+                )
+            except Exception as e:
+                # 记忆故障不拖垮对话回合（参考事件解耦的容错语义）
+                logger.error(f"记忆 commit 失败: {e}", exc_info=True)
+
         return OutboundMessage(
             channel=msg.channel, role="assistant", text=reply,
             seq=stored.seq if stored is not None else None,

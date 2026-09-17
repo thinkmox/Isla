@@ -12,11 +12,20 @@ from bus.events import InboundMessage
 from bus.queue import MessageBus
 from agent.config import Config
 from agent.loop import AgentLoop
+from agent.memory.config import memory_config_from_dict
+from agent.memory.embedder import (
+    CachedEmbedder,
+    EmbeddingClient,
+    bind_embedding_space,
+)
+from agent.memory.engine import MemoryEngine
+from agent.memory.store import MemoryStore
 from agent.persona import ensure_veda, read_veda, reset_veda
 from agent.prompting import (
     PromptAssembler,
     PromptBlock,
     behavior_rules_block,
+    memory_block,
     session_context_block,
 )
 from agent.provider import LLMProvider
@@ -70,8 +79,25 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
     prompts.add(PromptBlock(
         "veda", 10, lambda ctx: read_veda(WORKSPACE),
     ))                                                       # priority 10：人格（最高）
+    prompts.add(memory_block())                              # priority 50：图记忆
     prompts.add(behavior_rules_block(config.system_prompt))  # priority 100：行为规范
     prompts.add(session_context_block())                     # priority 200：渠道与时间
+
+    # 图记忆读写闭环：单库 + embedding 客户端（key 留空时构造不炸，
+    # 真正调用才报错；离线测试注入 FakeEmbedder）
+    memory_config = memory_config_from_dict(None)
+    memory_store = MemoryStore(memory_config.memory_db_path)
+    embedding_client = EmbeddingClient(
+        base_url=config.embedding_base_url,
+        api_key=config.embedding_api_key,
+        model=config.embedding_model,
+        dimensions=config.embedding_dimensions,
+    )
+    bind_embedding_space(memory_store, embedding_client.identity)
+    embedder = CachedEmbedder(
+        embedding_client, memory_store, model=config.embedding_model,
+    )
+    memory = MemoryEngine(memory_store, embedder, memory_config)
 
     loop = AgentLoop(
         bus=bus,
@@ -81,6 +107,7 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
         max_iterations=config.max_iterations,
         max_tokens=config.max_tokens,
         prompts=prompts,
+        memory=memory,
     )
 
     # 装配会话事件存储（append-only，路径可由 config.db_path 覆盖）
