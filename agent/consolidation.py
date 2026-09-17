@@ -189,6 +189,12 @@ def build_consolidation_prompt(
 """
 
 
+# 整理调用的独立 system 提示词（不复用对话人格/组装块）
+CONSOLIDATION_SYSTEM_PROMPT = (
+    "你是 Isla 的档案管理员。严格按用户消息中的要求，"
+    "只输出 <MEMORY>…</MEMORY> 与 <SELF>…</SELF> 两段 Markdown，不输出其他内容。"
+)
+
 MEMORY_TAG_RE = re.compile(r"<MEMORY>(.*?)</MEMORY>", re.S)
 SELF_TAG_RE = re.compile(r"<SELF>(.*?)</SELF>", re.S)
 

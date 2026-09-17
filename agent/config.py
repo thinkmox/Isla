@@ -37,6 +37,8 @@ class Config:
     compaction_soft_limit_ratio: float = 0.74
     compaction_keep_recent_tokens: int = 20000
     compaction_summary_max_tokens: int = 8192
+    # Markdown 整理：每 K 个完成回合触发一次（0 或负数 = 不触发）
+    consolidation_every_turns: int = 10
 
     @classmethod
     def load(cls, path: str | Path = "config.json") -> Config:
@@ -69,6 +71,7 @@ class Config:
             compaction_soft_limit_ratio=data.get("compaction_soft_limit_ratio", 0.74),
             compaction_keep_recent_tokens=data.get("compaction_keep_recent_tokens", 20000),
             compaction_summary_max_tokens=data.get("compaction_summary_max_tokens", 8192),
+            consolidation_every_turns=data.get("consolidation_every_turns", 10),
         )
 
 

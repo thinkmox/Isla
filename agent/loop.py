@@ -3,10 +3,16 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections import deque
 from typing import TYPE_CHECKING
 
 from bus.events import InboundMessage
 from bus.queue import MessageBus
+from agent.consolidation import (
+    CONSOLIDATION_SYSTEM_PROMPT,
+    build_consolidation_prompt,
+    parse_consolidation_draft,
+)
 from agent.outbound import OutboundMessage
 from agent.prompting import PromptAssembler
 from agent.provider import LLMProvider
@@ -15,6 +21,7 @@ from agent.tools.registry import ToolRegistry
 
 if TYPE_CHECKING:
     from agent.compaction import CompactionManager
+    from agent.consolidation import ProfileStore
     from agent.memory.engine import MemoryEngine
 
 logger = logging.getLogger(__name__)
@@ -40,6 +47,8 @@ class AgentLoop:
         session_store: SessionStore | None = None,
         memory: "MemoryEngine | None" = None,
         compaction: "CompactionManager | None" = None,
+        consolidation: "ProfileStore | None" = None,
+        consolidation_every_turns: int = 10,
     ) -> None:
         self.bus = bus
         self.provider = provider
@@ -51,10 +60,15 @@ class AgentLoop:
         self.session_store = session_store
         self.memory = memory
         self.compaction = compaction
+        self.consolidation = consolidation
+        self.consolidation_every_turns = consolidation_every_turns
         self._running = False
         self._history: dict[str, list[dict]] = {}  # session_key → OpenAI messages
         # 与 _history 平行的事件 seq（None=非事件条目：摘要前置消息、工具消息）
         self._seqs: dict[str, list[int | None]] = {}
+        # consolidation：渠道 → 已完成回合数 / 最近 K 轮 (user, assistant) 文本
+        self._turn_counts: dict[str, int] = {}
+        self._recent_turns: dict[str, deque] = {}
 
     async def run(self) -> None:
         self._running = True
@@ -149,11 +163,53 @@ class AgentLoop:
                 # 记忆故障不拖垮对话回合（参考事件解耦的容错语义）
                 logger.error(f"记忆 commit 失败: {e}", exc_info=True)
 
+        # Markdown 整理：每 K 个完成回合触发一次（consolidation=None 不启用）。
+        # 整理失败只记 warning，本回合回复与后续流程不受影响（容错同记忆 commit）。
+        if self.consolidation is not None:
+            self._turn_counts[msg.channel] = self._turn_counts.get(msg.channel, 0) + 1
+            self._recent_turns.setdefault(
+                msg.channel, deque(maxlen=max(1, self.consolidation_every_turns)),
+            ).append((msg.content, reply))
+            if (
+                self.consolidation_every_turns > 0
+                and self._turn_counts[msg.channel] % self.consolidation_every_turns == 0
+            ):
+                await self._run_consolidation(msg.channel)
+
         return OutboundMessage(
             channel=msg.channel, role="assistant", text=reply,
             seq=stored.seq if stored is not None else None,
             delivery_status="delivered",
         )
+
+    async def _run_consolidation(self, channel: str) -> None:
+        """读现有档案 + 最近 K 轮 → provider 生成整理稿 → 解析 → apply 落盘。
+
+        任何一步失败（provider 异常、解析失败、校验拒绝）只记 warning，
+        档案保持不变（apply_draft 本身保证不落半稿）。
+        """
+        store = self.consolidation
+        assert store is not None
+        try:
+            recent = self._recent_turns.get(channel) or deque()
+            turns_text = "\n".join(
+                f"user: {user}\nassistant: {assistant}" for user, assistant in recent
+            )
+            prompt = build_consolidation_prompt(
+                store.read_memory(), store.read_self(), turns_text,
+            )
+            response = await self.provider.chat(
+                messages=[{"role": "user", "content": prompt}],
+                tools=[],
+                model=self.model,
+                max_tokens=4096,
+                system=CONSOLIDATION_SYSTEM_PROMPT,
+            )
+            memory_text, self_text = parse_consolidation_draft(response.content or "")
+            store.apply_draft(memory_text, self_text)
+            logger.info(f"consolidation 完成: channel={channel}")
+        except Exception as e:
+            logger.warning(f"consolidation 失败（档案保持不变）: {e}", exc_info=True)
 
     def _restore_history(self, channel: str) -> "tuple[list[dict], list[int | None]]":
         """恢复 (history, 平行 seqs)。compaction checkpoint 存在时：

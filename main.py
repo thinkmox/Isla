@@ -12,6 +12,7 @@ from bus.events import InboundMessage
 from bus.queue import MessageBus
 from agent.compaction import CompactionConfig, CompactionManager, CompactionStore
 from agent.config import Config
+from agent.consolidation import ProfileStore
 from agent.loop import AgentLoop
 from agent.memory.config import memory_config_from_dict
 from agent.memory.embedder import (
@@ -119,6 +120,13 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
                 summary_max_tokens=config.compaction_summary_max_tokens,
             ),
         ),
+        # Markdown 整理：默认档案在 memory/ 下（gitignore 根锚定 /memory/，不入库）
+        consolidation=ProfileStore(
+            WORKSPACE / "memory" / "MEMORY.md",
+            WORKSPACE / "memory" / "SELF.md",
+            WORKSPACE / "memory" / "backups" / "consolidation",
+        ),
+        consolidation_every_turns=config.consolidation_every_turns,
     )
 
     # 装配会话事件存储（append-only，路径可由 config.db_path 覆盖）
