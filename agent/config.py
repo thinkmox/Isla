@@ -27,6 +27,11 @@ class Config:
     max_iterations: int = 10
     base_url: str | None = None     # 内置预设或显式指定
     db_path: str = "./data/isla.db"  # 会话事件存储（sqlite）路径
+    # embedding（图记忆）：均有默认，api_key 留空则真正调用时才报错
+    embedding_model: str = "text-embedding-v4"
+    embedding_dimensions: int = 1024
+    embedding_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    embedding_api_key: str = ""
 
     @classmethod
     def load(cls, path: str | Path = "config.json") -> Config:
@@ -48,6 +53,13 @@ class Config:
             max_iterations=data.get("max_iterations", 10),
             base_url=base_url,
             db_path=data.get("db_path", "./data/isla.db"),
+            embedding_model=data.get("embedding_model", "text-embedding-v4"),
+            embedding_dimensions=data.get("embedding_dimensions", 1024),
+            embedding_base_url=data.get(
+                "embedding_base_url",
+                "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            ),
+            embedding_api_key=_resolve(data.get("embedding_api_key", "")),
         )
 
 
