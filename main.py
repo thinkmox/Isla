@@ -10,6 +10,7 @@ from pathlib import Path
 
 from bus.events import InboundMessage
 from bus.queue import MessageBus
+from agent.compaction import CompactionConfig, CompactionManager, CompactionStore
 from agent.config import Config
 from agent.loop import AgentLoop
 from agent.memory.config import memory_config_from_dict
@@ -108,6 +109,16 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
         max_tokens=config.max_tokens,
         prompts=prompts,
         memory=memory,
+        # compaction：水位参数来自 config 新键，checkpoint 默认 data/compaction.db
+        compaction=CompactionManager(
+            CompactionStore(),
+            CompactionConfig(
+                context_window_tokens=config.context_window_tokens,
+                soft_limit_ratio=config.compaction_soft_limit_ratio,
+                keep_recent_tokens=config.compaction_keep_recent_tokens,
+                summary_max_tokens=config.compaction_summary_max_tokens,
+            ),
+        ),
     )
 
     # 装配会话事件存储（append-only，路径可由 config.db_path 覆盖）

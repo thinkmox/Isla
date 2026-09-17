@@ -186,14 +186,91 @@ def serialize_messages(messages: list[dict]) -> str:
     )
 
 
+def build_summary_prompt(messages: list[dict]) -> str:
+    """摘要请求全文：固定标题纪律 + 序列化后的旧对话。"""
+    return (
+        _SUMMARY_PROMPT
+        + "\n\n[待压缩的对话历史]\n"
+        + serialize_messages(messages)
+    )
+
+
 def summarize_messages(summarize: Callable[[str], str], messages: list[dict]) -> str:
     """把旧 messages 序列化为文本，经注入的 summarize(prompt_text) 取得摘要。
 
     summarize 由 loop 用 provider 实现（离线测试注入 Fake）。返回摘要文本。
     """
-    prompt = (
-        _SUMMARY_PROMPT
-        + "\n\n[待压缩的对话历史]\n"
-        + serialize_messages(messages)
-    )
-    return summarize(prompt)
+    return summarize(build_summary_prompt(messages))
+
+
+class CompactionManager:
+    """压缩触发器：水位估算 → 摘要旧前缀 → 替换 history → checkpoint 落盘。
+
+    summarize 为 async 可调对象（prompt_text → 摘要文本），由 loop 用
+    provider 实现；离线测试注入 Fake。
+    """
+
+    def __init__(self, store: CompactionStore, config: CompactionConfig | None = None) -> None:
+        self.store = store
+        self.config = config if config is not None else CompactionConfig()
+
+    def latest(self, channel: str) -> CompactionCheckpoint | None:
+        """该渠道最新 checkpoint（恢复语义见 CompactionStore.latest）。"""
+        return self.store.latest(channel)
+
+    @staticmethod
+    def summary_prefix_message(summary: str) -> dict:
+        """摘要前置消息（该消息不落事件存储，仅存在于内存 history）。"""
+        return {"role": "user", "content": "[对话摘要]\n" + summary}
+
+    def _keep_count(self, history: list[dict]) -> int:
+        """从尾向前累计估算 token，得出保留在 keep_recent_tokens 预算内的条数。"""
+        kept_tokens = 0
+        keep_count = 0
+        for message in reversed(history):
+            kept_tokens += estimate_tokens(str(message.get("role", "")))
+            kept_tokens += estimate_tokens(str(message.get("content") or ""))
+            keep_count += 1
+            if kept_tokens >= self.config.keep_recent_tokens:
+                break
+        return keep_count
+
+    async def compact_if_needed(
+        self,
+        channel: str,
+        history: list[dict],
+        summarize: Callable[[str], "object"],
+        source_from_seq: int = 0,
+        seqs: "list[int | None] | None" = None,
+    ) -> list[dict]:
+        """水位超限时压缩 history 并落盘 checkpoint；未触发则原样返回。
+
+        source_from_seq：被摘要部分对应的会话事件 seq 上界。loop 可传入与
+        history 平行的 seqs 列表（None=非事件条目，如摘要前置消息/工具消息），
+        据此取被摘要前缀中最后一条事件的精确 seq；否则使用传入的整数值。
+        """
+        if not should_compact(history, self.config):
+            return history
+        keep_count = self._keep_count(history)
+        if keep_count >= len(history):
+            # 尾部预算已覆盖全部历史，无旧内容可压缩
+            return history
+        n = len(history) - keep_count
+        to_summarize = history[:n]
+        if seqs is not None and len(seqs) == len(history):
+            bounds = [s for s in seqs[:n] if s is not None]
+            if bounds:
+                source_from_seq = int(bounds[-1])
+        summary = str(await summarize(build_summary_prompt(to_summarize))).strip()
+        if not summary:
+            # 摘要为空不落盘、不替换，保持原历史（下轮再试）
+            return history
+        self.store.save(CompactionCheckpoint(
+            channel=channel,
+            summary=summary,
+            source_from_seq=source_from_seq,
+            threshold_tokens=int(
+                self.config.soft_limit_ratio * self.config.context_window_tokens
+            ),
+        ))
+        return [self.summary_prefix_message(summary)] + history[n:]

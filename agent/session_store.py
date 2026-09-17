@@ -57,13 +57,24 @@ class SessionStore:
         self._conn.commit()
         return replace(msg, seq=seq)
 
-    def load_history(self, channel: str, limit: int = 100) -> list[OutboundMessage]:
-        """按 seq 升序返回该渠道最近 limit 条事件。"""
-        rows = self._conn.execute(
+    def load_history(self, channel: str, limit: int = 100,
+                     since_seq: int | None = None) -> list[OutboundMessage]:
+        """按 seq 升序返回该渠道最近 limit 条事件。
+
+        since_seq 非空时只取 seq > since_seq 的事件（compaction 恢复用），
+        None 时行为不变。
+        """
+        query = (
             "SELECT seq, channel, role, content, delivery_status"
-            " FROM events WHERE channel = ? ORDER BY seq DESC LIMIT ?",
-            (channel, limit),
-        ).fetchall()
+            " FROM events WHERE channel = ?"
+        )
+        params: list[object] = [channel]
+        if since_seq is not None:
+            query += " AND seq > ?"
+            params.append(since_seq)
+        query += " ORDER BY seq DESC LIMIT ?"
+        params.append(limit)
+        rows = self._conn.execute(query, params).fetchall()
         return [
             OutboundMessage(
                 channel=row[1], role=row[2], text=row[3],

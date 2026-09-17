@@ -14,6 +14,7 @@ from agent.session_store import SessionStore
 from agent.tools.registry import ToolRegistry
 
 if TYPE_CHECKING:
+    from agent.compaction import CompactionManager
     from agent.memory.engine import MemoryEngine
 
 logger = logging.getLogger(__name__)
@@ -38,6 +39,7 @@ class AgentLoop:
         prompts: PromptAssembler | None = None,
         session_store: SessionStore | None = None,
         memory: "MemoryEngine | None" = None,
+        compaction: "CompactionManager | None" = None,
     ) -> None:
         self.bus = bus
         self.provider = provider
@@ -48,8 +50,11 @@ class AgentLoop:
         self.prompts = prompts
         self.session_store = session_store
         self.memory = memory
+        self.compaction = compaction
         self._running = False
         self._history: dict[str, list[dict]] = {}  # session_key → OpenAI messages
+        # 与 _history 平行的事件 seq（None=非事件条目：摘要前置消息、工具消息）
+        self._seqs: dict[str, list[int | None]] = {}
 
     async def run(self) -> None:
         self._running = True
@@ -84,10 +89,35 @@ class AgentLoop:
         history = self._history.get(msg.session_key)
         if history is None:
             # 新会话：从事件存储恢复历史，重启后会话仍在
-            history = self._restore_history(msg.channel)
+            history, seqs = self._restore_history(msg.channel)
             self._history[msg.session_key] = history
+            self._seqs[msg.session_key] = seqs
         history.append({"role": "user", "content": msg.content})
-        self._log_event(msg.channel, "user", msg.content)
+        stored_user = self._log_event(msg.channel, "user", msg.content)
+        self._pad_seqs(msg.session_key, history)
+        if stored_user is not None:
+            self._seqs[msg.session_key][-1] = stored_user.seq
+
+        # 压缩门：调用 LLM 前按水位压缩旧历史（compaction=None 不启用）。
+        # 摘要或落盘失败不拖垮对话回合，本回合继续使用完整历史。
+        if self.compaction is not None:
+            try:
+                old_len = len(history)
+                compacted = await self.compaction.compact_if_needed(
+                    channel=msg.channel,
+                    history=history,
+                    summarize=self._compaction_summarizer(),
+                    seqs=self._seqs.get(msg.session_key),
+                )
+                if len(compacted) != old_len:
+                    self._history[msg.session_key] = compacted
+                    old_seqs = self._seqs.get(msg.session_key) or []
+                    self._seqs[msg.session_key] = (
+                        [None] + old_seqs[old_len - (len(compacted) - 1):]
+                    )
+                    history = compacted
+            except Exception as e:
+                logger.warning(f"compaction 失败（本回合继续完整历史）: {e}", exc_info=True)
 
         # 读写闭环：LLM 调用前召回（pre-turn 查询），结果既注入 prompt
         # 也以内存传递供 commit 复用（RetrievalTicket 语义的简化）。
@@ -98,7 +128,10 @@ class AgentLoop:
             ctx["memory_block"] = self.memory.context_block(hits)
 
         reply = await self._run_agent_loop(history, ctx=ctx)
+        self._pad_seqs(msg.session_key, history)
         stored = self._log_event(msg.channel, "assistant", reply, delivery_status="delivered")
+        if stored is not None:
+            self._seqs[msg.session_key][-1] = stored.seq
 
         if self.memory is not None:
             try:
@@ -122,14 +155,58 @@ class AgentLoop:
             delivery_status="delivered",
         )
 
-    def _restore_history(self, channel: str) -> list[dict]:
+    def _restore_history(self, channel: str) -> "tuple[list[dict], list[int | None]]":
+        """恢复 (history, 平行 seqs)。compaction checkpoint 存在时：
+
+        history = 摘要前置消息 + load_history(since_seq=source_from_seq)；
+        摘要前置消息不落事件存储（seqs 中记 None）。
+        """
         if self.session_store is None:
-            return []
-        return [
-            {"role": e.role, "content": e.text}
-            for e in self.session_store.load_history(channel)
-            if e.role in ("user", "assistant")
+            return [], []
+        checkpoint = (
+            self.compaction.latest(channel)
+            if self.compaction is not None
+            else None
+        )
+        events = self.session_store.load_history(
+            channel,
+            since_seq=checkpoint.source_from_seq if checkpoint is not None else None,
+        )
+        kept = [e for e in events if e.role in ("user", "assistant")]
+        history = [
+            {"role": e.role, "content": e.text} for e in kept
         ]
+        seqs: list[int | None] = [e.seq for e in kept]
+        if checkpoint is not None:
+            history.insert(0, self.compaction.summary_prefix_message(checkpoint.summary))
+            seqs.insert(0, None)
+        return history, seqs
+
+    def _pad_seqs(self, session_key: str, history: list[dict]) -> None:
+        """seqs 与 history 对齐：新增条目先记 None，事件 seq 由调用方回填。"""
+        seqs = self._seqs.setdefault(session_key, [])
+        while len(seqs) < len(history):
+            seqs.append(None)
+
+    def _compaction_summarizer(self):
+        """把 provider 适配为 compaction 的 async summarize(prompt_text)。"""
+        provider, model = self.provider, self.model
+        max_tokens = (
+            self.compaction.config.summary_max_tokens
+            if self.compaction is not None else 8192
+        )
+
+        async def summarize(prompt_text: str):
+            response = await provider.chat(
+                messages=[{"role": "user", "content": prompt_text}],
+                tools=[],
+                model=model,
+                max_tokens=max_tokens,
+                system=None,
+            )
+            return response.content or ""
+
+        return summarize
 
     def _log_event(self, channel: str, role: str, text: str,
                    delivery_status: str = "received") -> OutboundMessage | None:
