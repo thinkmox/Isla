@@ -1,0 +1,145 @@
+"""memory V2 记忆域模型（语义照搬 plugins/memory/domain/model.py，单库适配）。
+
+Isla 偏离：无 numpy，向量以 float32 序列（tuple[float, ...]）表示，
+存储层负责与 BLOB 互转；MemoryConfig 追加 memory_db_path 字段定位单库。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+# 边类型（照搬 domain/graph.py）
+MEMBERSHIP = 0
+TEMPORAL_FORWARD = 1
+TEMPORAL_BACKWARD = 2
+
+EDGE_KIND_NAMES = {
+    MEMBERSHIP: "membership",
+    TEMPORAL_FORWARD: "temporal_forward",
+    TEMPORAL_BACKWARD: "temporal_backward",
+}
+
+# 默认单库路径：Isla 把常规设计三库（会话索引/记忆快照/稀疏索引）合为一库
+MEMORY_DB_PATH = "data/memory.db"
+
+
+@dataclass(frozen=True)
+class MemoryConfig:
+    """一份确定性记忆动力学契约（默认值照搬 domain/model.py）。"""
+
+    restart: float = 0.25
+    tolerance: float = 1e-7
+    learning_rate: float = 0.5
+    activation_power: float = 2.0
+    recurrent_budget: float = 1.0
+    reverse_temporal_ratio: float = 0.25
+    forgetting_enabled: bool = True
+    memory_db_path: str = MEMORY_DB_PATH
+
+    def validate(self) -> None:
+        """在读取任何输入前拒绝非法动力学。"""
+
+        if self.tolerance <= 0.0:
+            raise ValueError("tolerance must be positive")
+        if self.learning_rate <= 0.0 or self.learning_rate > 1.0:
+            raise ValueError("learning_rate must be in (0, 1]")
+        if self.activation_power < 1.0:
+            raise ValueError("activation_power must be at least 1")
+        if self.recurrent_budget <= 0.0:
+            raise ValueError("recurrent_budget must be positive")
+        if not 0.0 < self.restart <= 1.0:
+            raise ValueError("restart must be in (0, 1]")
+        if not 0.0 < self.reverse_temporal_ratio < 1.0:
+            raise ValueError("reverse_temporal_ratio must be in (0, 1)")
+        if not self.memory_db_path:
+            raise ValueError("memory_db_path cannot be empty")
+
+
+@dataclass
+class Turn:
+    """一条已提交的 user/assistant 回合，按全局因果序排列。"""
+
+    node_id: int
+    turn_id: str
+    channel: str
+    user_text: str
+    assistant_text: str
+    user_dense: tuple[float, ...] | None
+    assistant_dense: tuple[float, ...] | None
+    started_at: str
+    committed_at: str
+    inter_gap_seconds: float | None
+
+
+@dataclass
+class Edge:
+    """一条关系边。三态（weight/resource/plasticity_threshold）在边级，
+    不是节点级 TTL——这是 memory 的核心语义，不得简化。"""
+
+    source: int
+    target: int
+    kind: int
+    weight: float
+    resource: float
+    plasticity_threshold: float
+    # 信用账本：观察/复发/支持/独立四类信用的在线累计
+    observed_credit: float = 0.0
+    recurrent_credit: float = 0.0
+    support_credit: float = 0.0
+    independent_credit: float = 0.0
+    last_support_seconds: float = 0.0
+    last_stimulated_seconds: float = 0.0
+    created_event: int = -1
+    last_updated: int = -1
+    edge_id: int | None = None
+
+
+@dataclass(frozen=True)
+class RecallHit:
+    """一条召回结果：score 为扩散回稳质量，seed 为查询直接命中分。"""
+
+    node_id: int
+    turn_id: str
+    user_text: str
+    assistant_text: str
+    started_at: str
+    score: float
+    seed: float = 0.0
+    direct: bool = False
+
+
+@dataclass
+class HubRecord:
+    """一个情景印迹（event-factorized engram）。
+
+    Isla 偏离：省略 original 的 current_turn_id（未使用）；成员边由
+    membership 边（member→hub）承载，hub 记录只存聚合信息。"""
+
+    node_id: int
+    created_event: int
+    threshold: float
+    innovation_mass: float
+    member_edge_ids: tuple[int, ...] = ()
+
+
+@dataclass
+class PlasticityClock:
+    """塑性时钟单例：真实时间与在线学习的间隔/复发尺度统计。
+
+    resource_tau / threshold_tau 等派生量由 short/long_log_gap 在线导出
+    （见 engine），不落库；落库的是生存函数的充分统计量。"""
+
+    elapsed_seconds: float = 0.0
+    short_log_gap: float | None = None
+    long_log_gap: float | None = None
+    short_gap_count: int = 0
+    long_gap_count: int = 0
+    # 双对数正态复发生存函数（retention）的在线充分统计量
+    short_recurrence_log_gap: float | None = None
+    long_recurrence_log_gap: float | None = None
+    short_recurrence_log_m2: float = 0.0
+    long_recurrence_log_m2: float = 0.0
+    short_recurrence_weight: float = 0.0
+    long_recurrence_weight: float = 0.0
+    recurrence_log_mean: float | None = None
+    recurrence_log_m2: float = 0.0
+    recurrence_weight: float = 0.0

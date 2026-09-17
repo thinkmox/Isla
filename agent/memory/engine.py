@@ -1,0 +1,1155 @@
+"""图记忆引擎：写路径（turn 提交 + 时间边 + 边级塑性学习）。
+
+参照 isla-core plugins/memory/domain/graph.py 移植（保真简化，无 numpy）：
+- 三态（weight/resource/plasticity_threshold）在边级；每次学习刺激走
+  _stimulate_edge：resource·=exp(−activity)、threshold←threshold+(1−threshold)·(−expm1(−activity²))；
+- 资格因子 eligibility=resource·(−expm1(−drive))、drive=activity·max(activity−threshold,0)；
+- commit 按真实间隔推进 plasticity_clock.elapsed_seconds 并 _recover_plasticity
+  （resource_tau=exp((short+long)/2)、threshold_tau=exp(long)，由对数间隔在线导出）；
+- retention = 在线双对数正态复发生存函数 recurrence_survival(age)（forgetting 开关）；
+- 出边权重按预算归一：前向 recurrent_budget，反向 reverse_temporal_ratio×recurrent_budget。
+
+Isla 简化（转记 docs/memory.md）：
+- support 集以 activity^activation_power 的 top-8 截断 + 和归一替代 entmax15
+  自适应支持集；
+- 事件活动场 = 当前节点 1.0 + 邻居按 effective_weight 峰值归一 max 融合
+  （时间边学习后构造）；时间边写路径另用上一 turn 延续先验 0.5；
+- 无扩散/召回（e2-recall-inject 引入）；
+- 负间隔钳制为 0（常规设计 raise；Isla 单进程写路径选择钳制）；
+- 读路径零突变：全部学习只发生在 commit_turn 内。
+"""
+from __future__ import annotations
+
+import heapq
+import json
+import math
+from contextlib import contextmanager
+from dataclasses import replace
+from datetime import datetime
+
+from .embedder import Embedder
+from .model import (
+    MEMBERSHIP,
+    TEMPORAL_BACKWARD,
+    TEMPORAL_FORWARD,
+    Edge,
+    HubRecord,
+    MemoryConfig,
+    PlasticityClock,
+    RecallHit,
+    Turn,
+)
+from .store import MemoryStore
+
+# Isla 延续先验：上一 turn 在事件活动场中的固定活动值（常规设计由
+# context-dense 匹配计算 continuation ∈ (0,1)，Isla 固定取 0.5）
+CONTINUATION_ACTIVITY = 0.5
+# 新颖度先验：Isla 无 surprise 估计，写增益恒 1.0
+SURPRISE_GAIN = 1.0
+# 支持集截断：原版用 entmax15 自适应支持集，Isla 简化为 top-8 截断
+# （偏离项，须转记 docs/memory.md）
+SUPPORT_LIMIT = 8
+# 注入预算：context block 超长截断（照搬 MemoryConfig.inject_max_chars）
+INJECT_MAX_CHARS = 12_000
+# 外部种子持久化键（metadata 表，JSON）
+EXTERNAL_SEED_STATE_KEY = "external_seed_state"
+
+
+def _parse_time(value: str) -> datetime:
+    text = value[:-1] + "+00:00" if value.endswith("Z") else value
+    return datetime.fromisoformat(text)
+
+
+class MemoryEngine:
+    """把提交的 turn 写成时间边图，并在边级做有界塑性学习。"""
+
+    def __init__(
+        self,
+        store: MemoryStore,
+        embedder: Embedder,
+        config: MemoryConfig,
+    ) -> None:
+        config.validate()
+        self.store = store
+        self.embedder = embedder
+        self.config = config
+        self.clock: PlasticityClock = store.get_or_init_clock()
+        self._edges: dict[int, Edge] = {}
+        self._lookup: dict[tuple[int, int, int], int] = {}
+        self._adjacency: dict[int, list[int]] = {}
+        for edge in store.load_edges():
+            if edge.edge_id is None:
+                continue
+            self._edges[edge.edge_id] = edge
+            self._lookup[(edge.kind, edge.source, edge.target)] = edge.edge_id
+            self._adjacency.setdefault(edge.source, []).append(edge.edge_id)
+            if edge.kind == MEMBERSHIP:
+                self._adjacency.setdefault(edge.target, []).append(edge.edge_id)
+        # 查询方持有的外部种子（query-owned evidence）；召回接入后由
+        # pre-turn 查询填充，commit 学习用它写 independent 信用
+        self.current_external: dict[int, float] = {}
+        self.current_event: int | None = None
+        self.last_external_seed_seconds: dict[int, float] = {}
+        raw_state = store.get_metadata(EXTERNAL_SEED_STATE_KEY)
+        if raw_state:
+            self.last_external_seed_seconds = {
+                int(node): float(seconds)
+                for node, seconds in json.loads(raw_state)
+            }
+        self.hubs: dict[int, HubRecord] = {
+            hub.node_id: hub for hub in store.load_hubs()
+        }
+
+    # ── 写路径 ────────────────────────────────────────────────────
+
+    def commit_turn(
+        self,
+        channel: str,
+        user_text: str,
+        assistant_text: str,
+        started_at: str | None = None,
+        evidence: dict[int, float] | None = None,
+    ) -> Turn:
+        """提交一个回合：embed → turn 节点 → 时钟推进 → 时间边学习 → hub。
+
+        evidence 为 pre-turn 召回的直接命中分（RetrievalTicket 语义的
+        内存简化）：作为查询方外部种子驱动本轮学习与信用记账。
+        """
+
+        turns = self.store.load_turns()
+        previous = turns[-1] if turns else None
+        start_dt = _parse_time(started_at) if started_at else datetime.now().astimezone()
+        gap: float | None = None
+        if previous is not None:
+            gap = max(0.0, (start_dt - _parse_time(previous.started_at)).total_seconds())
+
+        # embed 批量完成（缓存由注入的 embedder 负责）
+        vectors = self.embedder.embed_batch([user_text, assistant_text])
+        if len(vectors) != 2:
+            raise RuntimeError("embedding 返回数量与输入不一致")
+
+        node_id = previous.node_id + 1 if previous is not None else 0
+        committed_at = datetime.now().astimezone().isoformat()
+        turn = Turn(
+            node_id=node_id,
+            turn_id=f"turn-{node_id}",
+            channel=channel,
+            user_text=user_text,
+            assistant_text=assistant_text,
+            user_dense=vectors[0],
+            assistant_dense=vectors[1],
+            started_at=started_at or committed_at,
+            committed_at=committed_at,
+            inter_gap_seconds=gap,
+        )
+        self.store.upsert_turn(turn)
+
+        # 事件活动场：当前 1.0 + 上一 turn 延续先验 + 查询方种子融合
+        activity: dict[int, float] = {}
+        if previous is not None:
+            activity[previous.node_id] = CONTINUATION_ACTIVITY
+        activity[node_id] = 1.0
+        for seed_node, seed_value in (evidence or {}).items():
+            if seed_value > 0.0:
+                activity[seed_node] = max(
+                    activity.get(seed_node, 0.0), min(1.0, seed_value)
+                )
+        observed = set(activity)
+
+        # 1. 按真实间隔推进塑性时钟
+        self.clock.elapsed_seconds += gap or 0.0
+        self._observe_gap(gap or 0.0)
+        self.store.save_clock(self.clock)
+        self.current_event = node_id
+
+        # 2. 登记外部种子并在线学习复发间隔（prepare_retrieval 语义）
+        self._prepare_event(node_id, evidence)
+
+        # 3. 适应已暴露的时间边（活动节点的既有出边，Oja/LTD + 刺激）
+        self._adapt_temporal_relations(node_id, activity, observed)
+
+        # 4. 写当前事件的时间边（过去→当前 前向/反向）
+        integrated = self._integrated(activity)
+        self._update_temporal(
+            node_id,
+            integrated,
+            observed,
+            continuation=CONTINUATION_ACTIVITY if previous is not None else 0.0,
+            write_gain=SURPRISE_GAIN,
+        )
+
+        # 5. 时间边学习后：事件印迹 hub（成员边共适应 + 新 hub 写入）
+        self._learn_episodic_hub(node_id, observed)
+        return turn
+
+    def _prepare_event(
+        self, event: int, evidence: dict[int, float] | None
+    ) -> None:
+        """照搬 prepare_retrieval：只把查询方种子记为独立复发证据。"""
+
+        direct = {
+            node: value
+            for node, value in (evidence or {}).items()
+            if value > 0.0
+        }
+        self.current_external = dict(direct)
+        self.current_external[event] = 1.0
+        for node_id, credit in self.current_external.items():
+            if node_id == event:
+                continue
+            previous = self.last_external_seed_seconds.get(node_id)
+            if previous is not None:
+                self._observe_recurrence(
+                    self.clock.elapsed_seconds - previous, credit
+                )
+            self.last_external_seed_seconds[node_id] = self.clock.elapsed_seconds
+        self.store.set_metadata(
+            EXTERNAL_SEED_STATE_KEY,
+            json.dumps(sorted(self.last_external_seed_seconds.items())),
+        )
+
+    def _integrated(
+        self, activity: dict[int, float]
+    ) -> tuple[tuple[int, float], ...]:
+        """活动场幂化后和归一（Isla 以此替代 entmax15 自适应支持集）。"""
+
+        powered = [
+            (node, value ** self.config.activation_power)
+            for node, value in sorted(activity.items())
+            if value > 0.0
+        ]
+        total = math.fsum(weight for _, weight in powered)
+        if total <= 0.0:
+            return ()
+        return tuple((node, weight / total) for node, weight in powered)
+
+    def _update_temporal(
+        self,
+        event: int,
+        integrated: tuple[tuple[int, float], ...],
+        observed: set[int],
+        *,
+        continuation: float,
+        write_gain: float,
+    ) -> float:
+        """对支持集中的历史节点写/更新 过去→当前 前向边与反向边。"""
+
+        past = tuple((node, w) for node, w in integrated if node != event)
+        total = math.fsum(weight for _, weight in past)
+        if total == 0.0 or write_gain <= 0.0 or continuation <= 0.0:
+            return 0.0
+        written = 0.0
+        affected: set[tuple[int, int]] = set()
+        for node_id, weight in past:
+            forward = continuation * write_gain * weight / total
+            reverse = self.config.reverse_temporal_ratio * forward
+            written += self._upsert_temporal(
+                TEMPORAL_FORWARD, node_id, event, forward, observed
+            )
+            written += self._upsert_temporal(
+                TEMPORAL_BACKWARD, event, node_id, reverse, observed
+            )
+            affected.add((node_id, TEMPORAL_FORWARD))
+            affected.add((event, TEMPORAL_BACKWARD))
+        for source, kind in sorted(affected):
+            self._normalize_temporal_source(source, kind)
+        return written
+
+    def _upsert_temporal(
+        self,
+        kind: int,
+        source: int,
+        target: int,
+        signal: float,
+        observed: set[int],
+    ) -> float:
+        key = (kind, source, target)
+        edge_id = self._lookup.get(key)
+        if edge_id is None:
+            edge = Edge(
+                source=source,
+                target=target,
+                kind=kind,
+                weight=max(0.0, signal),
+                resource=math.exp(-max(0.0, signal)),
+                plasticity_threshold=-math.expm1(-(signal * signal)),
+                observed_credit=signal if source in observed and target in observed else 0.0,
+                recurrent_credit=0.0 if source in observed and target in observed else signal,
+                support_credit=max(0.0, signal),
+                independent_credit=math.sqrt(
+                    self.current_external.get(source, 0.0)
+                    * self.current_external.get(target, 0.0)
+                ),
+                last_support_seconds=self.clock.elapsed_seconds,
+                last_stimulated_seconds=self.clock.elapsed_seconds,
+                created_event=target,
+                last_updated=target,
+            )
+            edge.edge_id = self.store.upsert_edge(edge)
+            self._edges[edge.edge_id] = edge
+            self._lookup[key] = edge.edge_id
+            self._adjacency.setdefault(source, []).append(edge.edge_id)
+            return signal
+        edge = self._edges[edge_id]
+        # 学习刺激：先经 _stimulate_edge 消耗塑性资源，再按 Oja/Hebbian 权重更新
+        self._stimulate_edge(edge, signal)
+        old = edge.weight
+        updated = min(1.0, old + self.config.learning_rate * signal * (1.0 - old))
+        edge.weight = updated
+        edge.last_updated = target
+        is_observed = source in observed and target in observed
+        if is_observed:
+            edge.observed_credit += signal
+        else:
+            edge.recurrent_credit += signal
+        self._support_edge(
+            edge,
+            signal,
+            math.sqrt(
+                self.current_external.get(source, 0.0)
+                * self.current_external.get(target, 0.0)
+            ),
+        )
+        self.store.update_edge(edge)
+        return edge.weight - old
+
+    def _adapt_temporal_relations(
+        self,
+        event: int,
+        activity: dict[int, float],
+        observed: set[int],
+    ) -> None:
+        """对活动节点的既有时间边做方向性 Hebbian 预测与源侧 LTD。"""
+
+        selected = sorted(
+            {
+                edge_id
+                for node, value in activity.items()
+                if value > 0.0
+                for edge_id in self._adjacency.get(node, [])
+                if self._edges[edge_id].kind != MEMBERSHIP
+            }
+        )
+        for edge_id in selected:
+            edge = self._edges[edge_id]
+            source_activity = activity.get(edge.source, 0.0)
+            if source_activity == 0.0:
+                continue
+            old = edge.weight
+            target_activity = activity.get(edge.target, 0.0)
+            eligibility, _ = self._stimulate_edge(edge, source_activity)
+            delta = (
+                self.config.learning_rate
+                * eligibility
+                * source_activity
+                * (target_activity - source_activity * old)
+            )
+            updated = max(0.0, old + delta)
+            edge.weight = updated
+            edge.last_updated = event
+            credit = source_activity * target_activity
+            if edge.source in observed and edge.target in observed:
+                edge.observed_credit += credit
+            else:
+                edge.recurrent_credit += credit
+            independent = math.sqrt(
+                self.current_external.get(edge.source, 0.0)
+                * self.current_external.get(edge.target, 0.0)
+            )
+            self._support_edge(
+                edge,
+                math.sqrt(source_activity * target_activity),
+                independent,
+            )
+            self.store.update_edge(edge)
+            self._normalize_temporal_source(edge.source, edge.kind)
+
+    # ── 边级塑性原语（照搬 graph.py）─────────────────────────────
+
+    @property
+    def resource_tau_seconds(self) -> float:
+        """在线学习的短-长间隔边界（resource 恢复尺度）。"""
+
+        if self.clock.short_log_gap is None:
+            return 1.0
+        if self.clock.long_log_gap is None:
+            return math.exp(self.clock.short_log_gap)
+        return math.exp((self.clock.short_log_gap + self.clock.long_log_gap) / 2.0)
+
+    @property
+    def threshold_tau_seconds(self) -> float:
+        """在线学习的长活动尺度（threshold 恢复尺度）。"""
+
+        if self.clock.long_log_gap is not None:
+            return math.exp(self.clock.long_log_gap)
+        if self.clock.short_log_gap is not None:
+            return math.exp(self.clock.short_log_gap)
+        return 1.0
+
+    def _recover_plasticity(
+        self,
+        resource: float,
+        threshold: float,
+        last_stimulated: float,
+    ) -> tuple[float, float]:
+        if not math.isfinite(last_stimulated):
+            return resource, threshold
+        elapsed = self.clock.elapsed_seconds - last_stimulated
+        if elapsed < 0.0:
+            raise ValueError("plasticity state cannot move backwards in time")
+        recovered = 1.0 - (1.0 - resource) * math.exp(
+            -elapsed / self.resource_tau_seconds
+        )
+        lowered = threshold * math.exp(-elapsed / self.threshold_tau_seconds)
+        return recovered, lowered
+
+    def _stimulate_edge(self, edge: Edge, activity: float) -> tuple[float, float]:
+        """消耗一次塑性资源并抬升阈值，返回资源门控的资格因子。"""
+
+        resource, threshold = self._recover_plasticity(
+            edge.resource,
+            edge.plasticity_threshold,
+            edge.last_stimulated_seconds,
+        )
+        eligibility = self._eligibility(resource, threshold, activity)
+        edge.resource = resource * math.exp(-activity)
+        edge.plasticity_threshold = self._raised_threshold(threshold, activity)
+        edge.last_stimulated_seconds = self.clock.elapsed_seconds
+        return eligibility, threshold
+
+    @staticmethod
+    def _eligibility(resource: float, threshold: float, activity: float) -> float:
+        drive = activity * max(activity - threshold, 0.0)
+        return resource * -math.expm1(-drive)
+
+    @staticmethod
+    def _raised_threshold(threshold: float, activity: float) -> float:
+        return threshold + (1.0 - threshold) * -math.expm1(-(activity * activity))
+
+    def _support_edge(
+        self,
+        edge: Edge,
+        credit: float,
+        independent_credit: float,
+    ) -> None:
+        """连续共活动对边的部分再固化（renewal 语义推进 last_support）。"""
+
+        if credit <= 0.0:
+            return
+        previous = edge.last_support_seconds
+        spacing = self.clock.elapsed_seconds - previous
+        if spacing < 0.0:
+            raise ValueError("relation support cannot move backwards in time")
+        renewal = -math.expm1(-credit)
+        edge.last_support_seconds = previous + renewal * spacing
+        edge.support_credit += credit
+        edge.independent_credit += independent_credit
+
+    def _observe_gap(self, gap_seconds: float) -> None:
+        """按对数距离分桶的增量均值维护两个几何间隔尺度。"""
+
+        if gap_seconds <= 0.0:
+            return
+        value = math.log(gap_seconds)
+        if self.clock.short_log_gap is None:
+            self.clock.short_log_gap = value
+            self.clock.short_gap_count = 1
+            return
+        if self.clock.long_log_gap is None:
+            if value < self.clock.short_log_gap:
+                self.clock.long_log_gap = self.clock.short_log_gap
+                self.clock.long_gap_count = self.clock.short_gap_count
+                self.clock.short_log_gap = value
+                self.clock.short_gap_count = 1
+            else:
+                self.clock.long_log_gap = value
+                self.clock.long_gap_count = 1
+            return
+        short_distance = abs(value - self.clock.short_log_gap)
+        long_distance = abs(value - self.clock.long_log_gap)
+        if short_distance <= long_distance:
+            self.clock.short_gap_count += 1
+            self.clock.short_log_gap += (
+                value - self.clock.short_log_gap
+            ) / self.clock.short_gap_count
+        else:
+            self.clock.long_gap_count += 1
+            self.clock.long_log_gap += (
+                value - self.clock.long_log_gap
+            ) / self.clock.long_gap_count
+        if self.clock.short_log_gap > self.clock.long_log_gap:
+            self.clock.short_log_gap, self.clock.long_log_gap = (
+                self.clock.long_log_gap,
+                self.clock.short_log_gap,
+            )
+            self.clock.short_gap_count, self.clock.long_gap_count = (
+                self.clock.long_gap_count,
+                self.clock.short_gap_count,
+            )
+
+    def _observe_recurrence(self, gap_seconds: float, credit: float) -> None:
+        """以信用加权的在线双对数正态复发模型更新。"""
+
+        if gap_seconds <= 0.0 or credit <= 0.0:
+            return
+        value = math.log(gap_seconds)
+        clock = self.clock
+
+        if clock.recurrence_log_mean is None:
+            clock.recurrence_log_mean = value
+            clock.recurrence_weight = credit
+        else:
+            total = clock.recurrence_weight + credit
+            delta = value - clock.recurrence_log_mean
+            clock.recurrence_log_mean += credit * delta / total
+            clock.recurrence_log_m2 += (
+                credit * delta * (value - clock.recurrence_log_mean)
+            )
+            clock.recurrence_weight = total
+
+        if clock.short_recurrence_log_gap is None:
+            clock.short_recurrence_log_gap = value
+            clock.short_recurrence_weight = credit
+            return
+        if clock.long_recurrence_log_gap is None:
+            if value < clock.short_recurrence_log_gap:
+                clock.long_recurrence_log_gap = clock.short_recurrence_log_gap
+                clock.long_recurrence_log_m2 = clock.short_recurrence_log_m2
+                clock.long_recurrence_weight = clock.short_recurrence_weight
+                clock.short_recurrence_log_gap = value
+                clock.short_recurrence_log_m2 = 0.0
+                clock.short_recurrence_weight = credit
+            else:
+                clock.long_recurrence_log_gap = value
+                clock.long_recurrence_weight = credit
+            return
+
+        short_distance = abs(value - clock.short_recurrence_log_gap)
+        long_distance = abs(value - clock.long_recurrence_log_gap)
+        if short_distance <= long_distance:
+            total = clock.short_recurrence_weight + credit
+            delta = value - clock.short_recurrence_log_gap
+            clock.short_recurrence_log_gap += credit * delta / total
+            clock.short_recurrence_log_m2 += (
+                credit * delta * (value - clock.short_recurrence_log_gap)
+            )
+            clock.short_recurrence_weight = total
+        else:
+            total = clock.long_recurrence_weight + credit
+            delta = value - clock.long_recurrence_log_gap
+            clock.long_recurrence_log_gap += credit * delta / total
+            clock.long_recurrence_log_m2 += (
+                credit * delta * (value - clock.long_recurrence_log_gap)
+            )
+            clock.long_recurrence_weight = total
+        if clock.short_recurrence_log_gap > clock.long_recurrence_log_gap:
+            (
+                clock.short_recurrence_log_gap,
+                clock.long_recurrence_log_gap,
+            ) = (
+                clock.long_recurrence_log_gap,
+                clock.short_recurrence_log_gap,
+            )
+            (
+                clock.short_recurrence_log_m2,
+                clock.long_recurrence_log_m2,
+            ) = (
+                clock.long_recurrence_log_m2,
+                clock.short_recurrence_log_m2,
+            )
+            (
+                clock.short_recurrence_weight,
+                clock.long_recurrence_weight,
+            ) = (
+                clock.long_recurrence_weight,
+                clock.short_recurrence_weight,
+            )
+
+    # ── retention 与预算归一 ──────────────────────────────────────
+
+    def recurrence_survival(self, age_seconds: float) -> float:
+        """在线双对数正态复发生存函数（retention 的形状）。"""
+
+        if age_seconds <= 0.0 or self.clock.recurrence_log_m2 == 0.0:
+            return 1.0
+        total = self.clock.short_recurrence_weight + self.clock.long_recurrence_weight
+        if total == 0.0:
+            return 1.0
+        log_age = math.log(age_seconds)
+        survival = 0.0
+        components = (
+            (
+                self.clock.short_recurrence_log_gap,
+                self.clock.short_recurrence_log_m2,
+                self.clock.short_recurrence_weight,
+            ),
+            (
+                self.clock.long_recurrence_log_gap,
+                self.clock.long_recurrence_log_m2,
+                self.clock.long_recurrence_weight,
+            ),
+        )
+        pooled_sigma = math.sqrt(
+            self.clock.recurrence_log_m2 / self.clock.recurrence_weight
+        )
+        for mean, m2, weight in components:
+            if mean is None or weight == 0.0:
+                continue
+            sigma = math.sqrt(m2 / weight) if m2 > 0.0 else pooled_sigma
+            if sigma == 0.0:
+                component = float(log_age < mean)
+            else:
+                z_score = (log_age - mean) / (math.sqrt(2.0) * sigma)
+                component = 0.5 * math.erfc(z_score)
+            survival += weight * component / total
+        return survival
+
+    def retention_factor(self, edge: Edge) -> float:
+        """当前可及性 = 学到的复发生存函数（forgetting 关闭时恒 1）。"""
+
+        if not self.config.forgetting_enabled:
+            return 1.0
+        age = self.clock.elapsed_seconds - edge.last_support_seconds
+        if age < 0.0:
+            raise ValueError("retention state cannot move backwards in time")
+        return self.recurrence_survival(age)
+
+    def effective_weight(self, edge: Edge) -> float:
+        """原始强度 × 当前可及性。"""
+
+        return edge.weight * self.retention_factor(edge)
+
+    def _normalize_temporal_source(self, source: int, kind: int) -> float:
+        """单一源节点同向出边权重和按预算归一。"""
+
+        edges = [
+            self._edges[edge_id]
+            for edge_id in self._adjacency.get(source, [])
+            if self._edges[edge_id].kind == kind
+            and self._edges[edge_id].source == source
+        ]
+        total = math.fsum(edge.weight for edge in edges)
+        budget = (
+            self.config.recurrent_budget
+            if kind == TEMPORAL_FORWARD
+            else self.config.reverse_temporal_ratio * self.config.recurrent_budget
+        )
+        if total <= budget:
+            return 0.0
+        scale = budget / total
+        inhibited = 0.0
+        for edge in edges:
+            old = edge.weight
+            edge.weight = old * scale
+            inhibited += old - edge.weight
+            self.store.update_edge(edge)
+        return inhibited
+
+    # ── 情景印迹 hub（照搬 graph.py 的 _create_hub/_adapt_exposed_hubs/
+    #    _event_activity，支持集以 top-8 截断替代 entmax15）──────────
+
+    def _learn_episodic_hub(self, event: int, observed: set[int]) -> int | None:
+        """时间边学习后：构造事件活动场 → 成员边共适应 → 支持集≥2 建 hub。
+
+        读路径零突变：本方法只在 commit 内运行，学习不发生在检索路径。
+        """
+
+        activity = self._event_activity(event)
+        # 已暴露 hub 的成员边 Oja 共适应（先适应，再写新 hub）
+        self._adapt_exposed_hubs(event, activity, observed)
+        support = self._support_set(activity)
+        if len(support) < 2:
+            return None
+        return self._create_hub(
+            event,
+            support,
+            activity,
+            observed,
+            threshold=self._modification_threshold(activity),
+            write_gain=SURPRISE_GAIN,
+        )
+
+    def _event_activity(self, event: int) -> dict[int, float]:
+        """当前事件活动场：当前节点 1.0，邻居按 effective_weight
+        （weight×retention）峰值归一后取 max 融合，再融合查询方种子。"""
+
+        activity = {event: 1.0}
+        masses: list[tuple[int, float]] = []
+        for edge_id in self._adjacency.get(event, []):
+            edge = self._edges[edge_id]
+            mass = self.effective_weight(edge)
+            if mass <= 0.0:
+                continue
+            if edge.kind == MEMBERSHIP:
+                neighbor = edge.target if edge.source == event else edge.source
+            else:
+                if edge.source != event:
+                    continue
+                neighbor = edge.target
+            masses.append((neighbor, mass))
+        if masses:
+            peak = max(mass for _, mass in masses)
+            for neighbor, mass in masses:
+                activity[neighbor] = max(
+                    activity.get(neighbor, 0.0), mass / peak
+                )
+        for node, value in self.current_external.items():
+            if value > 0.0:
+                activity[node] = max(activity.get(node, 0.0), min(1.0, value))
+        return activity
+
+    def _support_set(
+        self, activity: dict[int, float]
+    ) -> tuple[tuple[int, float], ...]:
+        """activity^activation_power 降序取 top-8，和归一为支持集权重。
+
+        偏离记录：原版 _integrated_members 用 entmax15 自适应稀疏支持集，
+        Isla 以 top-8 截断 + 线性和归一替代（早晨转记假设清单）。
+        """
+
+        powered = sorted(
+            (
+                (node, value ** self.config.activation_power)
+                for node, value in activity.items()
+                if value > 0.0
+            ),
+            key=lambda item: (-item[1], item[0]),
+        )[:SUPPORT_LIMIT]
+        total = math.fsum(weight for _, weight in powered)
+        if total <= 0.0:
+            return ()
+        return tuple((node, weight / total) for node, weight in powered)
+
+    @staticmethod
+    def _modification_threshold(activity: dict[int, float]) -> float:
+        """dot(v, v)/sum(v)：本轮活动场的可塑性阈值快照。"""
+
+        values = [v for v in activity.values() if v > 0.0]
+        total = math.fsum(values)
+        if total <= 0.0:
+            return 0.0
+        return math.fsum(v * v for v in values) / total
+
+    def _adapt_exposed_hubs(
+        self,
+        event: int,
+        activity: dict[int, float],
+        observed: set[int],
+    ) -> None:
+        """共活动强化成员边、抑制失去支持成员（Oja 共适应）。"""
+
+        exposed = sorted(
+            {
+                self._edges[edge_id].target
+                for node, value in activity.items()
+                if value > 0.0
+                for edge_id in self._adjacency.get(node, [])
+                if self._edges[edge_id].kind == MEMBERSHIP
+            }
+        )
+        affected_members: set[int] = set()
+        for hub_node in exposed:
+            hub = self.hubs.get(hub_node)
+            if hub is None:
+                continue
+            edges = hub.member_edge_ids
+            hub_activity = math.fsum(
+                self.effective_weight(self._edges[edge_id])
+                * activity.get(self._edges[edge_id].source, 0.0)
+                for edge_id in edges
+            )
+            if hub_activity == 0.0:
+                continue
+            external_total = math.fsum(
+                self.current_external.get(self._edges[edge_id].source, 0.0)
+                for edge_id in edges
+            )
+            for edge_id in edges:
+                edge = self._edges[edge_id]
+                old = edge.weight
+                member = edge.source
+                member_activity = activity.get(member, 0.0)
+                eligibility, _ = self._stimulate_edge(edge, hub_activity)
+                delta = (
+                    self.config.learning_rate
+                    * eligibility
+                    * hub_activity
+                    * (member_activity - hub_activity * old)
+                )
+                updated = max(0.0, old + delta)
+                edge.weight = updated
+                edge.last_updated = event
+                if member_activity > 0.0:
+                    if member in observed:
+                        edge.observed_credit += member_activity
+                    else:
+                        edge.recurrent_credit += member_activity
+                member_external = self.current_external.get(member, 0.0)
+                independent = math.sqrt(
+                    member_external * max(0.0, external_total - member_external)
+                )
+                self._support_edge(
+                    edge,
+                    math.sqrt(member_activity * hub_activity),
+                    independent,
+                )
+                self.store.update_edge(edge)
+                affected_members.add(member)
+            self._normalize_hub(hub_node)
+        for member in sorted(affected_members):
+            self._normalize_membership_source(member)
+
+    def _create_hub(
+        self,
+        event: int,
+        support: tuple[tuple[int, float], ...],
+        activity: dict[int, float],
+        observed: set[int],
+        *,
+        threshold: float,
+        write_gain: float,
+    ) -> int | None:
+        """为当前事件写一个印迹 hub 与成员 membership 边（初始权重按
+        成员 entmax 前权重×write_gain×log1p(成员数) 尺度后预算归一）。"""
+
+        if len(support) < 2 or write_gain <= 0.0:
+            return None
+        multiplicity = math.log1p(len(support))
+        raw = [
+            (
+                node,
+                (activity[node] ** self.config.activation_power)
+                * multiplicity
+                * write_gain,
+            )
+            for node, _ in support
+        ]
+        total = math.fsum(weight for _, weight in raw)
+        scale = min(1.0, self.config.recurrent_budget / total)
+        hub_node = self.store.turn_count() + event
+        support_by_node = dict(support)
+        external_total = math.fsum(
+            self.current_external.get(node, 0.0) for node, _ in raw
+        )
+        member_edges: list[int] = []
+        for node, weighted_raw in raw:
+            weighted = weighted_raw * scale
+            member_activity = support_by_node[node]
+            member_external = self.current_external.get(node, 0.0)
+            independent = write_gain * math.sqrt(
+                member_external * max(0.0, external_total - member_external)
+            )
+            support_credit = write_gain * math.sqrt(
+                member_activity * max(0.0, 1.0 - member_activity)
+            )
+            edge = Edge(
+                source=node,
+                target=hub_node,
+                kind=MEMBERSHIP,
+                weight=weighted,
+                resource=math.exp(-max(0.0, weighted)),
+                plasticity_threshold=-math.expm1(-(weighted * weighted)),
+                observed_credit=weighted if node in observed else 0.0,
+                recurrent_credit=0.0 if node in observed else weighted,
+                support_credit=support_credit,
+                independent_credit=independent,
+                last_support_seconds=self.clock.elapsed_seconds,
+                last_stimulated_seconds=self.clock.elapsed_seconds,
+                created_event=event,
+                last_updated=event,
+            )
+            edge.edge_id = self.store.upsert_edge(edge)
+            self._edges[edge.edge_id] = edge
+            self._lookup[(edge.kind, edge.source, edge.target)] = edge.edge_id
+            self._adjacency.setdefault(edge.source, []).append(edge.edge_id)
+            self._adjacency.setdefault(edge.target, []).append(edge.edge_id)
+            member_edges.append(edge.edge_id)
+        for node, _ in raw:
+            self._normalize_membership_source(node)
+        hub = HubRecord(
+            node_id=hub_node,
+            created_event=event,
+            threshold=threshold,
+            innovation_mass=math.fsum(
+                self._edges[edge_id].weight for edge_id in member_edges
+            ),
+            member_edge_ids=tuple(member_edges),
+        )
+        self.store.upsert_hub(hub)
+        self.hubs[hub_node] = hub
+        return hub_node
+
+    def _normalize_hub(self, hub_node: int) -> float:
+        """单一 hub 的成员边权重和按 recurrent_budget 归一。"""
+
+        hub = self.hubs.get(hub_node)
+        if hub is None:
+            return 0.0
+        edges = [self._edges[edge_id] for edge_id in hub.member_edge_ids]
+        total = math.fsum(edge.weight for edge in edges)
+        budget = self.config.recurrent_budget
+        if total <= budget:
+            return 0.0
+        scale = budget / total
+        inhibited = 0.0
+        for edge in edges:
+            old = edge.weight
+            edge.weight = old * scale
+            inhibited += old - edge.weight
+            self.store.update_edge(edge)
+        return inhibited
+
+    def _normalize_membership_source(self, source: int) -> float:
+        """单个成员的全部 membership 出边权重和按预算归一。"""
+
+        edges = [
+            self._edges[edge_id]
+            for edge_id in self._adjacency.get(source, [])
+            if self._edges[edge_id].kind == MEMBERSHIP
+            and self._edges[edge_id].source == source
+        ]
+        total = math.fsum(edge.weight for edge in edges)
+        budget = self.config.recurrent_budget
+        if total <= budget:
+            return 0.0
+        scale = budget / total
+        inhibited = 0.0
+        for edge in edges:
+            old = edge.weight
+            edge.weight = old * scale
+            inhibited += old - edge.weight
+            self.store.update_edge(edge)
+        return inhibited
+
+    def hub_members(self, hub_node: int) -> tuple[int, ...]:
+        """hub 成员节点（容错：未知/无 hub 时返回空）。"""
+
+        hub = self.hubs.get(hub_node)
+        if hub is None:
+            return ()
+        return tuple(
+            self._edges[edge_id].source
+            for edge_id in hub.member_edge_ids
+            if edge_id in self._edges
+        )
+
+    # ── 召回（residual_push 扩散 + retention 遗忘）与注入 ─────────
+
+    @contextmanager
+    def _read_frame(self):
+        """读路径零突变：帧内时钟与外部种子状态在退出时回滚。"""
+
+        clock_snapshot = replace(self.clock)
+        external_snapshot = dict(self.current_external)
+        seeds_snapshot = dict(self.last_external_seed_seconds)
+        try:
+            yield
+        finally:
+            self.clock = clock_snapshot
+            self.current_external = external_snapshot
+            self.last_external_seed_seconds = seeds_snapshot
+
+    def recall(self, query_text: str, limit: int = 8) -> list[RecallHit]:
+        """召回：dense 种子 → residual_push 扩散 → 单通道取 limit 条。
+
+        只读不写库（可回滚帧内运行）；直接命中（seed>0）进左脑精确
+        通道，仅靠图扩散到达的进右脑联想通道，各自按 started_at 降序。
+        """
+
+        with self._read_frame():
+            return self._recall_inner(query_text, limit)
+
+    def _recall_inner(self, query_text: str, limit: int) -> list[RecallHit]:
+        text = query_text.strip()
+        if not text or limit <= 0:
+            return []
+        query = self.embedder.embed(text)
+        seeds = self._dense_seeds(query)
+        reserve = self._residual_push(seeds)
+        turns = {turn.node_id: turn for turn in self.store.load_turns()}
+        candidates: list[RecallHit] = []
+        for node, mass in reserve.items():
+            turn = turns.get(node)
+            if turn is None or mass <= 0.0:
+                continue
+            seed_value = seeds.get(node, 0.0)
+            candidates.append(
+                RecallHit(
+                    node_id=node,
+                    turn_id=turn.turn_id,
+                    user_text=turn.user_text,
+                    assistant_text=turn.assistant_text,
+                    started_at=turn.started_at,
+                    score=mass,
+                    seed=seed_value,
+                    direct=seed_value > 0.0,
+                )
+            )
+        # 单 limit（偏离：原版 dense min(5,limit) + completion 40 双层）
+        candidates.sort(key=lambda hit: (-hit.score, hit.node_id))
+        picked = candidates[:limit]
+        by_time = lambda hit: _parse_time(hit.started_at)  # noqa: E731
+        direct_lane = sorted(
+            (hit for hit in picked if hit.direct), key=by_time, reverse=True
+        )
+        graph_lane = sorted(
+            (hit for hit in picked if not hit.direct), key=by_time, reverse=True
+        )
+        return direct_lane + graph_lane
+
+    def _dense_seeds(self, query: tuple[float, ...]) -> dict[int, float]:
+        """各 turn 的 user/assistant 向量与 query 的最大点积（L2 下即余弦）。"""
+
+        seeds: dict[int, float] = {}
+        for turn in self.store.load_turns():
+            scores = [
+                _dot(query, vector)
+                for vector in (turn.user_dense, turn.assistant_dense)
+                if vector is not None
+            ]
+            if scores and max(scores) > 0.0:
+                seeds[turn.node_id] = max(scores)
+        return seeds
+
+    def _transitions(
+        self, node_id: int
+    ) -> tuple[tuple[tuple[int, float], ...], float]:
+        """归一化出边转移质量（effective_weight；无转移时留 unspread）。"""
+
+        weighted: list[tuple[int, float]] = []
+        for edge_id in self._adjacency.get(node_id, []):
+            edge = self._edges[edge_id]
+            weight = self.effective_weight(edge)
+            if weight <= 0.0:
+                continue
+            target: int | None = None
+            if edge.kind == MEMBERSHIP:
+                target = edge.target if edge.source == node_id else edge.source
+            elif edge.source == node_id:
+                target = edge.target
+            if target is not None:
+                weighted.append((target, weight))
+        total = math.fsum(weight for _, weight in weighted)
+        if total == 0.0:
+            return (), 1.0
+        spread = -math.expm1(-total)
+        return (
+            tuple(
+                (target, spread * weight / total)
+                for target, weight in weighted
+            ),
+            1.0 - spread,
+        )
+
+    def _residual_push(
+        self,
+        seed: dict[int, float],
+        *,
+        restart: float | None = None,
+        tolerance: float | None = None,
+    ) -> dict[int, float]:
+        """残差推送（照搬 domain/diffusion.py，indexed max-heap 简化为
+        heapq 惰性删除）：restart 留在原地，其余沿转移质量扩散至收敛。
+
+        回注分布用种子的归一化副本（初始残差仍按原始余弦强度），
+        保证每轮 settle 的出质量恰为 (1-restart)·v，步进收缩必收敛。
+        """
+
+        restart = self.config.restart if restart is None else restart
+        tolerance = self.config.tolerance if tolerance is None else tolerance
+        if not seed:
+            return {}
+        total_seed = math.fsum(seed.values())
+        reseed = (
+            {node: value / total_seed for node, value in seed.items()}
+            if total_seed > 0.0
+            else {}
+        )
+        residual = dict(seed)
+        reserve: dict[int, float] = {}
+        heap = [(-value, node) for node, value in seed.items()]
+        heapq.heapify(heap)
+        pushes = 0
+        while heap:
+            if math.fsum(residual.values()) <= tolerance:
+                break
+            _neg, node = heapq.heappop(heap)
+            value = residual.pop(node, 0.0)
+            if value <= 0.0:
+                continue  # 陈旧堆项（已被更大残差取代）
+            reserve[node] = reserve.get(node, 0.0) + restart * value
+            propagated = (1.0 - restart) * value
+            transitions, unspread = self._transitions(node)
+            for target, probability in transitions:
+                addition = propagated * probability
+                if addition != 0.0:
+                    residual[target] = residual.get(target, 0.0) + addition
+                    heapq.heappush(heap, (-residual[target], target))
+            for target, probability in reseed.items():
+                addition = propagated * unspread * probability
+                if addition != 0.0:
+                    residual[target] = residual.get(target, 0.0) + addition
+                    heapq.heappush(heap, (-residual[target], target))
+            pushes += 1
+            if pushes >= 100_000:  # 防御性熔断（toy 规模不会触达）
+                break
+        return reserve
+
+    # ── 注入文案（照搬 engine._context_block 两段式）─────────────
+
+    def context_block(
+        self,
+        hits: list[RecallHit],
+        *,
+        now: datetime | None = None,
+        inject_max_chars: int = INJECT_MAX_CHARS,
+    ) -> str:
+        """渲染左右脑两段式记忆块；无召回渲染为空。"""
+
+        if not hits:
+            return ""
+        now = now or datetime.now().astimezone()
+        parts = [f"# Memory now={now:%m-%d}"]
+        direct = [hit for hit in hits if hit.direct]
+        graph = [hit for hit in hits if not hit.direct]
+        if direct:
+            parts.append(
+                self._format_lane("## 左脑记忆：精确回忆", direct, now)
+            )
+        if graph:
+            parts.append(
+                self._format_lane("## 右脑联想：潜意识第一反应", graph, now)
+            )
+        text = "\n\n".join(parts)
+        if len(text) <= inject_max_chars:
+            return text
+        omitted = len(text) - inject_max_chars
+        return (
+            text[:inject_max_chars].rstrip()
+            + f"\n...[Memory 已截断 {omitted} 字]"
+        )
+
+    @staticmethod
+    def _format_lane(
+        title: str, hits: list[RecallHit], now: datetime
+    ) -> str:
+        lines = [title]
+        for hit in hits:
+            timestamp = _parse_time(hit.started_at)
+            lines.append(
+                f"- user={json.dumps(hit.user_text, ensure_ascii=False)} "
+                f"assistant={json.dumps(_assistant_preview(hit.assistant_text), ensure_ascii=False)} "
+                f"t={timestamp:%m-%d}"
+            )
+        return "\n".join(lines)
+
+
+def _assistant_preview(text: str) -> str:
+    normalized = " ".join(text.split())
+    if len(normalized) <= 50:
+        return normalized
+    return normalized[:50] + "..."
+
+
+def _dot(a: tuple[float, ...], b: tuple[float, ...]) -> float:
+    return math.fsum(x * y for x, y in zip(a, b))

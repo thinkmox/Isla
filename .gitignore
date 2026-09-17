@@ -10,4 +10,5 @@ automation/night_log.md
 automation/failures.md
 automation/prompt.txt
 config.json
-memory/
+# 仅忽略仓库根的 VEDA live 目录；不得误伤 agent/memory/ 代码包
+/memory/
