@@ -94,11 +94,15 @@ async def main(config_path: str = "config.json") -> None:
     agent_loop, bus = build_agent(config_path)
     cli = CLIChannel(bus)
 
-    await asyncio.gather(
-        agent_loop.run(),
-        cli.run(),
-        bus.dispatch_outbound(),
-    )
+    loop_task = asyncio.create_task(agent_loop.run())
+    bus_task = asyncio.create_task(bus.dispatch_outbound())
+    try:
+        # CLI 是生命周期锚点：用户 exit / Ctrl+C / EOF 即整体收停
+        await cli.run()
+    finally:
+        agent_loop.stop()
+        bus.stop()
+        await asyncio.gather(loop_task, bus_task, return_exceptions=True)
 
 
 async def run_once(text: str, config_path: str = "config.json") -> None:

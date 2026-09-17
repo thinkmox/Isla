@@ -34,6 +34,9 @@ class CLIChannel:
                 user_input = await _read_line()
             except (EOFError, KeyboardInterrupt):
                 break
+            if user_input == "":
+                # stdin EOF（管道/重定向结束）：readline 返回空串而非抛 EOFError
+                break
 
             text = user_input.strip()
             if not text:
