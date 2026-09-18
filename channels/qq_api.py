@@ -52,6 +52,7 @@ class OneBotClient:
         self._connect = connect
         self._conn: Any = None
         self._recv_task: asyncio.Task | None = None
+        self._dead = False  # receive 循环已终止（连接断开）
         self._echo = 0
         self._pending: dict[Any, asyncio.Future] = {}
         self._events: asyncio.Queue = asyncio.Queue()
@@ -70,7 +71,13 @@ class OneBotClient:
             )
         else:
             self._conn = await self._connect(self.url)
+        self._dead = False
         self._recv_task = asyncio.create_task(self._receive_loop())
+
+    @property
+    def connected(self) -> bool:
+        """连接是否存活（receive 循环已终止即视为断开）。"""
+        return self._conn is not None and not self._dead
 
     async def close(self) -> None:
         """停 receive task、关连接；异常吞掉，二次 close 安全。"""
@@ -113,6 +120,7 @@ class OneBotClient:
         except Exception as e:
             logger.warning("[qq] OneBot 接收循环结束: %s", e)
         finally:
+            self._dead = True
             # 连接已终结：挂起的 call 立即失败，不等 30s 超时
             for fut in self._pending.values():
                 if not fut.done():

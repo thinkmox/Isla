@@ -1,0 +1,162 @@
+"""QQ 渠道（E7，语义等价重建）。
+
+语义来源：常规设计 infra/channels/qq_channel.py 的 _is_allowed 白名单、
+私聊与群聊入站、chat_id 约定（私聊=user_id，群聊=gqq:{group_id} 且
+会话按群共享）、send 私群路由 + CLI 式 bus 收发；群过滤经
+qq_utils.group_should_process。/stop 中断、图片下载进附件、trace 合并
+转发过程记录、user_map 索引、v3 ingress 运行时不移植（见
+NOTES/qq-assumptions.md）。
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+
+from bus.events import InboundMessage
+from bus.queue import MessageBus
+from channels.qq_utils import (
+    extract_text,
+    group_chat_id,
+    group_should_process,
+    parse_group_chat_id,
+    parse_groups,
+)
+
+logger = logging.getLogger(__name__)
+
+CHANNEL = "qq"
+
+_EVENT_POLL_S = 1.0  # 内层循环取事件超时：顺带探测连接存活（重连步用）
+
+
+class QQChannel:
+    """入站事件处理 + 出站按 gqq: 前缀路由（一问一答串行，整条发送）。"""
+
+    def __init__(
+        self,
+        bus: MessageBus,
+        client,
+        bot_uin,
+        allow_from: list | None = None,
+        groups: list[dict] | None = None,
+        reconnect_backoff_s: float = 3.0,
+    ) -> None:
+        self.bus = bus
+        self.client = client
+        self.bot_uin = str(bot_uin)
+        self._allow_from = {str(u) for u in allow_from} if allow_from else set()
+        self._groups = parse_groups(groups)
+        self._reconnect_backoff_s = reconnect_backoff_s
+        bus.subscribe_outbound(CHANNEL, self._on_response)
+        self._reply_chat_id: str | None = None
+        self._response_ready = asyncio.Event()
+
+    def is_allowed(self, user_id) -> bool:
+        """原 _is_allowed 语义：空白名单放行所有；str(user_id) 精确命中。"""
+        if not self._allow_from:
+            return True
+        return str(user_id) in self._allow_from
+
+    async def handle_event(self, event: dict) -> bool:
+        """处理一条 OneBot 事件：仅私聊/群聊文本且过滤放行时投递 bus 并
+        等待回复发送完成（一问一答串行，参照 E6 Telegram 渠道）。"""
+        if event.get("post_type") != "message":
+            return False
+        message_type = event.get("message_type")
+        if message_type == "private":
+            return await self._handle_private(event)
+        if message_type == "group":
+            return await self._handle_group(event)
+        return False
+
+    async def _handle_private(self, event: dict) -> bool:
+        user_id = str(event.get("user_id"))
+        if not self.is_allowed(user_id):
+            logger.warning("[qq] 拒绝未授权用户  user_id=%s", user_id)
+            return False
+        text = extract_text(event.get("raw_message") or "")
+        if not text:
+            logger.info("[qq] 忽略私聊消息（纯文本为空）  user_id=%s", user_id)
+            return False
+        self._reply_chat_id = user_id
+        self._response_ready.clear()
+        logger.info("[qq] 收到私聊消息  user_id=%s", user_id)
+        await self.bus.publish_inbound(InboundMessage(
+            channel=CHANNEL, sender=user_id, chat_id=user_id, content=text,
+        ))
+        # 回复发送完成后才处理下一条事件
+        await self._response_ready.wait()
+        return True
+
+    async def _handle_group(self, event: dict) -> bool:
+        group_id = str(event.get("group_id"))
+        cfg = self._groups.get(group_id)
+        if cfg is None:
+            logger.info("[qq] 忽略未配置群  group_id=%s", group_id)
+            return False
+        user_id = str(event.get("user_id"))
+        raw_message = event.get("raw_message") or ""
+        if not group_should_process(cfg, user_id, raw_message, self.bot_uin):
+            return False
+        text = extract_text(raw_message)
+        if not text:
+            logger.info(
+                "[qq] 忽略群聊消息（纯文本为空）  group_id=%s  user_id=%s",
+                group_id, user_id,
+            )
+            return False
+        # chat_id = gqq:{group_id}，会话按群共享
+        chat_id = group_chat_id(group_id)
+        self._reply_chat_id = chat_id
+        self._response_ready.clear()
+        logger.info(
+            "[qq] 收到群聊消息  group_id=%s  user_id=%s", group_id, user_id,
+        )
+        await self.bus.publish_inbound(InboundMessage(
+            channel=CHANNEL, sender=user_id, chat_id=chat_id, content=text,
+        ))
+        await self._response_ready.wait()
+        return True
+
+    async def _on_response(self, msg) -> None:
+        """只消费本渠道出站：按 gqq: 前缀路由到 send_group_msg /
+        send_private_msg；整条发送不切分（QQ 无硬性文本长度上限，常规设计
+        同此）；finally 恒置事件——出站失败不卡渠道。"""
+        try:
+            if getattr(msg, "channel", None) != CHANNEL:
+                return
+            if self._reply_chat_id is None:
+                return
+            group_id = parse_group_chat_id(self._reply_chat_id)
+            if group_id is not None:
+                await self.client.send_group_msg(
+                    group_id=int(group_id), message=msg.text,
+                )
+            else:
+                await self.client.send_private_msg(
+                    user_id=int(self._reply_chat_id), message=msg.text,
+                )
+        finally:
+            self._response_ready.set()
+
+    async def recv_once(self, timeout: float = 0) -> int:
+        """单步驱动：取一条事件处理，事件则返回 1、超时返回 0（供测试）。"""
+        event = await self.client.next_event(timeout=timeout)
+        if event is None:
+            return 0
+        await self.handle_event(event)
+        return 1
+
+    async def run(self) -> None:
+        """连接后循环处理事件；CancelledError 直接上抛。"""
+        await self.client.connect()
+        await self._run_connected()
+
+    async def _run_connected(self) -> None:
+        """连接正常期间的内层循环（供重连步复用/测试）。"""
+        while True:
+            event = await self.client.next_event(timeout=_EVENT_POLL_S)
+            if event is not None:
+                await self.handle_event(event)
+            elif not self.client.connected:
+                raise ConnectionError("OneBot 连接已断开")
