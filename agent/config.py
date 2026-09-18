@@ -31,6 +31,8 @@ class Config:
     embedding_dimensions: int = 1024
     embedding_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     embedding_api_key: str = ""
+    # 图记忆小节（opt9-memory-config）：json 原样存取，缺省 = 全默认
+    memory: dict = field(default_factory=dict)
     # compaction（长对话压缩）：均有默认，数值参考
     context_window_tokens: int = 32768
     compaction_soft_limit_ratio: float = 0.74
@@ -98,6 +100,7 @@ class Config:
                 "https://dashscope.aliyuncs.com/compatible-mode/v1",
             ),
             embedding_api_key=_resolve(data.get("embedding_api_key", "")),
+            memory=dict(data.get("memory", {})),
             context_window_tokens=data.get("context_window_tokens", 32768),
             compaction_soft_limit_ratio=data.get("compaction_soft_limit_ratio", 0.74),
             compaction_keep_recent_tokens=data.get("compaction_keep_recent_tokens", 20000),

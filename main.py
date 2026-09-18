@@ -96,7 +96,9 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
     # 记忆（对话/人格/档案/压缩不受影响），否则每轮召回都会报错拖垮回合
     memory = None
     if config.embedding_api_key:
-        memory_config = memory_config_from_dict(None)
+        # memory 小节接入（opt9-memory-config）：坏键/非法值让
+        # memory_config_from_dict 的 ValueError 冒泡 fail-loud
+        memory_config = memory_config_from_dict(config.memory or None)
         memory_store = MemoryStore(memory_config.memory_db_path)
         embedding_client = EmbeddingClient(
             base_url=config.embedding_base_url,
