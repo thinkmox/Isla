@@ -9,7 +9,6 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-
 # 内置 OpenAI 兼容服务的 base_url 预设
 _PRESETS: dict[str, str] = {
     "qwen":    "https://dashscope.aliyuncs.com/compatible-mode/v1",
@@ -45,6 +44,11 @@ class Config:
     # 渠道分发（E5）：分片渲染开关默认关——E4 直连行为与全部门禁零回归
     delivery_sharded: bool = False
     delivery_delta_bytes: int = 4096
+    # Telegram 渠道（E6）：token 留空 = 拒绝启动（fail-closed，Bot API 无 token 无法工作）
+    telegram_bot_token: str = ""
+    telegram_allow_from: list = field(default_factory=list)  # 空 = 放行所有（原 _is_allowed 同语义）
+    telegram_poll_timeout: int = 50
+    telegram_send_interval_s: float = 2.0
 
     @classmethod
     def load(cls, path: str | Path = "config.json") -> Config:
@@ -82,6 +86,10 @@ class Config:
             web_port=data.get("web_port", 8000),
             delivery_sharded=data.get("delivery_sharded", False),
             delivery_delta_bytes=data.get("delivery_delta_bytes", 4096),
+            telegram_bot_token=data.get("telegram_bot_token", ""),
+            telegram_allow_from=list(data.get("telegram_allow_from", [])),
+            telegram_poll_timeout=data.get("telegram_poll_timeout", 50),
+            telegram_send_interval_s=data.get("telegram_send_interval_s", 2.0),
         )
 
 

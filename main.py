@@ -42,6 +42,8 @@ from channels.cli import CLIChannel
 
 logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
 
+logger = logging.getLogger("isla")
+
 
 WORKSPACE = Path(__file__).resolve().parent
 
@@ -167,6 +169,51 @@ async def run_once(text: str, config_path: str = "config.json") -> None:
     print(reply.text)
 
 
+def _build_telegram(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus, "TelegramChannel"]:
+    """装配 Telegram 渠道（run_telegram 与测试共用的纯装配函数）。"""
+    from channels.telegram import TelegramChannel
+    from channels.telegram_api import TelegramApi
+
+    config = Config.load(config_path)
+    agent_loop, bus = build_agent(config_path)
+    api = TelegramApi(token=config.telegram_bot_token)
+    channel = TelegramChannel(
+        bus=bus,
+        api=api,
+        allow_from=config.telegram_allow_from,
+        send_interval_s=config.telegram_send_interval_s,
+    )
+    return agent_loop, bus, channel
+
+
+def run_telegram(config_path: str = "config.json") -> None:
+    """Telegram 启动入口。telegram_bot_token 为空即拒绝启动（fail-closed）。"""
+    config = Config.load(config_path)
+    if not config.telegram_bot_token:
+        logger.error(
+            "telegram_bot_token 为空：Bot API 无 token 无法工作，拒绝启动"
+            "（请在 config.json 配置 telegram_bot_token）",
+        )
+        sys.exit(1)
+
+    async def _run() -> None:
+        # Python 3.9：asyncio.Event/Queue 构造时绑定 loop，装配须在
+        # asyncio.run 的事件循环内完成
+        agent_loop, bus, channel = _build_telegram(config_path)
+        loop_task = asyncio.create_task(agent_loop.run())
+        bus_task = asyncio.create_task(bus.dispatch_outbound())
+        poll_task = asyncio.create_task(channel.run_polling())
+        try:
+            # 轮询是生命周期锚点：Ctrl+C 中断 poll_task 即整体收停
+            await poll_task
+        finally:
+            agent_loop.stop()
+            bus.stop()
+            await asyncio.gather(loop_task, bus_task, poll_task, return_exceptions=True)
+
+    asyncio.run(_run())
+
+
 def run_web(config_path: str = "config.json", port: int | None = None) -> None:
     """Web 启动入口：build_agent → create_app → uvicorn（仅监听本机回环）。
 
@@ -203,6 +250,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="以 Web Chat 渠道启动（FastAPI + WebSocket 单页 UI）",
     )
     parser.add_argument(
+        "--telegram", action="store_true",
+        help="以 Telegram Bot 渠道启动（需在 config.json 配置 telegram_bot_token）",
+    )
+    parser.add_argument(
         "--port", type=int, default=None,
         help="Web 端口（默认取 config 的 web_port=8000）",
     )
@@ -226,6 +277,8 @@ if __name__ == "__main__":
 
     if ns.web:
         run_web(ns.config, ns.port)
+    elif ns.telegram:
+        run_telegram(ns.config)
     elif ns.once is not None:
         asyncio.run(run_once(ns.once, ns.config))
     else:
