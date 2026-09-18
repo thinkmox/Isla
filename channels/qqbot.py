@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
 from agent.outbound import OutboundMessage
@@ -28,11 +29,39 @@ logger = logging.getLogger(__name__)
 CHANNEL = "qqbot"
 INTENTS = 1 << 25  # 官方 GROUP_AND_C2C_EVENT
 
+# stream preview 节流/熔断常量（照原 _LiveStreamState 体系）
+_LIVE_STREAM_MIN_CHARS = 120
+_LIVE_STREAM_MIN_INTERVAL_S = 1.5
+_LIVE_MAX_FAILURES = 3
+
 Connect = Callable[[str], Awaitable[Any]]  # async (url) -> ws
 
 
+@dataclass
+class _LiveStreamState:
+    """单轮 stream preview 状态（原 _LiveStreamState 的 Isla 简化）。"""
+
+    openid: str
+    msg_id: str
+    msg_seq: int
+    stream_msg_id: str = ""
+    index: int = 0
+    completed: bool = False
+    buffer: str = ""
+    last_len: int = 0
+    next_at: float = 0.0
+    failures: int = 0
+    disabled: bool = False
+
+
 class QQBotChannel:
-    """gateway 长连接 + C2C 收发（一问一答串行，整条发送不切分）。"""
+    """gateway 长连接 + C2C 收发（一问一答串行，整条发送不切分）。
+
+    opt9-qqbot-preview：stream_preview=True 时订阅 bus delta 通道——
+    buffer 累积、节流（1.5s/120 字符）逐帧 stream_messages 预览，失败
+    ≥3 次熔断回退普通发送；终帧经 is_final=True 全文替换；无 msg_id
+    （非被动窗口）放弃 preview 本轮禁用。
+    """
 
     def __init__(
         self,
@@ -41,13 +70,18 @@ class QQBotChannel:
         allow_from: list | None = None,
         reconnect_backoff_s: float = 5.0,
         connect: Connect | None = None,
+        stream_preview: bool = False,
     ) -> None:
         self.bus = bus
         self.api = api
         self._allow_from = {str(u) for u in allow_from} if allow_from else set()
         self._reconnect_backoff_s = reconnect_backoff_s
         self._connect = connect
+        self._stream_preview = stream_preview
+        self._live: _LiveStreamState | None = None
         bus.subscribe_outbound(CHANNEL, self._on_response)
+        if stream_preview:
+            bus.subscribe_delta(CHANNEL, self._on_delta)
         self._reply_chat_id: str | None = None
         self._response_ready = asyncio.Event()
         self._last_c2c_msg_id: dict[str, str] = {}
@@ -104,6 +138,7 @@ class QQBotChannel:
                 logger.debug("[qqbot] 发送输入中提示失败: %s", e)
         self._reply_chat_id = f"c2c:{user_openid}"
         self._response_ready.clear()
+        self._live = None  # 新一轮：preview 状态重置
         logger.info(
             "[qqbot] 收到私聊消息  user_openid=%s  msg_id=%s",
             user_openid, message_id,
@@ -118,21 +153,117 @@ class QQBotChannel:
 
     # ── 出站回复 ──────────────────────────────────────────────────
 
+    # ── stream preview（opt9-qqbot-preview）───────────────────────
+
+    def _live_retryable(self, e: Exception) -> bool:
+        """QQBotApiError：5xx/429 视为可重试；其余（4xx 等）不可重试。"""
+        if isinstance(e, QQBotApiError):
+            return e.status_code is None or e.status_code >= 500 or e.status_code == 429
+        return True
+
+    async def _send_live_frame(self, state: _LiveStreamState, text: str,
+                               is_final: bool) -> bool:
+        """发送一帧 stream_messages；失败计数熔断（≥3 或不可重试即
+        disabled），成功则串接 stream_msg_id 并推进 index。"""
+        try:
+            result = await self.api.send_stream_message(
+                state.openid, text, state.msg_seq, state.msg_id, state.index,
+                is_final, stream_msg_id=state.stream_msg_id or None,
+            )
+        except Exception as e:
+            state.failures += 1
+            if not self._live_retryable(e) or state.failures >= _LIVE_MAX_FAILURES:
+                state.disabled = True
+                logger.warning(
+                    "[qqbot] stream preview 失败（failures=%d，本轮回退普通发送）: %s",
+                    state.failures, e,
+                )
+            else:
+                logger.debug("[qqbot] stream preview 帧失败（可重试）: %s", e)
+            return False
+        new_id = str(result.get("id") or "")
+        if new_id:
+            state.stream_msg_id = new_id
+        state.index += 1
+        return True
+
+    async def _on_delta(self, delta) -> None:
+        """bus delta 订阅回调：累积 buffer，节流后发 preview 帧。"""
+        if getattr(delta, "channel", None) != CHANNEL:
+            return
+        if not self._stream_preview or self._response_ready.is_set():
+            return  # 回合外的迟到 delta 忽略
+        state = self._live
+        if state is not None and (state.completed or state.disabled):
+            return
+        if state is None:
+            if self._reply_chat_id is None or not self._reply_chat_id.startswith("c2c:"):
+                return
+            openid = self._reply_chat_id[len("c2c:"):]
+            msg_id = self._last_c2c_msg_id.get(openid)
+            if not msg_id:
+                # 无被动 msg_id（非被动窗口）：放弃 preview，本轮禁用
+                logger.warning(
+                    "[qqbot] 无被动 msg_id，本轮放弃 stream preview（回退普通发送）",
+                )
+                self._live = _LiveStreamState(
+                    openid=openid, msg_id="", msg_seq=self._next_msg_seq(),
+                    disabled=True,
+                )
+                return
+            state = _LiveStreamState(
+                openid=openid, msg_id=msg_id, msg_seq=self._next_msg_seq(),
+            )
+            self._live = state
+        state.buffer += delta.text
+        now = asyncio.get_running_loop().time()
+        if (
+            now < state.next_at
+            or len(state.buffer) - state.last_len < _LIVE_STREAM_MIN_CHARS
+        ):
+            return
+        state.next_at = now + _LIVE_STREAM_MIN_INTERVAL_S
+        state.last_len = len(state.buffer)
+        await self._send_live_frame(state, state.buffer, is_final=False)
+
+    async def _send_plain(self, msg: OutboundMessage) -> None:
+        """既有出站路径：剥 c2c: 前缀整条发送（不切分）。"""
+        target = self._reply_chat_id or ""
+        if target.startswith("c2c:"):
+            target = target[len("c2c:"):]
+        await self.api.send_c2c_message(
+            target, msg.text, self._next_msg_seq(),
+            msg_id=self._last_c2c_msg_id.get(target),
+        )
+
     async def _on_response(self, msg: OutboundMessage) -> None:
-        """只消费本渠道出站：剥 c2c: 前缀取 openid，整条发送不切分；
-        msg_id 在场即被动回复；finally 恒置事件——出站失败不卡渠道。"""
+        """只消费本渠道出站：preview 活跃时发终帧（is_final 全文）；
+        终帧失败先撤回预览再回退普通发送一次；其余整条发送不切分；
+        finally 恒置事件——出站失败不卡渠道。"""
         try:
             if getattr(msg, "channel", None) != CHANNEL:
                 return
             if self._reply_chat_id is None:
                 return
-            target = self._reply_chat_id
-            if target.startswith("c2c:"):
-                target = target[len("c2c:"):]
-            await self.api.send_c2c_message(
-                target, msg.text, self._next_msg_seq(),
-                msg_id=self._last_c2c_msg_id.get(target),
-            )
+            state = self._live
+            if (
+                self._stream_preview
+                and state is not None
+                and not state.completed
+                and not state.disabled
+            ):
+                state.completed = True
+                if await self._send_live_frame(state, msg.text, is_final=True):
+                    return
+                # 终帧失败：撤回已发的预览（尽力而为），回退普通发送一次
+                if state.stream_msg_id:
+                    try:
+                        await self.api.delete_message(
+                            state.openid, state.stream_msg_id,
+                        )
+                    except Exception as e:
+                        logger.debug("[qqbot] 预览撤回失败，忽略: %s", e)
+            await self._send_plain(msg)
         finally:
             self._response_ready.set()
 

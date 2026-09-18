@@ -147,3 +147,37 @@ class QQBotApi:
             "msg_id": msg_id,
         }
         return await self.request("POST", f"/v2/users/{openid}/messages", body)
+
+    async def send_stream_message(
+        self,
+        openid: str,
+        content: str,
+        msg_seq: int,
+        msg_id: str,
+        index: int,
+        is_final: bool,
+        stream_msg_id: str | None = None,
+    ) -> dict:
+        """POST /v2/users/{openid}/stream_messages（直播流式预览，照原
+        _send_stream_c2c 的 body 形状）：input_mode=replace、
+        input_state=10(终帧)|1(中间帧)、content_type=markdown；
+        stream_msg_id 非空时条件加入（串接同一条流式消息）。"""
+        body: dict[str, Any] = {
+            "input_mode": "replace",
+            "input_state": 10 if is_final else 1,
+            "content_type": "markdown",
+            "content_raw": content,
+            "event_id": msg_id,
+            "msg_id": msg_id,
+            "msg_seq": msg_seq,
+            "index": index,
+        }
+        if stream_msg_id:
+            body["stream_msg_id"] = stream_msg_id
+        return await self.request("POST", f"/v2/users/{openid}/stream_messages", body)
+
+    async def delete_message(self, openid: str, message_id: str) -> dict:
+        """DELETE /v2/users/{openid}/messages/{message_id}（撤回，无 body）。"""
+        return await self.request(
+            "DELETE", f"/v2/users/{openid}/messages/{message_id}",
+        )

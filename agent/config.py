@@ -67,6 +67,9 @@ class Config:
     qqbot_app_id: str = ""          # q.qq.com 开放平台 AppID
     qqbot_client_secret: str = ""   # q.qq.com 开放平台 AppSecret
     qqbot_allow_from: list = field(default_factory=list)  # user_openid 白名单，空 = 放行所有（公开 bot 必须配置）
+    # 直播流式预览（opt9-qqbot-preview）：默认关——开启后 delta 节流
+    # （1.5s/120 字符）逐帧 stream_messages，终帧 is_final 全文替换
+    qqbot_stream_preview: bool = False
 
     @classmethod
     def load(cls, path: str | Path = "config.json") -> Config:
@@ -118,6 +121,7 @@ class Config:
             qqbot_app_id=data.get("qqbot_app_id", ""),
             qqbot_client_secret=data.get("qqbot_client_secret", ""),
             qqbot_allow_from=list(data.get("qqbot_allow_from", [])),
+            qqbot_stream_preview=data.get("qqbot_stream_preview", False),
         )
 
 

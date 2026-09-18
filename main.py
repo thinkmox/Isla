@@ -313,7 +313,10 @@ def _build_qqbot(config_path: str = "config.json") -> tuple[AgentLoop, MessageBu
         app_id=config.qqbot_app_id,
         client_secret=config.qqbot_client_secret,
     )
-    channel = QQBotChannel(bus=bus, api=api, allow_from=config.qqbot_allow_from)
+    channel = QQBotChannel(
+        bus=bus, api=api, allow_from=config.qqbot_allow_from,
+        stream_preview=config.qqbot_stream_preview,
+    )
     return agent_loop, bus, channel
 
 
@@ -328,6 +331,7 @@ def run_qqbot(config_path: str = "config.json") -> None:
         agent_loop, bus, channel = _build_qqbot(config_path)
         loop_task = asyncio.create_task(agent_loop.run())
         bus_task = asyncio.create_task(bus.dispatch_outbound())
+        delta_task = asyncio.create_task(bus.dispatch_deltas())
         channel_task = asyncio.create_task(channel.run())
         try:
             # 渠道连接循环是生命周期锚点：Ctrl+C 中断即整体收停
@@ -335,7 +339,7 @@ def run_qqbot(config_path: str = "config.json") -> None:
         finally:
             agent_loop.stop()
             bus.stop()
-            await asyncio.gather(loop_task, bus_task, channel_task,
+            await asyncio.gather(loop_task, bus_task, delta_task, channel_task,
                                  return_exceptions=True)
 
     try:
