@@ -49,6 +49,8 @@ class TelegramChannel:
         live_edit: bool = False,
         interrupt=None,
         markdown: bool = False,
+        allow_groups: list[str] | None = None,
+        bot_username: str = "",
     ) -> None:
         self.bus = bus
         self.api = api
@@ -57,6 +59,9 @@ class TelegramChannel:
         self._poll_timeout_s = poll_timeout_s  # >0 = 长轮询（挂住等消息）
         self._interrupt = interrupt  # InterruptController | None（opt9-stop）
         self._markdown = markdown  # HTML 渲染开关（opt9-tg-markdown）
+        # 群聊（opt9-tg-groups）：群白名单 + @botusername 判定用
+        self._allow_groups = {str(g) for g in allow_groups} if allow_groups else set()
+        self._bot_username = bot_username.strip() if bot_username else ""
         self._live_enabled = live_edit
         self._live_active = False
         self._live_suppressed = False  # 本轮 live 已熔断（失败后不再重建）
@@ -96,7 +101,16 @@ class TelegramChannel:
             return False
         chat = message.get("chat") or {}
         text = message.get("text")
-        if chat.get("type") != "private" or not isinstance(text, str) or not text:
+        if not isinstance(text, str) or not text:
+            logger.info(
+                "[telegram] 忽略 update：text=%s message_keys=%s",
+                "无" if not isinstance(text, str) else f"<{len(text)}字>",
+                sorted(message.keys()),
+            )
+            return False
+        if chat.get("type") in ("group", "supergroup"):
+            return await self._handle_group(message, chat, text)
+        if chat.get("type") != "private":
             logger.info(
                 "[telegram] 忽略 update：chat.type=%s text=%s message_keys=%s",
                 chat.get("type"),
@@ -139,6 +153,54 @@ class TelegramChannel:
         await self._response_ready.wait()
         return True
 
+    @staticmethod
+    def _api_chat_id(chat_id: str) -> str:
+        """出站 API 目标：剥 tggroup: 前缀（私聊纯数字原样）。"""
+        if chat_id.startswith("tggroup:"):
+            return chat_id[len("tggroup:"):]
+        return chat_id
+
+    async def _handle_group(self, message: dict, chat: dict, text: str) -> bool:
+        """群聊分支（opt9-tg-groups）：群白名单 + 用户白名单 +
+        @botusername 三关全过才处理；会话按群共享（tggroup:{chat.id}，
+        同 E7 gqq: 语义）。任一条件不满足忽略 False。"""
+        group_id = str(chat.get("id"))
+        if not self._allow_groups or group_id not in self._allow_groups:
+            logger.info("[telegram] 忽略群消息（群未在白名单）  group=%s", group_id)
+            return False
+        user = message.get("from") or {}
+        if not self.is_allowed(user):
+            logger.warning(
+                "[telegram] 拒绝群内未授权用户  group=%s  id=%s",
+                group_id, user.get("id"),
+            )
+            return False
+        if not self._bot_username:
+            logger.info("[telegram] 未配置 telegram_bot_username，忽略群消息")
+            return False
+        at_prefix = f"@{self._bot_username}"
+        if not text.startswith(at_prefix):
+            logger.info("[telegram] 忽略群消息（未 @bot）  group=%s", group_id)
+            return False
+        content = text[len(at_prefix):].strip()
+        if not content:
+            logger.info("[telegram] 忽略群消息（@ 后正文为空）  group=%s", group_id)
+            return False
+        self._reply_chat_id = f"tggroup:{group_id}"
+        self._response_ready.clear()
+        self._live_suppressed = False
+        logger.info(
+            "[telegram] 收到群聊消息  group=%s  id=%s", group_id, user.get("id"),
+        )
+        await self.bus.publish_inbound(InboundMessage(
+            channel=CHANNEL,
+            sender=str(user.get("id")),
+            chat_id=f"tggroup:{group_id}",
+            content=content,
+        ))
+        await self._response_ready.wait()
+        return True
+
     # ── live-edit（opt9-tg-live-edit）──────────────────────────────
 
     def _live_disable(self) -> None:
@@ -159,9 +221,10 @@ class TelegramChannel:
             if self._reply_chat_id is None:
                 return
             try:
+                _target = self._api_chat_id(self._reply_chat_id)
                 sent = await self._limiter.run(
                     self._reply_chat_id,
-                    lambda: self.api.send_message(self._reply_chat_id,
+                    lambda: self.api.send_message(_target,
                                                   _LIVE_PLACEHOLDER),
                 )
                 self._live_chat_id = self._reply_chat_id
@@ -182,10 +245,11 @@ class TelegramChannel:
             if not self._live_active:  # 终帧编辑已先行：丢弃迟到的中间编辑
                 return
             try:
+                _target = self._api_chat_id(self._live_chat_id)
                 await self._limiter.run(
                     self._live_chat_id,
                     lambda: self.api.edit_message_text(
-                        self._live_chat_id, self._live_message_id, text,
+                        _target, self._live_message_id, text,
                     ),
                 )
             except Exception as e:
@@ -196,13 +260,15 @@ class TelegramChannel:
 
     async def _send_segments(self, text: str, parse_mode: str | None = None) -> None:
         """既有出站路径：切分逐段限速发送；markdown=True 时每段走
-        HTML 渲染 + 解析失败纯文本回退（opt9-tg-markdown）。"""
+        HTML 渲染 + 解析失败纯文本回退（opt9-tg-markdown）。出站目标
+        按 tggroup: 前缀路由（opt9-tg-groups）。"""
         chat_id = self._reply_chat_id
+        target = self._api_chat_id(chat_id)
         for segment in split_text(text):
             if parse_mode is None:
                 await self._limiter.run(
                     chat_id,
-                    lambda s=segment: self.api.send_message(chat_id, s),
+                    lambda s=segment: self.api.send_message(target, s),
                 )
                 continue
             content = markdown_to_html(segment)
@@ -210,7 +276,7 @@ class TelegramChannel:
                 await self._limiter.run(
                     chat_id,
                     lambda s=content: self.api.send_message(
-                        chat_id, s, parse_mode=parse_mode,
+                        target, s, parse_mode=parse_mode,
                     ),
                 )
             except RetryAfter:
@@ -220,7 +286,7 @@ class TelegramChannel:
                 # 再失败自然上抛走既有异常路径
                 await self._limiter.run(
                     chat_id,
-                    lambda s=segment: self.api.send_message(chat_id, s),
+                    lambda s=segment: self.api.send_message(target, s),
                 )
 
     async def _finish_live(self, text: str) -> None:
@@ -243,10 +309,11 @@ class TelegramChannel:
             try:
                 content = markdown_to_html(text) if self._markdown else text
                 parse_mode = "HTML" if self._markdown else None
+                _target = self._api_chat_id(chat_id)
                 await self._limiter.run(
                     chat_id,
                     lambda: self.api.edit_message_text(
-                        chat_id, message_id, content, parse_mode=parse_mode,
+                        _target, message_id, content, parse_mode=parse_mode,
                     ),
                 )
             except Exception as e:

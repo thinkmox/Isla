@@ -200,6 +200,8 @@ def _build_telegram(config_path: str = "config.json") -> tuple[AgentLoop, Messag
         live_edit=config.telegram_live_edit,
         interrupt=agent_loop.interrupt,
         markdown=config.telegram_markdown,
+        allow_groups=config.telegram_allow_groups,
+        bot_username=config.telegram_bot_username,
     )
     return agent_loop, bus, channel
 

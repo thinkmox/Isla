@@ -60,6 +60,10 @@ class Config:
     # HTML 渲染（opt9-tg-markdown）：默认关——开启后出站走受控
     # Markdown→HTML 转换 + parse_mode=HTML，解析失败纯文本回退
     telegram_markdown: bool = False
+    # 群聊（opt9-tg-groups）：群 chat id 白名单（空=群聊一律忽略=现状）；
+    # bot username 用于群内 @ 判定（空=群消息一律忽略）
+    telegram_allow_groups: list = field(default_factory=list)
+    telegram_bot_username: str = ""
     # QQ 渠道（E7）：ws_url/bot_uin 留空 = 拒绝启动（fail-closed——无 WS 地址
     # 无法工作；群聊 @ 判断与白名单根需要 bot QQ 号）
     qq_ws_url: str = ""             # NapCat OneBot v11 正向 WS 地址
@@ -120,6 +124,8 @@ class Config:
             telegram_send_interval_s=data.get("telegram_send_interval_s", 2.0),
             telegram_live_edit=data.get("telegram_live_edit", False),
             telegram_markdown=data.get("telegram_markdown", False),
+            telegram_allow_groups=list(data.get("telegram_allow_groups", [])),
+            telegram_bot_username=data.get("telegram_bot_username", ""),
             qq_ws_url=data.get("qq_ws_url", ""),
             qq_access_token=data.get("qq_access_token", ""),
             qq_bot_uin=data.get("qq_bot_uin", ""),
