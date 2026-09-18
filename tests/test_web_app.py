@@ -55,12 +55,13 @@ def _seed(store: SessionStore, text: str, role: str) -> None:
     ))
 
 
-def test_get_root_health(tmp_path):
+def test_get_root_smoke(tmp_path):
+    # e4-web-static 起 GET / 托管单页 UI（原 JSON 健康响应仅作缺文件回退，
+    # 详见 tests/test_web_static.py）；此处只做 HTTP 200 冒烟。
     loop, _store = _build(tmp_path)
     client = TestClient(create_app(loop))
     resp = client.get("/")
     assert resp.status_code == 200
-    assert resp.json() == {"status": "ok"}
 
 
 def test_history_replay_then_single_turn(tmp_path):
