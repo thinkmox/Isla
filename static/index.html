@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Isla</title>
+<style>
+  :root {
+    --bg: #10141c;
+    --panel: #1a2029;
+    --bubble: #243043;
+    --bubble-user: #2b5278;
+    --text: #e6ebf2;
+    --muted: #8a94a6;
+    --error: #a33;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg); color: var(--text);
+    font-family: system-ui, "Segoe UI", "Microsoft YaHei", sans-serif;
+    display: flex; flex-direction: column;
+  }
+  header {
+    display: flex; align-items: center; gap: 10px;
+    padding: 10px 16px; background: var(--panel);
+    border-bottom: 1px solid #2a3444;
+  }
+  header h1 { font-size: 16px; margin: 0; flex: 1; }
+  #status {
+    font-size: 12px; padding: 2px 10px; border-radius: 10px;
+    border: 1px solid #444;
+  }
+  #status.on { color: #7dc98f; border-color: #7dc98f; }
+  #status.off { color: var(--muted); border-color: var(--muted); }
+  #chat {
+    flex: 1; overflow-y: auto; padding: 16px;
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .bubble {
+    max-width: 72%; padding: 8px 12px; border-radius: 12px;
+    background: var(--bubble); line-height: 1.5;
+    white-space: pre-wrap; word-break: break-word;
+  }
+  .bubble.left { align-self: flex-start; border-bottom-left-radius: 4px; }
+  .bubble.right { align-self: flex-end; border-bottom-right-radius: 4px; background: var(--bubble-user); }
+  .bubble.history { opacity: 0.55; font-size: 0.92em; }
+  .error {
+    align-self: center; padding: 6px 14px; border-radius: 8px;
+    background: var(--error); color: #fff; font-size: 0.9em;
+  }
+  footer {
+    display: flex; gap: 8px; padding: 12px 16px;
+    background: var(--panel); border-top: 1px solid #2a3444;
+  }
+  #input {
+    flex: 1; padding: 10px 12px; border-radius: 8px;
+    border: 1px solid #39465c; background: #0d1118; color: var(--text);
+    font-size: 14px; outline: none;
+  }
+  #input:focus { border-color: #5b83b8; }
+  #send {
+    padding: 10px 18px; border-radius: 8px; border: none;
+    background: #3567a0; color: #fff; font-size: 14px; cursor: pointer;
+  }
+  #send:hover { background: #3f77b8; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Isla</h1>
+  <span id="status" class="off">连接中…</span>
+</header>
+<main id="chat"></main>
+<footer>
+  <input id="input" type="text" placeholder="输入消息，Enter 发送…" autocomplete="off">
+  <button id="send" type="button">发送</button>
+</footer>
+<script>
+(function () {
+  'use strict';
+  var chat = document.getElementById('chat');
+  var input = document.getElementById('input');
+  var sendBtn = document.getElementById('send');
+  var statusEl = document.getElementById('status');
+  var seen = {};   // "channel|seq" → 已渲染；seq 为 null 的帧按追加处理
+  var ws = null;
+
+  function setStatus(on, label) {
+    statusEl.textContent = label;
+    statusEl.className = on ? 'on' : 'off';
+  }
+
+  function connect() {
+    setStatus(false, '连接中…');
+    var proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+    ws = new WebSocket(proto + location.host + '/ws');
+    ws.onopen = function () { setStatus(true, '已连接'); };
+    ws.onclose = function () {
+      setStatus(false, '已断开，重连中…');
+      setTimeout(connect, 2000);
+    };
+    ws.onerror = function () { ws.close(); };
+    ws.onmessage = function (ev) {
+      var frame;
+      try { frame = JSON.parse(ev.data); } catch (e) { return; }
+      render(frame);
+    };
+  }
+
+  function shouldRender(frame) {
+    if (frame.seq === null || frame.seq === undefined) return true;
+    var key = (frame.channel || '') + '|' + frame.seq;
+    if (seen[key]) return false;
+    seen[key] = true;
+    return true;
+  }
+
+  function render(frame) {
+    if (!shouldRender(frame)) return;
+    var el = document.createElement('div');
+    if (frame.type === 'history') {
+      el.className = 'bubble history ' + (frame.role === 'user' ? 'right' : 'left');
+    } else if (frame.type === 'chat') {
+      el.className = 'bubble ' + (frame.role === 'user' ? 'right' : 'left');
+    } else if (frame.type === 'error') {
+      el.className = 'error';
+    } else {
+      return;
+    }
+    el.textContent = frame.text || '';
+    chat.appendChild(el);
+    chat.scrollTop = chat.scrollHeight;
+  }
+
+  function send() {
+    var text = input.value.trim();
+    if (!text || !ws || ws.readyState !== WebSocket.OPEN) return;
+    ws.send(text);
+    input.value = '';
+    input.focus();
+  }
+
+  sendBtn.addEventListener('click', send);
+  input.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Enter') send();
+  });
+
+  connect();
+})();
+</script>
+</body>
+</html>

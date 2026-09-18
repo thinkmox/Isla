@@ -7,8 +7,10 @@ E1 出站接口预埋——适配器只消费结构化 OutboundMessage，不读�
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse
 
 from agent.outbound import OutboundMessage
 from bus.events import InboundMessage
@@ -17,6 +19,15 @@ CHANNEL = "web"
 CHAT_ID = "default"  # 本机单用户
 
 _HISTORY_LIMIT = 100  # 连接建立时的历史回放条数
+
+
+def _index_html() -> str | None:
+    """读单页 UI（static/index.html）；文件缺失返回 None（回退健康响应）。"""
+    path = Path(__file__).resolve().parent.parent / "static" / "index.html"
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return None
 
 
 # ── WS 事件帧协议 ─────────────────────────────────────────────────
@@ -77,7 +88,10 @@ def create_app(loop) -> FastAPI:
 
     @app.get("/")
     async def index():
-        return {"status": "ok"}
+        html = _index_html()
+        if html is None:
+            return {"status": "ok"}
+        return HTMLResponse(html)
 
     @app.websocket("/ws")
     async def ws_endpoint(ws: WebSocket) -> None:
