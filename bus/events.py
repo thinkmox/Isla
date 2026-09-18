@@ -31,3 +31,11 @@ class OutboundMessage:
     reply_to: str | None = None
     media: list[str] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class DeltaMessage:
+    """流式正文分片（opt9-bus-delta）。turn 边界由渠道既有一问一答
+    串行语义隐含，权威终态仍是 agent.outbound.OutboundMessage。"""
+    channel: str
+    text: str

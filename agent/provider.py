@@ -30,6 +30,10 @@ class LLMResponse:
 
 class LLMProvider:
 
+    #: 能力开关：chat 支持 keyword-only on_delta 流式回调（loop 以
+    #: getattr(provider, "streams_deltas", False) 判定后传参）
+    streams_deltas = True
+
     def __init__(
         self,
         api_key: str,
@@ -46,6 +50,8 @@ class LLMProvider:
         model: str,
         max_tokens: int,
         system: str | None = None,
+        *,
+        on_delta=None,
     ) -> LLMResponse:
         # system prompt：优先用调用方按组装块渲染的文本，否则退回构造时的固定提示
         sys_text = self._system if system is None else system
@@ -70,6 +76,9 @@ class LLMProvider:
                 continue
             if delta.content:
                 content_parts.append(delta.content)
+                # 仅正文分片走 on_delta（tool_calls 增量不发）
+                if on_delta is not None:
+                    await on_delta(delta.content)
             for tc in delta.tool_calls or []:
                 slot = pending.setdefault(tc.index, {"id": "", "name": "", "arguments": ""})
                 if tc.id:

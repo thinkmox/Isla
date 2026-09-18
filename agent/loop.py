@@ -109,13 +109,17 @@ class AgentLoop:
         self._running = False
         logger.info("AgentLoop 停止")
 
-    async def handle_message(self, msg: InboundMessage) -> OutboundMessage:
-        """处理一条入站消息，返回结构化 turn 输出（供 --once 模式复用）。"""
-        return await self._process(msg)
+    async def handle_message(self, msg: InboundMessage, on_delta=None) -> OutboundMessage:
+        """处理一条入站消息，返回结构化 turn 输出（供 --once 模式复用）。
+
+        on_delta 非 None 时直传（web 直推，不经 bus）；为 None 且
+        provider 具备流式能力时经 bus delta 通道分发。
+        """
+        return await self._process(msg, on_delta=on_delta)
 
     # ── 私有方法 ──────────────────────────────────────────────────
 
-    async def _process(self, msg: InboundMessage) -> OutboundMessage:
+    async def _process(self, msg: InboundMessage, on_delta=None) -> OutboundMessage:
         history = self._history.get(msg.session_key)
         if history is None:
             # 新会话：从事件存储恢复历史，重启后会话仍在
@@ -170,7 +174,15 @@ class AgentLoop:
             except Exception as e:
                 logger.warning(f"长期档案读取失败（本轮不注入）: {e}", exc_info=True)
 
-        reply = await self._run_agent_loop(history, ctx=ctx)
+        # 流式分片路由：传入 on_delta 时只用传入者（web 直推，不走 bus）；
+        # 否则 provider 具备流式能力时经 bus delta 通道分发（供
+        # telegram/qqbot 订阅消费）。非流式 provider 一律不产生回调。
+        if on_delta is None and getattr(self.provider, "streams_deltas", False):
+            async def sink(delta: str) -> None:
+                await self.bus.publish_delta(msg.channel, delta)
+            on_delta = sink
+
+        reply = await self._run_agent_loop(history, ctx=ctx, on_delta=on_delta)
         self._pad_seqs(msg.session_key, history)
         stored = self._log_event(msg.channel, "assistant", reply, delivery_status="delivered")
         if stored is not None:
@@ -301,11 +313,21 @@ class AgentLoop:
             channel=channel, role=role, text=text, delivery_status=delivery_status,
         ))
 
-    async def _run_agent_loop(self, history: list[dict], ctx: dict | None = None) -> str:
+    async def _run_agent_loop(
+        self,
+        history: list[dict],
+        ctx: dict | None = None,
+        on_delta=None,
+    ) -> str:
         """迭代调用 LLM，直到无工具调用或达到上限"""
         ctx = ctx or {}
         # system prompt 由组装块按 priority 渲染；未装配块时退回 provider 默认
         system = self.prompts.render_system(ctx) if self.prompts is not None else None
+        # 关键约束：仅当 provider 声明流式能力时才传 on_delta kwarg——
+        # 非流式 provider（含既有全部 FakeProvider）不收到新参数，零改动
+        chat_kwargs: dict = {}
+        if on_delta is not None and getattr(self.provider, "streams_deltas", False):
+            chat_kwargs["on_delta"] = on_delta
         for _ in range(self.max_iterations):
             response = await self.provider.chat(
                 messages=history,
@@ -313,6 +335,7 @@ class AgentLoop:
                 model=self.model,
                 max_tokens=self.max_tokens,
                 system=system,
+                **chat_kwargs,
             )
 
             if response.tool_calls:
