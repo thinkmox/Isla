@@ -1,0 +1,25 @@
+# NapCat（QQ 协议端，OneBot v11）— 供 Isla QQ 渠道连接。
+# 语义参考 isla-core docker/napcat/docker-compose.yml：
+#   - Windows Docker Desktop 不支持 network_mode: host，改为端口映射；
+#   - QQ 会话与 NapCat 配置持久化在本仓库 gitignored 的 data/napcat/，
+#     替代常规设计的 ~/.config/QQ 与 ~/napcat/napcat-config；
+#   - ACCOUNT 与 Isla config.json 的 qq_bot_uin 保持一致。
+# 登录：首启后浏览器开 http://localhost:6099/webui（token 见下
+# WEBUI_TOKEN），扫码登录 ACCOUNT 对应的 QQ；或从 docker logs napcat
+# 看二维码。之后 Isla 侧 python main.py --qq / start-qq.bat 即接通。
+services:
+  napcat:
+    image: mlikiowa/napcat-docker:latest
+    container_name: napcat
+    restart: unless-stopped
+    environment:
+      - TZ=Asia/Shanghai
+      - ACCOUNT=4019992883
+      - WEBUI_TOKEN=NcatBot
+    ports:
+      - "3001:3001"   # OneBot v11 正向 WS（Isla qq_ws_url 指向此处）
+      - "6099:6099"   # WebUI（登录/管理）
+    volumes:
+      - ../../data/napcat/QQ:/app/.config/QQ
+      - ../../data/napcat/config:/app/napcat/config
+      - ../../data/napcat/logs:/app/napcat/logs

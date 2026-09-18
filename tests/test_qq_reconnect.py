@@ -166,3 +166,61 @@ def test_reconnect_preserves_echo_counter_and_event_queue():
     assert sent_echo == 2                    # echo 计数不重置
     assert event == _PENDING_EVENT           # 断线前未处理事件不丢
     assert old_closed is True                # 旧连接已关闭
+
+
+# ── 回归（真实链路发现）：reconnect() 抛错不退出 run() ───────────
+
+def test_run_survives_reconnect_failure(caplog):
+    """真实链路回归：重连本身失败（如 NapCat 未就绪）时 run() 不退出，
+    下轮 connect 恢复后继续处理。原实现 reconnect() 在 except 块内
+    调用，其异常会逃逸杀死进程。"""
+
+    class FlakyReconnectClient(FakeClient):
+        """前两次 reconnect() 抛 ConnectionError（模拟对端未就绪）。"""
+
+        def __init__(self, script) -> None:
+            super().__init__(script)
+            self.reconnect_failures = 2
+
+        async def reconnect(self) -> None:
+            self.reconnect_calls += 1
+            await self.close()
+            await self.connect()
+            if self.reconnect_failures > 0:
+                self.reconnect_failures -= 1
+                raise ConnectionError("对端未就绪")
+
+    async def flow():
+        bus = MessageBus()
+        client = FlakyReconnectClient(script=[
+            ConnectionClosed(None, None),   # 断线 1 → 重连失败 1 次
+            ConnectionClosed(None, None),   # 断线 2 → 重连失败 2 次
+            _private_event("恢复后"),
+        ])
+        channel = QQChannel(bus=bus, client=client, bot_uin="10000",
+                            reconnect_backoff_s=0.01)
+        replies: list[str] = []
+        run_task = asyncio.create_task(channel.run())
+        responder = asyncio.create_task(_responder(channel, bus, replies))
+        for _ in range(500):
+            if len(client.private_sent) >= 1:
+                break
+            await asyncio.sleep(0.02)
+        run_task.cancel()
+        cancelled = False
+        try:
+            await run_task
+        except asyncio.CancelledError:
+            cancelled = True
+        responder.cancel()
+        await asyncio.gather(responder, return_exceptions=True)
+        return client, replies, cancelled
+
+    with caplog.at_level(logging.WARNING, logger="channels.qq"):
+        client, replies, cancelled = asyncio.run(flow())
+
+    assert cancelled is True                       # 进程未被重连失败杀死
+    assert client.reconnect_calls == 2             # 两次断线各重连一次（失败也被接住）
+    assert replies == ["恢复后"]                    # 恢复后照常处理
+    assert [m for _, m in client.private_sent] == ["回复：恢复后"]
+    assert sum(1 for r in caplog.records if "重连尝试失败" in r.getMessage()) == 2

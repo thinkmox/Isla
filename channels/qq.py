@@ -148,11 +148,19 @@ class QQChannel:
         await self.handle_event(event)
         return 1
 
+    # 网络类异常（重连容错覆盖范围）：TimeoutError 在 Python 3.9 不是
+    # OSError 子类，须单列；websockets 握手/关闭异常均为 WebSocketException
+    _NET_ERRORS: tuple = (
+        OSError, ConnectionError, TimeoutError, asyncio.TimeoutError,
+        OneBotApiError,
+    )
+
     async def run(self) -> None:
         """外层连接循环：网络类异常退避后重连继续（不退出）；
         CancelledError 直接上抛不吞，退出前关停客户端连接。"""
         import websockets.exceptions  # 分支内 import：网络层异常归入重连容错
 
+        net_errors = self._NET_ERRORS + (websockets.exceptions.WebSocketException,)
         try:
             while True:
                 try:
@@ -160,14 +168,20 @@ class QQChannel:
                     await self._run_connected()
                 except asyncio.CancelledError:
                     raise
-                except (OSError, ConnectionError, OneBotApiError,
-                        websockets.exceptions.WebSocketException) as e:
+                except net_errors as e:
                     logger.warning(
                         "[qq] 连接断开，%.1fs 后重连: %s",
                         self._reconnect_backoff_s, e,
                     )
                     await asyncio.sleep(self._reconnect_backoff_s)
-                    await self.client.reconnect()
+                    try:
+                        await self.client.reconnect()
+                    except asyncio.CancelledError:
+                        raise
+                    except net_errors as e2:
+                        # 重连本身失败（如 NapCat 未就绪）：不退出，
+                        # 下一轮 connect() 失败后按退避节奏再试
+                        logger.warning("[qq] 重连尝试失败: %s", e2)
         finally:
             await self.client.close()
 
