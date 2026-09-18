@@ -43,6 +43,23 @@ def extract_text(raw_message: str) -> str:
     return text.strip()
 
 
+# 图片 CQ 码内的 url 参数（值到下一个逗号或右括号为止；不做 URL 解码）
+_CQ_URL_RE = re.compile(r"[,\[]url=([^,\]]+)")
+
+
+def extract_image_urls(raw_message: str) -> list[str]:
+    """按出现顺序抽出图片 CQ 码的 url 参数（opt9-qq-images）。
+
+    URL 原样返回（不解码）；无图片码或无 url 参数返回空列表。
+    """
+    urls: list[str] = []
+    for match in CQ_IMAGE_RE.finditer(raw_message):
+        m = _CQ_URL_RE.search(match.group(0))
+        if m:
+            urls.append(m.group(1))
+    return urls
+
+
 def group_chat_id(group_id: str) -> str:
     """群聊 chat_id：'gqq:{group_id}'。"""
     return f"{GROUP_PREFIX}{group_id}"

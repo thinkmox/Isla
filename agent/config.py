@@ -71,6 +71,8 @@ class Config:
     qq_bot_uin: str = ""            # bot QQ 号
     qq_allow_from: list = field(default_factory=list)  # 空 = 放行所有（公开 bot 必须配置）
     qq_groups: list = field(default_factory=list)      # list[dict]：{group_id, allow_from, require_at}
+    # 入站图片下载存档（opt9-qq-images）：默认关——关 = 只剥 CQ 码不下载（现状）
+    qq_images: bool = False
     # QQ 官方机器人渠道（E8）：app_id/secret 留空 = 拒绝启动（fail-closed——
     # 无凭据无法认证 q.qq.com 开放平台）
     qqbot_app_id: str = ""          # q.qq.com 开放平台 AppID
@@ -131,6 +133,7 @@ class Config:
             qq_bot_uin=data.get("qq_bot_uin", ""),
             qq_allow_from=list(data.get("qq_allow_from", [])),
             qq_groups=list(data.get("qq_groups", [])),
+            qq_images=data.get("qq_images", False),
             qqbot_app_id=data.get("qqbot_app_id", ""),
             qqbot_client_secret=data.get("qqbot_client_secret", ""),
             qqbot_allow_from=list(data.get("qqbot_allow_from", [])),

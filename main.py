@@ -262,6 +262,7 @@ def _build_qq(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus, 
         allow_from=config.qq_allow_from,
         groups=config.qq_groups,
         interrupt=agent_loop.interrupt,
+        images=config.qq_images,
     )
     return agent_loop, bus, channel
 

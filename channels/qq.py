@@ -11,11 +11,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
+from pathlib import Path
 
 from bus.events import InboundMessage
 from bus.queue import MessageBus
 from channels.qq_api import OneBotApiError
 from channels.qq_utils import (
+    extract_image_urls,
     extract_text,
     group_chat_id,
     group_should_process,
@@ -42,6 +45,8 @@ class QQChannel:
         groups: list[dict] | None = None,
         reconnect_backoff_s: float = 3.0,
         interrupt=None,
+        images: bool = False,
+        attachments_dir: str = "data/attachments",
     ) -> None:
         self.bus = bus
         self.client = client
@@ -50,6 +55,8 @@ class QQChannel:
         self._groups = parse_groups(groups)
         self._reconnect_backoff_s = reconnect_backoff_s
         self._interrupt = interrupt  # InterruptController | None（opt9-stop）
+        self._images = images  # 入站图片下载存档（opt9-qq-images）
+        self._attachments_dir = attachments_dir
         bus.subscribe_outbound(CHANNEL, self._on_response)
         self._reply_chat_id: str | None = None
         self._response_ready = asyncio.Event()
@@ -72,15 +79,71 @@ class QQChannel:
             return await self._handle_group(event)
         return False
 
+    # 入站图片扩展名白名单（照原 _extract_cq_images 下载语义的猜扩展名）
+    _ALLOWED_EXTS = (".jpeg", ".jpg", ".png", ".gif", ".webp", ".bmp")
+
+    @staticmethod
+    def _guess_ext(url: str) -> str:
+        """从 URL 猜扩展名（白名单外落 .bin）。"""
+        name = url.split("?", 1)[0].rsplit("/", 1)[-1].lower()
+        for ext in QQChannel._ALLOWED_EXTS:
+            if name.endswith(ext):
+                return ext
+        return ".bin"
+
+    async def _download(self, url: str, chat_id: str, seq: int) -> str | None:
+        """下载单张图片进附件目录，返回落盘路径；失败仅 debug 不阻塞
+        文本路径（opt9-qq-images）。httpx 分支内 import。"""
+        try:
+            import httpx
+
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                resp = await client.get(
+                    url,
+                    headers={"User-Agent": "Mozilla/5.0 (Isla image fetcher)"},
+                )
+                resp.raise_for_status()
+                data = resp.content
+        except Exception as e:
+            logger.debug("[qq] 图片下载失败（忽略）: %s", e)
+            return None
+        ext = self._guess_ext(url)
+        path = Path(self._attachments_dir) / chat_id / (
+            f"{int(time.time())}-{seq}{ext}"
+        )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return str(path)
+
+    async def _fetch_images(self, raw_message: str, chat_id: str) -> str:
+        """images 开启时下载 CQ 图片码并生成正文注记；无图/全失败返回
+        空串（纯文本路径原样）。"""
+        if not self._images:
+            return ""
+        urls = extract_image_urls(raw_message)
+        if not urls:
+            return ""
+        paths: list[str] = []
+        for i, url in enumerate(urls):
+            saved = await self._download(url, chat_id, i)
+            if saved is not None:
+                paths.append(saved)
+        if not paths:
+            return ""
+        note = ", ".join(paths)
+        return f"\n（附带图片 {len(paths)} 张：{note}）"
+
     async def _handle_private(self, event: dict) -> bool:
         user_id = str(event.get("user_id"))
         if not self.is_allowed(user_id):
             logger.warning("[qq] 拒绝未授权用户  user_id=%s", user_id)
             return False
-        text = extract_text(event.get("raw_message") or "")
+        raw = event.get("raw_message") or ""
+        text = extract_text(raw)
         if not text:
             logger.info("[qq] 忽略私聊消息（纯文本为空）  user_id=%s", user_id)
             return False
+        text += await self._fetch_images(raw, user_id)
         # /stop：不投递 inbound、不置 response_ready——请求中断并沿本
         # 渠道直接发回执；interrupt 为 None 时按普通消息处理（现状回归）
         if text.strip() == "/stop" and self._interrupt is not None:
@@ -118,6 +181,7 @@ class QQChannel:
             return False
         # chat_id = gqq:{group_id}，会话按群共享
         chat_id = group_chat_id(group_id)
+        text += await self._fetch_images(raw_message, chat_id)
         self._reply_chat_id = chat_id
         self._response_ready.clear()
         logger.info(
