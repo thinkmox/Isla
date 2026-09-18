@@ -1,8 +1,12 @@
-"""Web Chat 渠道（E4 自建薄壳）。
+"""Web Chat 渠道（E4 自建薄壳，E5 升级分片渲染）。
 
 本机单用户、无鉴权：WebSocket 直连 turn 输出（不经 MessageBus，见
 NOTES/web-assumptions.md）。帧协议部分为纯 stdlib 实现，语义遵循
 E1 出站接口预埋——适配器只消费结构化 OutboundMessage，不读裸字符串。
+
+E5：sharded=True 时单轮回复改走分片链路（先经 ChannelDispatcher 落账，
+再合成有界 delta + 空 final 帧，决策 0019）；inbox=None 或开关关闭时
+退回 E4 直连单帧，行为零回归。
 """
 from __future__ import annotations
 
@@ -12,6 +16,9 @@ from pathlib import Path
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
 
+from agent.dispatch.dispatcher import ChannelDispatcher
+from agent.dispatch.events import RECEIPT_SUCCESS
+from agent.dispatch.slicing import DELTA_BYTES, plan_delivery
 from agent.outbound import OutboundMessage
 from bus.events import InboundMessage
 
@@ -77,13 +84,53 @@ def parse_inbound(raw: str) -> InboundMessage:
 
 # ── FastAPI 薄壳 ──────────────────────────────────────────────────
 
-def create_app(loop) -> FastAPI:
+async def _deliver_sharded(ws: "WebSocket", dispatcher: ChannelDispatcher,
+                           reply: OutboundMessage, delta_bytes: int) -> None:
+    """E5 分片链路：dispatch 落账（提交先于通知）→ 有界 delta + 空 final。
+
+    Isla 的 provider 流式输出尚未接入 delta 通道，走决策 0019 第 2 条
+    『无流式增量先合成有界 delta 再发空正文 final』分支。
+    dispatch 返回非 success 回执时抛错，由 ws 收发循环的既有异常路径
+    转成与 E4 同构的 error 帧（连接不断）。
+    """
+    delivery_id = f"{CHANNEL}:{reply.seq}"
+
+    async def send_sharded(channel: str, text: str) -> None:
+        deltas, _final = plan_delivery(delivery_id, "", text, budget=delta_bytes)
+        for d in deltas:
+            await ws.send_text(json.dumps({
+                "type": "delta",
+                "channel": CHANNEL,
+                "delivery_id": delivery_id,
+                "ordinal": d.ordinal,
+                "text": d.text,
+            }, ensure_ascii=False))
+        await ws.send_text(json.dumps({
+            "type": "final",
+            "channel": CHANNEL,
+            "delivery_id": delivery_id,
+            "seq": reply.seq,
+            "status": "delivered",
+            "text": "",
+        }, ensure_ascii=False))
+
+    receipt = await dispatcher.dispatch(CHANNEL, delivery_id, reply.text, send_sharded)
+    if receipt.status != RECEIPT_SUCCESS:
+        raise RuntimeError(f"投递失败: {receipt.detail}")
+
+
+def create_app(loop, inbox=None, sharded=False, delta_bytes=DELTA_BYTES) -> FastAPI:
     """薄壳：WS 直连 AgentLoop 的 turn 输出（不经 MessageBus）。
 
+    既有 create_app(loop) 位置调用完全兼容。sharded=True 且 inbox 注入时
+    单轮回复走分片链路（delta/final 帧）；inbox=None 或 sharded=False
+    （默认）时与 E4 完全一致（单帧 chat）。
+
     连接建立先做历史回放（最近 100 条 user/assistant 事件，seq 升序），
-    随后收发循环：一帧入站对应一帧 chat 出站；单轮异常发 error 帧
-    （与 chat 帧同构），连接不断。
+    随后收发循环：一帧入站对应一轮出站；单轮异常发 error 帧（与 chat 帧
+    同构），连接不断。
     """
+    dispatcher = ChannelDispatcher(inbox) if sharded and inbox is not None else None
     app = FastAPI(title="Isla Web Chat")
 
     @app.get("/")
@@ -111,8 +158,11 @@ def create_app(loop) -> FastAPI:
             try:
                 msg = parse_inbound(raw)
                 reply = await loop.handle_message(msg)
-                await ws.send_text(
-                    json.dumps(to_frame(reply, "chat"), ensure_ascii=False))
+                if dispatcher is not None:
+                    await _deliver_sharded(ws, dispatcher, reply, delta_bytes)
+                else:
+                    await ws.send_text(
+                        json.dumps(to_frame(reply, "chat"), ensure_ascii=False))
             except Exception as e:  # 单轮异常不崩连接：与 chat 帧同构的 error 帧
                 error = OutboundMessage(
                     channel=CHANNEL, role="system", text=f"出错：{e}",

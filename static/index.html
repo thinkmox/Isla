@@ -84,6 +84,7 @@
   var sendBtn = document.getElementById('send');
   var statusEl = document.getElementById('status');
   var seen = {};   // "channel|seq" → 已渲染；seq 为 null 的帧按追加处理
+  var shards = {}; // "delivery_id" → {parts: {ordinal: text}, el: 进行中气泡}
   var ws = null;
 
   function setStatus(on, label) {
@@ -117,6 +118,8 @@
   }
 
   function render(frame) {
+    if (frame.type === 'delta') { renderDelta(frame); return; }
+    if (frame.type === 'final') { renderFinal(frame); return; }
     if (!shouldRender(frame)) return;
     var el = document.createElement('div');
     if (frame.type === 'history') {
@@ -130,6 +133,45 @@
     }
     el.textContent = frame.text || '';
     chat.appendChild(el);
+    chat.scrollTop = chat.scrollHeight;
+  }
+
+  // delta 帧：按 (delivery_id, ordinal) 缓冲到同一进行中气泡；
+  // 乱序到达也按 ordinal 排序渲染，逐帧追加
+  function renderDelta(frame) {
+    var shard = shards[frame.delivery_id];
+    if (!shard) {
+      var el = document.createElement('div');
+      el.className = 'bubble left';
+      chat.appendChild(el);
+      shard = { parts: {}, el: el };
+      shards[frame.delivery_id] = shard;
+    }
+    shard.parts[frame.ordinal] = frame.text;
+    var text = '';
+    Object.keys(shard.parts).map(Number)
+      .sort(function (a, b) { return a - b; })
+      .forEach(function (k) { text += shard.parts[k]; });
+    shard.el.textContent = text;
+    chat.scrollTop = chat.scrollHeight;
+  }
+
+  // final 帧：提交该气泡并把 (channel,seq) 记入去重表（重连回放不重复
+  // 渲染）；status 非 delivered 按 error 渲染
+  function renderFinal(frame) {
+    seen[(frame.channel || '') + '|' + frame.seq] = true;
+    var shard = shards[frame.delivery_id];
+    if (frame.status !== 'delivered') {
+      if (shard) shard.el.remove();
+      var el = document.createElement('div');
+      el.className = 'error';
+      el.textContent = '投递失败（' + frame.status + '）';
+      chat.appendChild(el);
+    } else {
+      // final 正文为空＝正文已由 delta 表达；非空为显式纠正（整体替换）
+      if (shard && frame.text) shard.el.textContent = frame.text;
+    }
+    delete shards[frame.delivery_id];
     chat.scrollTop = chat.scrollHeight;
   }
 

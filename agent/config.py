@@ -42,6 +42,9 @@ class Config:
     # Web 渠道（E4）：仅监听本机回环地址，本机单用户
     web_host: str = "127.0.0.1"
     web_port: int = 8000
+    # 渠道分发（E5）：分片渲染开关默认关——E4 直连行为与全部门禁零回归
+    delivery_sharded: bool = False
+    delivery_delta_bytes: int = 4096
 
     @classmethod
     def load(cls, path: str | Path = "config.json") -> Config:
@@ -77,6 +80,8 @@ class Config:
             consolidation_every_turns=data.get("consolidation_every_turns", 10),
             web_host=data.get("web_host", "127.0.0.1"),
             web_port=data.get("web_port", 8000),
+            delivery_sharded=data.get("delivery_sharded", False),
+            delivery_delta_bytes=data.get("delivery_delta_bytes", 4096),
         )
 
 

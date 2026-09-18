@@ -170,15 +170,24 @@ async def run_once(text: str, config_path: str = "config.json") -> None:
 def run_web(config_path: str = "config.json", port: int | None = None) -> None:
     """Web 启动入口：build_agent → create_app → uvicorn（仅监听本机回环）。
 
-    fastapi/uvicorn 在分支内 import：veda-reset 等路径不加载 Web 运行时。
+    fastapi/uvicorn/dispatch 在分支内 import：veda-reset 等路径不加载
+    Web 运行时。E5：装配 durable inbox 账本（默认 data/inbox.db），
+    sharded/delta_bytes 来自 config（sharded 默认关——E4 直连零回归）。
     """
     import uvicorn
 
+    from agent.dispatch.inbox import DeliveryInbox
     from channels.web import create_app
 
     config = Config.load(config_path)
     agent_loop, _bus = build_agent(config_path)
-    app = create_app(agent_loop)
+    inbox = DeliveryInbox()
+    app = create_app(
+        agent_loop,
+        inbox=inbox,
+        sharded=config.delivery_sharded,
+        delta_bytes=config.delivery_delta_bytes,
+    )
     # host 来自 config.web_host（默认 127.0.0.1），本机单用户、无鉴权
     uvicorn.run(app, host=config.web_host, port=port or config.web_port)
 
