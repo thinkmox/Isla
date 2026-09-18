@@ -14,6 +14,7 @@ import logging
 
 from bus.events import InboundMessage
 from bus.queue import MessageBus
+from channels.qq_api import OneBotApiError
 from channels.qq_utils import (
     extract_text,
     group_chat_id,
@@ -148,9 +149,27 @@ class QQChannel:
         return 1
 
     async def run(self) -> None:
-        """连接后循环处理事件；CancelledError 直接上抛。"""
-        await self.client.connect()
-        await self._run_connected()
+        """外层连接循环：网络类异常退避后重连继续（不退出）；
+        CancelledError 直接上抛不吞，退出前关停客户端连接。"""
+        import websockets.exceptions  # 分支内 import：网络层异常归入重连容错
+
+        try:
+            while True:
+                try:
+                    await self.client.connect()
+                    await self._run_connected()
+                except asyncio.CancelledError:
+                    raise
+                except (OSError, ConnectionError, OneBotApiError,
+                        websockets.exceptions.WebSocketException) as e:
+                    logger.warning(
+                        "[qq] 连接断开，%.1fs 后重连: %s",
+                        self._reconnect_backoff_s, e,
+                    )
+                    await asyncio.sleep(self._reconnect_backoff_s)
+                    await self.client.reconnect()
+        finally:
+            await self.client.close()
 
     async def _run_connected(self) -> None:
         """连接正常期间的内层循环（供重连步复用/测试）。"""
