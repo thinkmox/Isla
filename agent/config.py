@@ -41,6 +41,9 @@ class Config:
     # Web 渠道（E4）：仅监听本机回环地址，本机单用户
     web_host: str = "127.0.0.1"
     web_port: int = 8000
+    # 真 delta 渲染（opt9-web-delta）：唯一默认开的开关——delta 帧只在
+    # provider 流式时产生，非流式路径天然无 delta 帧（零回归）
+    web_stream_delta: bool = True
     # 渠道分发（E5）：分片渲染开关默认关——E4 直连行为与全部门禁零回归
     delivery_sharded: bool = False
     delivery_delta_bytes: int = 4096
@@ -96,6 +99,7 @@ class Config:
             consolidation_every_turns=data.get("consolidation_every_turns", 10),
             web_host=data.get("web_host", "127.0.0.1"),
             web_port=data.get("web_port", 8000),
+            web_stream_delta=data.get("web_stream_delta", True),
             delivery_sharded=data.get("delivery_sharded", False),
             delivery_delta_bytes=data.get("delivery_delta_bytes", 4096),
             telegram_bot_token=data.get("telegram_bot_token", ""),

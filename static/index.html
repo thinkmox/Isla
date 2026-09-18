@@ -121,6 +121,7 @@
     if (frame.type === 'delta') { renderDelta(frame); return; }
     if (frame.type === 'final') { renderFinal(frame); return; }
     if (!shouldRender(frame)) return;
+    if (frame.type === 'chat') settleLiveDraft(false);
     var el = document.createElement('div');
     if (frame.type === 'history') {
       el.className = 'bubble history ' + (frame.role === 'user' ? 'right' : 'left');
@@ -156,22 +157,37 @@
     chat.scrollTop = chat.scrollHeight;
   }
 
+  // live 真 delta 草稿（delivery_id=='live'）在终帧到达时收编：
+  // final 复用草稿气泡渲染终文（无 final 文本时保留已流式呈现的全文），
+  // chat 移除草稿后按全量 chat 帧渲染，避免草稿与终帧重复
+  function settleLiveDraft(adoptEl) {
+    var live = shards['live'];
+    if (!live) return null;
+    delete shards['live'];
+    if (adoptEl) return live.el;
+    live.el.remove();
+    return null;
+  }
+
   // final 帧：提交该气泡并把 (channel,seq) 记入去重表（重连回放不重复
   // 渲染）；status 非 delivered 按 error 渲染
   function renderFinal(frame) {
     seen[(frame.channel || '') + '|' + frame.seq] = true;
     var shard = shards[frame.delivery_id];
+    var liveEl = frame.delivery_id === 'live' ? null : settleLiveDraft(true);
     if (frame.status !== 'delivered') {
       if (shard) shard.el.remove();
+      if (liveEl) liveEl.remove();
       var el = document.createElement('div');
       el.className = 'error';
       el.textContent = '投递失败（' + frame.status + '）';
       chat.appendChild(el);
     } else {
       // final 正文为空＝正文已由 delta 表达；非空为显式纠正（整体替换）
-      if (shard && frame.text) shard.el.textContent = frame.text;
+      var target = shard ? shard.el : liveEl;
+      if (target && frame.text) target.textContent = frame.text;
     }
-    delete shards[frame.delivery_id];
+    if (frame.delivery_id === 'live') delete shards['live'];
     chat.scrollTop = chat.scrollHeight;
   }
 

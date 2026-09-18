@@ -11,6 +11,7 @@ E5：sharded=True 时单轮回复改走分片链路（先经 ChannelDispatcher �
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
@@ -22,10 +23,13 @@ from agent.dispatch.slicing import DELTA_BYTES, plan_delivery
 from agent.outbound import OutboundMessage
 from bus.events import InboundMessage
 
+logger = logging.getLogger(__name__)
+
 CHANNEL = "web"
 CHAT_ID = "default"  # 本机单用户
 
 _HISTORY_LIMIT = 100  # 连接建立时的历史回放条数
+_LIVE_DELIVERY_ID = "live"  # 真 delta 帧的本轮临时 delivery 语义
 
 
 def _index_html() -> str | None:
@@ -85,26 +89,32 @@ def parse_inbound(raw: str) -> InboundMessage:
 # ── FastAPI 薄壳 ──────────────────────────────────────────────────
 
 async def _deliver_sharded(ws: "WebSocket", dispatcher: ChannelDispatcher,
-                           reply: OutboundMessage, delta_bytes: int) -> None:
+                           reply: OutboundMessage, delta_bytes: int,
+                           live: bool = False) -> None:
     """E5 分片链路：dispatch 落账（提交先于通知）→ 有界 delta + 空 final。
 
     Isla 的 provider 流式输出尚未接入 delta 通道，走决策 0019 第 2 条
     『无流式增量先合成有界 delta 再发空正文 final』分支。
     dispatch 返回非 success 回执时抛错，由 ws 收发循环的既有异常路径
     转成与 E4 同构的 error 帧（连接不断）。
+
+    opt9-web-delta：live=True 表示本轮已经过 ws 直推真 delta 帧——
+    此时 send 闭包只发 final 帧（落账照旧），不再合成切片；live=False
+    （非流式 provider）维持合成路径原样。
     """
     delivery_id = f"{CHANNEL}:{reply.seq}"
 
     async def send_sharded(channel: str, text: str) -> None:
-        deltas, _final = plan_delivery(delivery_id, "", text, budget=delta_bytes)
-        for d in deltas:
-            await ws.send_text(json.dumps({
-                "type": "delta",
-                "channel": CHANNEL,
-                "delivery_id": delivery_id,
-                "ordinal": d.ordinal,
-                "text": d.text,
-            }, ensure_ascii=False))
+        if not live:
+            deltas, _final = plan_delivery(delivery_id, "", text, budget=delta_bytes)
+            for d in deltas:
+                await ws.send_text(json.dumps({
+                    "type": "delta",
+                    "channel": CHANNEL,
+                    "delivery_id": delivery_id,
+                    "ordinal": d.ordinal,
+                    "text": d.text,
+                }, ensure_ascii=False))
         await ws.send_text(json.dumps({
             "type": "final",
             "channel": CHANNEL,
@@ -119,12 +129,19 @@ async def _deliver_sharded(ws: "WebSocket", dispatcher: ChannelDispatcher,
         raise RuntimeError(f"投递失败: {receipt.detail}")
 
 
-def create_app(loop, inbox=None, sharded=False, delta_bytes=DELTA_BYTES) -> FastAPI:
+def create_app(loop, inbox=None, sharded=False, delta_bytes=DELTA_BYTES,
+               stream_deltas=True) -> FastAPI:
     """薄壳：WS 直连 AgentLoop 的 turn 输出（不经 MessageBus）。
 
     既有 create_app(loop) 位置调用完全兼容。sharded=True 且 inbox 注入时
     单轮回复走分片链路（delta/final 帧）；inbox=None 或 sharded=False
     （默认）时与 E4 完全一致（单帧 chat）。
+
+    opt9-web-delta：stream_deltas=True（config web_stream_delta，默认
+    True）且 provider 流式时，handle_message 传 on_delta 直推
+    {'type':'delta','delivery_id':'live',…} 帧；非流式 provider 天然
+    无 delta 帧（零回归）。sharded 分链路本轮收到过 live delta 时只
+    落账+发 final。
 
     连接建立先做历史回放（最近 100 条 user/assistant 事件，seq 升序），
     随后收发循环：一帧入站对应一轮出站；单轮异常发 error 帧（与 chat 帧
@@ -157,9 +174,27 @@ def create_app(loop, inbox=None, sharded=False, delta_bytes=DELTA_BYTES) -> Fast
                 return
             try:
                 msg = parse_inbound(raw)
-                reply = await loop.handle_message(msg)
+                state = {"ordinal": 0, "live": False}
+
+                async def on_delta(text: str) -> None:
+                    # on_delta 失败不炸连接：记 debug 后本轮放弃直推
+                    try:
+                        await ws.send_text(json.dumps({
+                            "type": "delta",
+                            "delivery_id": _LIVE_DELIVERY_ID,
+                            "ordinal": state["ordinal"],
+                            "text": text,
+                        }, ensure_ascii=False))
+                        state["ordinal"] += 1
+                        state["live"] = True
+                    except Exception as e:
+                        logger.debug(f"live delta 直推失败（本轮放弃）: {e}")
+
+                reply = await loop.handle_message(
+                    msg, on_delta=on_delta if stream_deltas else None)
                 if dispatcher is not None:
-                    await _deliver_sharded(ws, dispatcher, reply, delta_bytes)
+                    await _deliver_sharded(ws, dispatcher, reply, delta_bytes,
+                                           live=state["live"])
                 else:
                     await ws.send_text(
                         json.dumps(to_frame(reply, "chat"), ensure_ascii=False))

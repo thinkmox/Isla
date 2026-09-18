@@ -360,6 +360,7 @@ def run_web(config_path: str = "config.json", port: int | None = None) -> None:
         inbox=inbox,
         sharded=config.delivery_sharded,
         delta_bytes=config.delivery_delta_bytes,
+        stream_deltas=config.web_stream_delta,
     )
     # host 来自 config.web_host（默认 127.0.0.1），本机单用户、无鉴权
     uvicorn.run(app, host=config.web_host, port=port or config.web_port)
