@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from collections import deque
 from typing import TYPE_CHECKING
 
@@ -26,6 +27,46 @@ if TYPE_CHECKING:
     from agent.memory.engine import MemoryEngine
 
 logger = logging.getLogger(__name__)
+
+# embedding 故障熔断常量（opt9-embedder-breaker，修 night2 假设第 21 条）
+_MEMORY_BREAKER_FAILURES = 3
+_MEMORY_BREAKER_COOLDOWN_S = 300.0
+
+
+class MemoryBreaker:
+    """embedding 故障熔断器：连续失败达阈值 → 冷却期内跳过召回/commit，
+    冷却过后放行试探（试探失败重新开门，成功清零回关闭态）。clock 可注入
+    单调时钟，供离线测试逐值快进。
+    """
+
+    def __init__(
+        self,
+        failures: int = _MEMORY_BREAKER_FAILURES,
+        cooldown_s: float = _MEMORY_BREAKER_COOLDOWN_S,
+        clock=time.monotonic,
+    ) -> None:
+        self._threshold = failures
+        self._cooldown_s = cooldown_s
+        self._clock = clock
+        self._failures = 0
+        self._open_until = 0.0
+
+    def record_success(self) -> None:
+        self._failures = 0
+        self._open_until = 0.0
+
+    def record_failure(self) -> None:
+        self._failures += 1
+        if self._failures >= self._threshold:
+            self._open_until = self._clock() + self._cooldown_s
+
+    def allow(self) -> bool:
+        """关闭态放行；开门后冷却期内拒绝；冷却已过放行试探。"""
+        if self._open_until == 0.0:
+            return True
+        if self._clock() >= self._open_until:
+            return True
+        return False
 
 
 def long_term_memory_text(store) -> str:
@@ -81,6 +122,7 @@ class AgentLoop:
         self.consolidation = consolidation
         self.consolidation_every_turns = consolidation_every_turns
         self.interrupt = interrupt  # InterruptController | None（opt9-stop）
+        self._memory_breaker = MemoryBreaker()  # embedding 熔断（opt9）
         self._running = False
         self._history: dict[str, list[dict]] = {}  # session_key → OpenAI messages
         # 与 _history 平行的事件 seq（None=非事件条目：摘要前置消息、工具消息）
@@ -158,15 +200,20 @@ class AgentLoop:
 
         # 读写闭环：LLM 调用前召回（pre-turn 查询），结果既注入 prompt
         # 也以内存传递供 commit 复用（RetrievalTicket 语义的简化）。
-        # 召回失败不拖垮对话回合（容错同 commit/compaction）。
+        # 召回失败不拖垮对话回合（容错同 commit/compaction）；熔断开门
+        # 时直接跳过（opt9-embedder-breaker）。
         ctx = {"channel": msg.channel}
         hits = None
-        if self.memory is not None:
+        if self.memory is not None and self._memory_breaker.allow():
             try:
                 hits = self.memory.recall(msg.content)
                 ctx["memory_block"] = self.memory.context_block(hits)
+                self._memory_breaker.record_success()
             except Exception as e:
+                self._memory_breaker.record_failure()
                 logger.warning(f"记忆召回失败（本轮不注入）: {e}", exc_info=True)
+        elif self.memory is not None:
+            logger.debug("记忆熔断冷却期内，本轮跳过召回")
 
         # 长期档案预取（consolidation 已装配时；缺文件为空，读取失败本轮不注入）
         if self.consolidation is not None:
@@ -193,7 +240,7 @@ class AgentLoop:
         if stored is not None:
             self._seqs[msg.session_key][-1] = stored.seq
 
-        if self.memory is not None:
+        if self.memory is not None and self._memory_breaker.allow():
             try:
                 self.memory.commit_turn(
                     channel=msg.channel,
@@ -205,9 +252,13 @@ class AgentLoop:
                         else None
                     ),
                 )
+                self._memory_breaker.record_success()
             except Exception as e:
                 # 记忆故障不拖垮对话回合（参考事件解耦的容错语义）
+                self._memory_breaker.record_failure()
                 logger.error(f"记忆 commit 失败: {e}", exc_info=True)
+        elif self.memory is not None:
+            logger.debug("记忆熔断冷却期内，本轮跳过 commit")
 
         # Markdown 整理：每 K 个完成回合触发一次（consolidation=None 不启用）。
         # 整理失败只记 warning，本回合回复与后续流程不受影响（容错同记忆 commit）。
