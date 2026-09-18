@@ -1,19 +1,22 @@
 """Web Chat 渠道（E4 自建薄壳）。
 
 本机单用户、无鉴权：WebSocket 直连 turn 输出（不经 MessageBus，见
-NOTES/web-assumptions.md）。本模块的帧协议部分为纯 stdlib 实现，
-语义遵循 E1 出站接口预埋——适配器只消费结构化 OutboundMessage，
-不读裸字符串。
+NOTES/web-assumptions.md）。帧协议部分为纯 stdlib 实现，语义遵循
+E1 出站接口预埋——适配器只消费结构化 OutboundMessage，不读裸字符串。
 """
 from __future__ import annotations
 
 import json
 
-from bus.events import InboundMessage
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+
 from agent.outbound import OutboundMessage
+from bus.events import InboundMessage
 
 CHANNEL = "web"
 CHAT_ID = "default"  # 本机单用户
+
+_HISTORY_LIMIT = 100  # 连接建立时的历史回放条数
 
 
 # ── WS 事件帧协议 ─────────────────────────────────────────────────
@@ -59,3 +62,49 @@ def parse_inbound(raw: str) -> InboundMessage:
         chat_id=CHAT_ID,
         content=text,
     )
+
+
+# ── FastAPI 薄壳 ──────────────────────────────────────────────────
+
+def create_app(loop) -> FastAPI:
+    """薄壳：WS 直连 AgentLoop 的 turn 输出（不经 MessageBus）。
+
+    连接建立先做历史回放（最近 100 条 user/assistant 事件，seq 升序），
+    随后收发循环：一帧入站对应一帧 chat 出站；单轮异常发 error 帧
+    （与 chat 帧同构），连接不断。
+    """
+    app = FastAPI(title="Isla Web Chat")
+
+    @app.get("/")
+    async def index():
+        return {"status": "ok"}
+
+    @app.websocket("/ws")
+    async def ws_endpoint(ws: WebSocket) -> None:
+        await ws.accept()
+        # 历史回放：只取 user/assistant 事件，按 seq 升序
+        if loop.session_store is not None:
+            events = loop.session_store.load_history(CHANNEL, limit=_HISTORY_LIMIT)
+            for event in events:
+                if event.role in ("user", "assistant"):
+                    await ws.send_text(
+                        json.dumps(to_history_frame(event), ensure_ascii=False))
+        while True:
+            try:
+                raw = await ws.receive_text()
+            except WebSocketDisconnect:
+                return
+            try:
+                msg = parse_inbound(raw)
+                reply = await loop.handle_message(msg)
+                await ws.send_text(
+                    json.dumps(to_frame(reply, "chat"), ensure_ascii=False))
+            except Exception as e:  # 单轮异常不崩连接：与 chat 帧同构的 error 帧
+                error = OutboundMessage(
+                    channel=CHANNEL, role="system", text=f"出错：{e}",
+                    seq=None, delivery_status="error",
+                )
+                await ws.send_text(
+                    json.dumps(to_frame(error, "error"), ensure_ascii=False))
+
+    return app
