@@ -64,6 +64,8 @@ class Config:
     # bot username 用于群内 @ 判定（空=群消息一律忽略）
     telegram_allow_groups: list = field(default_factory=list)
     telegram_bot_username: str = ""
+    # durable 出站账本（opt9-im-delivery）：默认关——data/inbox-telegram.db
+    telegram_delivery: bool = False
     # QQ 渠道（E7）：ws_url/bot_uin 留空 = 拒绝启动（fail-closed——无 WS 地址
     # 无法工作；群聊 @ 判断与白名单根需要 bot QQ 号）
     qq_ws_url: str = ""             # NapCat OneBot v11 正向 WS 地址
@@ -73,6 +75,8 @@ class Config:
     qq_groups: list = field(default_factory=list)      # list[dict]：{group_id, allow_from, require_at}
     # 入站图片下载存档（opt9-qq-images）：默认关——关 = 只剥 CQ 码不下载（现状）
     qq_images: bool = False
+    # durable 出站账本（opt9-im-delivery）：默认关——data/inbox-qq.db
+    qq_delivery: bool = False
     # QQ 官方机器人渠道（E8）：app_id/secret 留空 = 拒绝启动（fail-closed——
     # 无凭据无法认证 q.qq.com 开放平台）
     qqbot_app_id: str = ""          # q.qq.com 开放平台 AppID
@@ -81,6 +85,8 @@ class Config:
     # 直播流式预览（opt9-qqbot-preview）：默认关——开启后 delta 节流
     # （1.5s/120 字符）逐帧 stream_messages，终帧 is_final 全文替换
     qqbot_stream_preview: bool = False
+    # durable 出站账本（opt9-im-delivery）：默认关——data/inbox-qqbot.db
+    qqbot_delivery: bool = False
 
     @classmethod
     def load(cls, path: str | Path = "config.json") -> Config:
@@ -128,16 +134,19 @@ class Config:
             telegram_markdown=data.get("telegram_markdown", False),
             telegram_allow_groups=list(data.get("telegram_allow_groups", [])),
             telegram_bot_username=data.get("telegram_bot_username", ""),
+            telegram_delivery=data.get("telegram_delivery", False),
             qq_ws_url=data.get("qq_ws_url", ""),
             qq_access_token=data.get("qq_access_token", ""),
             qq_bot_uin=data.get("qq_bot_uin", ""),
             qq_allow_from=list(data.get("qq_allow_from", [])),
             qq_groups=list(data.get("qq_groups", [])),
             qq_images=data.get("qq_images", False),
+            qq_delivery=data.get("qq_delivery", False),
             qqbot_app_id=data.get("qqbot_app_id", ""),
             qqbot_client_secret=data.get("qqbot_client_secret", ""),
             qqbot_allow_from=list(data.get("qqbot_allow_from", [])),
             qqbot_stream_preview=data.get("qqbot_stream_preview", False),
+            qqbot_delivery=data.get("qqbot_delivery", False),
         )
 
 

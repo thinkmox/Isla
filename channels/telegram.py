@@ -10,6 +10,8 @@ from __future__ import annotations
 import asyncio
 import logging
 
+from agent.dispatch.dispatcher import ChannelDispatcher
+from agent.dispatch.events import RECEIPT_SUCCESS
 from bus.events import InboundMessage
 from bus.queue import MessageBus
 from channels.telegram_api import RetryAfter, TelegramApiError
@@ -51,6 +53,7 @@ class TelegramChannel:
         markdown: bool = False,
         allow_groups: list[str] | None = None,
         bot_username: str = "",
+        inbox=None,
     ) -> None:
         self.bus = bus
         self.api = api
@@ -62,6 +65,9 @@ class TelegramChannel:
         # 群聊（opt9-tg-groups）：群白名单 + @botusername 判定用
         self._allow_groups = {str(g) for g in allow_groups} if allow_groups else set()
         self._bot_username = bot_username.strip() if bot_username else ""
+        # durable 出站账本（opt9-im-delivery）：None = 现状直发零回归
+        self._inbox = inbox
+        self._dispatcher = ChannelDispatcher(inbox) if inbox is not None else None
         self._live_enabled = live_edit
         self._live_active = False
         self._live_suppressed = False  # 本轮 live 已熔断（失败后不再重建）
@@ -258,11 +264,13 @@ class TelegramChannel:
                 )
                 self._live_disable()
 
-    async def _send_segments(self, text: str, parse_mode: str | None = None) -> None:
+    async def _send_segments(self, text: str, parse_mode: str | None = None,
+                             target: str | None = None) -> None:
         """既有出站路径：切分逐段限速发送；markdown=True 时每段走
         HTML 渲染 + 解析失败纯文本回退（opt9-tg-markdown）。出站目标
-        按 tggroup: 前缀路由（opt9-tg-groups）。"""
-        chat_id = self._reply_chat_id
+        按 tggroup: 前缀路由（opt9-tg-groups）；target 显式指定时直发
+        （replay 续投用）。"""
+        chat_id = target or self._reply_chat_id
         target = self._api_chat_id(chat_id)
         for segment in split_text(text):
             if parse_mode is None:
@@ -323,18 +331,59 @@ class TelegramChannel:
                 await self._send_segments(text, parse_mode="HTML" if self._markdown else None)
 
     async def _on_response(self, msg) -> None:
-        """只消费结构化 OutboundMessage：切分逐段限速发送。"""
+        """只消费结构化 OutboundMessage：切分逐段限速发送；delivery
+        开启时先落账再发送（delivered 重复幂等跳过），send 失败账本
+        failed 并照旧上抛保持 finally 事件语义。"""
         try:
             if getattr(msg, "channel", None) != CHANNEL:
                 return
-            if self._reply_chat_id is not None:
-                parse_mode = "HTML" if self._markdown else None
-                if self._live_active:
-                    await self._finish_live(msg.text)
-                else:
-                    await self._send_segments(msg.text, parse_mode=parse_mode)
+            if self._reply_chat_id is None:
+                return
+            parse_mode = "HTML" if self._markdown else None
+            if self._dispatcher is not None and msg.seq is not None:
+                delivery_id = f"telegram|{self._reply_chat_id}|{msg.seq}"
+                async def send(_ch, text):
+                    if self._live_active:
+                        await self._finish_live(text)
+                    else:
+                        await self._send_segments(text, parse_mode=parse_mode)
+                receipt = await self._dispatcher.dispatch(
+                    CHANNEL, delivery_id, msg.text, send,
+                )
+                if receipt.status != RECEIPT_SUCCESS:
+                    raise RuntimeError(f"投递失败: {receipt.detail}")
+                return
+            if self._live_active:
+                await self._finish_live(msg.text)
+            else:
+                await self._send_segments(msg.text, parse_mode=parse_mode)
         finally:
             self._response_ready.set()
+
+    async def replay_pending(self) -> int:
+        """重启续投（opt9-im-delivery）：failed→pending 后逐条重投；
+        send 闭包按 delivery_id rsplit('|', 2) 解出目标 chat 直发，绕开
+        串行 _reply_chat_id 状态。inbox 未装配返回 0。"""
+        if self._inbox is None or self._dispatcher is None:
+            return 0
+        requeued = self._inbox.requeue_failed(CHANNEL)
+        if requeued:
+            logger.info("[telegram] 重投 %d 条 failed 记录", requeued)
+        rows = self._inbox.load_pending(CHANNEL)
+        targets = [row["delivery_id"].rsplit("|", 2)[1] for row in rows]
+
+        async def send(_ch, text):
+            target = targets.pop(0)
+            await self._send_segments(
+                text, parse_mode="HTML" if self._markdown else None,
+                target=target,
+            )
+
+        receipts = await self._dispatcher.replay(CHANNEL, send)
+        delivered = sum(1 for r in receipts if r.status == RECEIPT_SUCCESS)
+        if delivered:
+            logger.info("[telegram] 重启续投完成: %d 条", delivered)
+        return delivered
 
     async def _poll_once(self, timeout: int = 0) -> int:
         """拉一批 updates 逐个处理；offset 确认语义：只推进不回退。"""
@@ -353,9 +402,10 @@ class TelegramChannel:
 
     async def run_polling(self) -> None:
         """轮询主循环：网络类异常退避后继续（不退出，409 Conflict 同样
-        只告警）；CancelledError 直接上抛。"""
+        只告警）；CancelledError 直接上抛。启动前先做一次重启续投。"""
         import httpx  # 分支内 import：网络层异常归入退避容错，不让轮询任务崩掉
 
+        await self.replay_pending()
         while True:
             try:
                 await self._poll_once(timeout=self._poll_timeout_s)

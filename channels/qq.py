@@ -14,6 +14,8 @@ import logging
 import time
 from pathlib import Path
 
+from agent.dispatch.dispatcher import ChannelDispatcher
+from agent.dispatch.events import RECEIPT_SUCCESS
 from bus.events import InboundMessage
 from bus.queue import MessageBus
 from channels.qq_api import OneBotApiError
@@ -47,6 +49,7 @@ class QQChannel:
         interrupt=None,
         images: bool = False,
         attachments_dir: str = "data/attachments",
+        inbox=None,
     ) -> None:
         self.bus = bus
         self.client = client
@@ -57,6 +60,9 @@ class QQChannel:
         self._interrupt = interrupt  # InterruptController | None（opt9-stop）
         self._images = images  # 入站图片下载存档（opt9-qq-images）
         self._attachments_dir = attachments_dir
+        # durable 出站账本（opt9-im-delivery）：None = 现状直发零回归
+        self._inbox = inbox
+        self._dispatcher = ChannelDispatcher(inbox) if inbox is not None else None
         bus.subscribe_outbound(CHANNEL, self._on_response)
         self._reply_chat_id: str | None = None
         self._response_ready = asyncio.Event()
@@ -193,26 +199,66 @@ class QQChannel:
         await self._response_ready.wait()
         return True
 
+    async def _send_to(self, chat_id: str, text: str) -> None:
+        """按 chat_id 路由发送：gqq: 前缀群发，否则私聊（整条不切分）。
+        replay 续投复用（显式目标，绕开 _reply_chat_id 串行状态）。"""
+        group_id = parse_group_chat_id(chat_id)
+        if group_id is not None:
+            await self.client.send_group_msg(
+                group_id=int(group_id), message=text,
+            )
+        else:
+            await self.client.send_private_msg(
+                user_id=int(chat_id), message=text,
+            )
+
     async def _on_response(self, msg) -> None:
         """只消费本渠道出站：按 gqq: 前缀路由到 send_group_msg /
         send_private_msg；整条发送不切分（QQ 无硬性文本长度上限，常规设计
-        同此）；finally 恒置事件——出站失败不卡渠道。"""
+        同此）；delivery 开启时先落账再发送（delivered 重复幂等跳过）；
+        finally 恒置事件——出站失败不卡渠道。"""
         try:
             if getattr(msg, "channel", None) != CHANNEL:
                 return
             if self._reply_chat_id is None:
                 return
-            group_id = parse_group_chat_id(self._reply_chat_id)
-            if group_id is not None:
-                await self.client.send_group_msg(
-                    group_id=int(group_id), message=msg.text,
+            if self._dispatcher is not None and msg.seq is not None:
+                delivery_id = f"qq|{self._reply_chat_id}|{msg.seq}"
+
+                async def send(_ch, text):
+                    await self._send_to(self._reply_chat_id, text)
+
+                receipt = await self._dispatcher.dispatch(
+                    CHANNEL, delivery_id, msg.text, send,
                 )
-            else:
-                await self.client.send_private_msg(
-                    user_id=int(self._reply_chat_id), message=msg.text,
-                )
+                if receipt.status != RECEIPT_SUCCESS:
+                    raise RuntimeError(f"投递失败: {receipt.detail}")
+                return
+            await self._send_to(self._reply_chat_id, msg.text)
         finally:
             self._response_ready.set()
+
+    async def replay_pending(self) -> int:
+        """重启续投（opt9-im-delivery）：failed→pending 后逐条重投；
+        send 闭包按 delivery_id rsplit('|', 2) 解出目标 chat 直发（chat
+        段含冒号无妨）。inbox 未装配返回 0。"""
+        if self._inbox is None or self._dispatcher is None:
+            return 0
+        requeued = self._inbox.requeue_failed(CHANNEL)
+        if requeued:
+            logger.info("[qq] 重投 %d 条 failed 记录", requeued)
+        rows = self._inbox.load_pending(CHANNEL)
+        targets = [row["delivery_id"].rsplit("|", 2)[1] for row in rows]
+
+        async def send(_ch, text):
+            target = targets.pop(0)
+            await self._send_to(target, text)
+
+        receipts = await self._dispatcher.replay(CHANNEL, send)
+        delivered = sum(1 for r in receipts if r.status == RECEIPT_SUCCESS)
+        if delivered:
+            logger.info("[qq] 重启续投完成: %d 条", delivered)
+        return delivered
 
     async def recv_once(self, timeout: float = 0) -> int:
         """单步驱动：取一条事件处理，事件则返回 1、超时返回 0（供测试）。"""
@@ -231,9 +277,11 @@ class QQChannel:
 
     async def run(self) -> None:
         """外层连接循环：网络类异常退避后重连继续（不退出）；
-        CancelledError 直接上抛不吞，退出前关停客户端连接。"""
+        CancelledError 直接上抛不吞，退出前关停客户端连接。启动前先做
+        一次重启续投。"""
         import websockets.exceptions  # 分支内 import：网络层异常归入重连容错
 
+        await self.replay_pending()
         net_errors = self._NET_ERRORS + (websockets.exceptions.WebSocketException,)
         try:
             while True:

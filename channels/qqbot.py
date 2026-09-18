@@ -19,6 +19,8 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
+from agent.dispatch.dispatcher import ChannelDispatcher
+from agent.dispatch.events import RECEIPT_SUCCESS
 from agent.outbound import OutboundMessage
 from bus.events import InboundMessage
 from bus.queue import MessageBus
@@ -72,6 +74,7 @@ class QQBotChannel:
         connect: Connect | None = None,
         stream_preview: bool = False,
         interrupt=None,
+        inbox=None,
     ) -> None:
         self.bus = bus
         self.api = api
@@ -80,6 +83,9 @@ class QQBotChannel:
         self._connect = connect
         self._stream_preview = stream_preview
         self._interrupt = interrupt  # InterruptController | None（opt9-stop）
+        # durable 出站账本（opt9-im-delivery）：None = 现状直发零回归
+        self._inbox = inbox
+        self._dispatcher = ChannelDispatcher(inbox) if inbox is not None else None
         self._live: _LiveStreamState | None = None
         bus.subscribe_outbound(CHANNEL, self._on_response)
         if stream_preview:
@@ -236,9 +242,11 @@ class QQBotChannel:
         state.last_len = len(state.buffer)
         await self._send_live_frame(state, state.buffer, is_final=False)
 
-    async def _send_plain(self, msg: OutboundMessage) -> None:
-        """既有出站路径：剥 c2c: 前缀整条发送（不切分）。"""
-        target = self._reply_chat_id or ""
+    async def _send_plain(self, msg: OutboundMessage,
+                          target: str | None = None) -> None:
+        """既有出站路径：剥 c2c: 前缀整条发送（不切分）；target 显式
+        指定时直发（replay 续投用，绕开 _reply_chat_id）。"""
+        target = target or self._reply_chat_id or ""
         if target.startswith("c2c:"):
             target = target[len("c2c:"):]
         await self.api.send_c2c_message(
@@ -246,36 +254,80 @@ class QQBotChannel:
             msg_id=self._last_c2c_msg_id.get(target),
         )
 
+    async def _send_now(self, msg: OutboundMessage) -> None:
+        """既有发送逻辑：preview 活跃时发终帧；终帧失败撤回预览后回退
+        普通发送一次；其余普通发送。"""
+        state = self._live
+        if (
+            self._stream_preview
+            and state is not None
+            and not state.completed
+            and not state.disabled
+        ):
+            state.completed = True
+            if await self._send_live_frame(state, msg.text, is_final=True):
+                return
+            # 终帧失败：撤回已发的预览（尽力而为），回退普通发送一次
+            if state.stream_msg_id:
+                try:
+                    await self.api.delete_message(
+                        state.openid, state.stream_msg_id,
+                    )
+                except Exception as e:
+                    logger.debug("[qqbot] 预览撤回失败，忽略: %s", e)
+        await self._send_plain(msg)
+
     async def _on_response(self, msg: OutboundMessage) -> None:
-        """只消费本渠道出站：preview 活跃时发终帧（is_final 全文）；
-        终帧失败先撤回预览再回退普通发送一次；其余整条发送不切分；
-        finally 恒置事件——出站失败不卡渠道。"""
+        """只消费本渠道出站：delivery 开启时先落账再发送（delivered 重复
+        幂等跳过）；preview/普通语义经 _send_now 原样；finally 恒置
+        事件——出站失败不卡渠道。"""
         try:
             if getattr(msg, "channel", None) != CHANNEL:
                 return
             if self._reply_chat_id is None:
                 return
-            state = self._live
-            if (
-                self._stream_preview
-                and state is not None
-                and not state.completed
-                and not state.disabled
-            ):
-                state.completed = True
-                if await self._send_live_frame(state, msg.text, is_final=True):
-                    return
-                # 终帧失败：撤回已发的预览（尽力而为），回退普通发送一次
-                if state.stream_msg_id:
-                    try:
-                        await self.api.delete_message(
-                            state.openid, state.stream_msg_id,
-                        )
-                    except Exception as e:
-                        logger.debug("[qqbot] 预览撤回失败，忽略: %s", e)
-            await self._send_plain(msg)
+            if self._dispatcher is not None and msg.seq is not None:
+                delivery_id = f"qqbot|{self._reply_chat_id}|{msg.seq}"
+
+                async def send(_ch, text):
+                    await self._send_now(msg)
+
+                receipt = await self._dispatcher.dispatch(
+                    CHANNEL, delivery_id, msg.text, send,
+                )
+                if receipt.status != RECEIPT_SUCCESS:
+                    raise RuntimeError(f"投递失败: {receipt.detail}")
+                return
+            await self._send_now(msg)
         finally:
             self._response_ready.set()
+
+    async def replay_pending(self) -> int:
+        """重启续投（opt9-im-delivery）：failed→pending 后逐条重投；
+        send 闭包按 delivery_id rsplit('|', 2) 解出目标 openid 直发
+        （chat 段含 c2c: 前缀冒号无妨）。inbox 未装配返回 0。"""
+        if self._inbox is None or self._dispatcher is None:
+            return 0
+        requeued = self._inbox.requeue_failed(CHANNEL)
+        if requeued:
+            logger.info("[qqbot] 重投 %d 条 failed 记录", requeued)
+        rows = self._inbox.load_pending(CHANNEL)
+        targets = [row["delivery_id"].rsplit("|", 2)[1] for row in rows]
+
+        async def send(_ch, text):
+            target = targets.pop(0)
+            if target.startswith("c2c:"):
+                target = target[len("c2c:"):]
+            await self.api.send_c2c_message(
+                target, text, self._next_msg_seq(),
+                msg_id=self._last_c2c_msg_id.get(target),
+            )
+
+        receipts = await self._dispatcher.replay(CHANNEL, send)
+        delivered = sum(1 for r in receipts if r.status == RECEIPT_SUCCESS)
+        if delivered:
+            logger.info("[qqbot] 重启续投完成: %d 条", delivered)
+        return delivered
 
     # ── gateway 帧处理 ────────────────────────────────────────────
 
@@ -347,9 +399,10 @@ class QQBotChannel:
     async def run(self) -> None:
         """外层连接循环：网络类异常退避后重连继续（不退出）；重连即重走
         get_gateway（token 与网关地址都刷新，天然处理 op7/断线/网关过期）。
-        CancelledError 直接上抛不吞。"""
+        CancelledError 直接上抛不吞。启动前先做一次重启续投。"""
         import websockets.exceptions  # 分支内 import：网络层异常归入重连容错
 
+        await self.replay_pending()
         net_errors = self._NET_ERRORS + (websockets.exceptions.WebSocketException,)
         while True:
             try:

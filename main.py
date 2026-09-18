@@ -191,6 +191,11 @@ def _build_telegram(config_path: str = "config.json") -> tuple[AgentLoop, Messag
         token=config.telegram_bot_token,
         request_timeout=float(config.telegram_poll_timeout) + 10.0,
     )
+    inbox = None
+    if config.telegram_delivery:
+        from agent.dispatch.inbox import DeliveryInbox
+
+        inbox = DeliveryInbox("data/inbox-telegram.db")
     channel = TelegramChannel(
         bus=bus,
         api=api,
@@ -202,6 +207,7 @@ def _build_telegram(config_path: str = "config.json") -> tuple[AgentLoop, Messag
         markdown=config.telegram_markdown,
         allow_groups=config.telegram_allow_groups,
         bot_username=config.telegram_bot_username,
+        inbox=inbox,
     )
     return agent_loop, bus, channel
 
@@ -255,6 +261,11 @@ def _build_qq(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus, 
         url=config.qq_ws_url,
         access_token=config.qq_access_token,
     )
+    inbox = None
+    if config.qq_delivery:
+        from agent.dispatch.inbox import DeliveryInbox
+
+        inbox = DeliveryInbox("data/inbox-qq.db")
     channel = QQChannel(
         bus=bus,
         client=client,
@@ -263,6 +274,7 @@ def _build_qq(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus, 
         groups=config.qq_groups,
         interrupt=agent_loop.interrupt,
         images=config.qq_images,
+        inbox=inbox,
     )
     return agent_loop, bus, channel
 
@@ -324,10 +336,16 @@ def _build_qqbot(config_path: str = "config.json") -> tuple[AgentLoop, MessageBu
         app_id=config.qqbot_app_id,
         client_secret=config.qqbot_client_secret,
     )
+    inbox = None
+    if config.qqbot_delivery:
+        from agent.dispatch.inbox import DeliveryInbox
+
+        inbox = DeliveryInbox("data/inbox-qqbot.db")
     channel = QQBotChannel(
         bus=bus, api=api, allow_from=config.qqbot_allow_from,
         stream_preview=config.qqbot_stream_preview,
         interrupt=agent_loop.interrupt,
+        inbox=inbox,
     )
     return agent_loop, bus, channel
 
