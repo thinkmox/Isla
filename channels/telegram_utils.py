@@ -78,6 +78,60 @@ def split_text(text: str, limit: int = TELEGRAM_MSG_LIMIT) -> list[str]:
     return chunks
 
 
+def markdown_to_html(text: str) -> str:
+    """受控 Markdown → HTML 转换（opt9-tg-markdown；不引
+    telegramify_markdown，自写受限子集）。
+
+    先整体 HTML 转义（& < > "），再受控还原：``` 围栏代码块 →
+    <pre>…</pre>（块内容不再二次处理）、行内 `code` → <code>…</code>、
+    **粗体** → <b>…</b>。无法配对一律保持转义原样（宁可无格式不可错
+    格式）；空串返回空串。
+    """
+    if not text:
+        return ""
+    escaped = (
+        text.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+    )
+    parts = escaped.split("```")
+    if len(parts) % 2 == 0:
+        # 围栏不配对：整体保持转义原样
+        return escaped
+    out: list[str] = []
+    for i, part in enumerate(parts):
+        if i % 2 == 0:
+            out.append(_inline_code_and_bold(part))
+        else:
+            out.append(f"<pre>{part}</pre>")
+    return "".join(out)
+
+
+def _inline_code_and_bold(segment: str) -> str:
+    """行内 `code` 与 **粗体** 的受控还原（输入须已 HTML 转义）。"""
+    parts = segment.split("`")
+    if len(parts) % 2 == 0:
+        return segment  # 行内码不配对：本段保持转义原样
+    out: list[str] = []
+    for i, part in enumerate(parts):
+        if i % 2 == 0:
+            out.append(_bold(part))
+        else:
+            out.append(f"<code>{part}</code>")
+    return "".join(out)
+
+
+def _bold(segment: str) -> str:
+    parts = segment.split("**")
+    if len(parts) % 2 == 0:
+        return segment  # 粗体不配对：本段保持转义原样
+    return "".join(
+        part if i % 2 == 0 else f"<b>{part}</b>"
+        for i, part in enumerate(parts)
+    )
+
+
 class TelegramLiveEditor:
     """live-edit 缓冲节流器（原 TelegramLiveEditQueue 精神的 Isla 简化）。
 

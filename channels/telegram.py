@@ -17,6 +17,7 @@ from channels.telegram_utils import (
     TELEGRAM_MSG_LIMIT,
     TelegramLiveEditor,
     TelegramRateLimiter,
+    markdown_to_html,
     split_text,
     utf16_len,
 )
@@ -47,6 +48,7 @@ class TelegramChannel:
         poll_timeout_s: int = 0,
         live_edit: bool = False,
         interrupt=None,
+        markdown: bool = False,
     ) -> None:
         self.bus = bus
         self.api = api
@@ -54,6 +56,7 @@ class TelegramChannel:
         self._poll_backoff_s = poll_backoff_s
         self._poll_timeout_s = poll_timeout_s  # >0 = 长轮询（挂住等消息）
         self._interrupt = interrupt  # InterruptController | None（opt9-stop）
+        self._markdown = markdown  # HTML 渲染开关（opt9-tg-markdown）
         self._live_enabled = live_edit
         self._live_active = False
         self._live_suppressed = False  # 本轮 live 已熔断（失败后不再重建）
@@ -191,14 +194,34 @@ class TelegramChannel:
                 )
                 self._live_disable()
 
-    async def _send_segments(self, text: str) -> None:
-        """既有出站路径：切分逐段限速发送。"""
+    async def _send_segments(self, text: str, parse_mode: str | None = None) -> None:
+        """既有出站路径：切分逐段限速发送；markdown=True 时每段走
+        HTML 渲染 + 解析失败纯文本回退（opt9-tg-markdown）。"""
         chat_id = self._reply_chat_id
         for segment in split_text(text):
-            await self._limiter.run(
-                chat_id,
-                lambda s=segment: self.api.send_message(chat_id, s),
-            )
+            if parse_mode is None:
+                await self._limiter.run(
+                    chat_id,
+                    lambda s=segment: self.api.send_message(chat_id, s),
+                )
+                continue
+            content = markdown_to_html(segment)
+            try:
+                await self._limiter.run(
+                    chat_id,
+                    lambda s=content: self.api.send_message(
+                        chat_id, s, parse_mode=parse_mode,
+                    ),
+                )
+            except RetryAfter:
+                raise  # 限流已由 limiter 重试耗尽：走既有异常路径
+            except TelegramApiError:
+                # 解析失败：同内容纯文本重发一次（照原 fallback）；
+                # 再失败自然上抛走既有异常路径
+                await self._limiter.run(
+                    chat_id,
+                    lambda s=segment: self.api.send_message(chat_id, s),
+                )
 
     async def _finish_live(self, text: str) -> None:
         """live 活跃时的终帧：编辑占位消息为全文；超上限或失败回退
@@ -218,15 +241,19 @@ class TelegramChannel:
                 await self._send_segments(text)
                 return
             try:
+                content = markdown_to_html(text) if self._markdown else text
+                parse_mode = "HTML" if self._markdown else None
                 await self._limiter.run(
                     chat_id,
-                    lambda: self.api.edit_message_text(chat_id, message_id, text),
+                    lambda: self.api.edit_message_text(
+                        chat_id, message_id, content, parse_mode=parse_mode,
+                    ),
                 )
             except Exception as e:
                 logger.warning(
                     "[telegram] live-edit 终帧编辑失败（回退普通发送）: %s", e,
                 )
-                await self._send_segments(text)
+                await self._send_segments(text, parse_mode="HTML" if self._markdown else None)
 
     async def _on_response(self, msg) -> None:
         """只消费结构化 OutboundMessage：切分逐段限速发送。"""
@@ -234,10 +261,11 @@ class TelegramChannel:
             if getattr(msg, "channel", None) != CHANNEL:
                 return
             if self._reply_chat_id is not None:
+                parse_mode = "HTML" if self._markdown else None
                 if self._live_active:
                     await self._finish_live(msg.text)
                 else:
-                    await self._send_segments(msg.text)
+                    await self._send_segments(msg.text, parse_mode=parse_mode)
         finally:
             self._response_ready.set()
 

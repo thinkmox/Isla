@@ -57,6 +57,9 @@ class Config:
     # live-edit 边生成边编辑（opt9-tg-live-edit）：默认关——开启后
     # 首 delta 发占位消息、节流编辑、final 替换为全文
     telegram_live_edit: bool = False
+    # HTML 渲染（opt9-tg-markdown）：默认关——开启后出站走受控
+    # Markdown→HTML 转换 + parse_mode=HTML，解析失败纯文本回退
+    telegram_markdown: bool = False
     # QQ 渠道（E7）：ws_url/bot_uin 留空 = 拒绝启动（fail-closed——无 WS 地址
     # 无法工作；群聊 @ 判断与白名单根需要 bot QQ 号）
     qq_ws_url: str = ""             # NapCat OneBot v11 正向 WS 地址
@@ -116,6 +119,7 @@ class Config:
             telegram_poll_timeout=data.get("telegram_poll_timeout", 50),
             telegram_send_interval_s=data.get("telegram_send_interval_s", 2.0),
             telegram_live_edit=data.get("telegram_live_edit", False),
+            telegram_markdown=data.get("telegram_markdown", False),
             qq_ws_url=data.get("qq_ws_url", ""),
             qq_access_token=data.get("qq_access_token", ""),
             qq_bot_uin=data.get("qq_bot_uin", ""),
