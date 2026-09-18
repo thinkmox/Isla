@@ -286,6 +286,60 @@ def run_qq(config_path: str = "config.json") -> None:
         logger.info("QQ 渠道已停止")
 
 
+def _build_qqbot(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus, "QQBotChannel"]:
+    """装配 QQ 官方机器人渠道（run_qqbot 与测试共用的纯装配函数）。
+
+    凭据校验 fail-closed：qqbot_app_id / qqbot_client_secret 任一为空即
+    拒绝启动（无凭据无法认证），且先于 build_agent（不得被触达）。
+    """
+    config = Config.load(config_path)
+    if not config.qqbot_app_id or not config.qqbot_client_secret:
+        logger.error(
+            "qqbot_app_id / qqbot_client_secret 为空：无凭据无法认证官方 "
+            "QQBot，拒绝启动（请在 config.json 配置 q.qq.com 开放平台的 "
+            "qqbot_app_id 与 qqbot_client_secret）",
+        )
+        sys.exit(1)
+    from channels.qqbot import QQBotChannel
+    from channels.qqbot_api import QQBotApi
+
+    agent_loop, bus = build_agent(config_path)
+    api = QQBotApi(
+        app_id=config.qqbot_app_id,
+        client_secret=config.qqbot_client_secret,
+    )
+    channel = QQBotChannel(bus=bus, api=api, allow_from=config.qqbot_allow_from)
+    return agent_loop, bus, channel
+
+
+def run_qqbot(config_path: str = "config.json") -> None:
+    """QQ 官方机器人启动入口（凭据校验在 _build_qqbot 内先于装配）。"""
+    # bot 运行需要看得见的日志（收发/拒绝/重连），INFO 起步
+    logging.getLogger().setLevel(logging.INFO)
+
+    async def _run() -> None:
+        # Python 3.9：asyncio.Event/Queue 构造时绑定 loop，装配须在
+        # asyncio.run 的事件循环内完成
+        agent_loop, bus, channel = _build_qqbot(config_path)
+        loop_task = asyncio.create_task(agent_loop.run())
+        bus_task = asyncio.create_task(bus.dispatch_outbound())
+        channel_task = asyncio.create_task(channel.run())
+        try:
+            # 渠道连接循环是生命周期锚点：Ctrl+C 中断即整体收停
+            await channel_task
+        finally:
+            agent_loop.stop()
+            bus.stop()
+            await asyncio.gather(loop_task, bus_task, channel_task,
+                                 return_exceptions=True)
+
+    try:
+        asyncio.run(_run())
+    except KeyboardInterrupt:
+        # Ctrl+C 停止连接循环：收停已在 _run 的 finally 完成，这里干净退出
+        logger.info("QQBot 渠道已停止")
+
+
 def run_web(config_path: str = "config.json", port: int | None = None) -> None:
     """Web 启动入口：build_agent → create_app → uvicorn（仅监听本机回环）。
 
@@ -331,6 +385,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
              "见 config.json 的 qq_ws_url / qq_bot_uin）",
     )
     parser.add_argument(
+        "--qqbot", action="store_true",
+        help="以 QQ 官方机器人渠道启动（需在 config.json 配置 q.qq.com "
+             "开放平台的 qqbot_app_id / qqbot_client_secret）",
+    )
+    parser.add_argument(
         "--port", type=int, default=None,
         help="Web 端口（默认取 config 的 web_port=8000）",
     )
@@ -358,6 +417,8 @@ if __name__ == "__main__":
         run_telegram(ns.config)
     elif ns.qq:
         run_qq(ns.config)
+    elif ns.qqbot:
+        run_qqbot(ns.config)
     elif ns.once is not None:
         asyncio.run(run_once(ns.once, ns.config))
     else:
