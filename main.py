@@ -211,7 +211,11 @@ def run_telegram(config_path: str = "config.json") -> None:
             bus.stop()
             await asyncio.gather(loop_task, bus_task, poll_task, return_exceptions=True)
 
-    asyncio.run(_run())
+    try:
+        asyncio.run(_run())
+    except KeyboardInterrupt:
+        # Ctrl+C 停止轮询：收停已在 _run 的 finally 完成，这里干净退出
+        logger.info("Telegram 渠道已停止")
 
 
 def run_web(config_path: str = "config.json", port: int | None = None) -> None:
