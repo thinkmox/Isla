@@ -277,20 +277,40 @@ class QQBotChannel:
                     logger.debug("[qqbot] 预览撤回失败，忽略: %s", e)
         await self._send_plain(msg)
 
+    def _valid_push_target(self, chat_id: str) -> bool:
+        """chat_id 路由目标校验（opt9-push-tool）：剥 c2c: 前缀后非空
+        （无前缀视为裸 openid）。"""
+        stripped = chat_id[len("c2c:"):] if chat_id.startswith("c2c:") else chat_id
+        return bool(stripped.strip())
+
     async def _on_response(self, msg: OutboundMessage) -> None:
         """只消费本渠道出站：delivery 开启时先落账再发送（delivered 重复
-        幂等跳过）；preview/普通语义经 _send_now 原样；finally 恒置
-        事件——出站失败不卡渠道。"""
+        幂等跳过）；msg.chat_id 显式指定时以它为目标覆盖串行
+        _reply_chat_id（非法格式丢弃，推送不走 preview）；preview/普通
+        语义经 _send_now 原样；finally 恒置事件——出站失败不卡渠道。"""
         try:
             if getattr(msg, "channel", None) != CHANNEL:
                 return
-            if self._reply_chat_id is None:
-                return
+            pushed = getattr(msg, "chat_id", None) is not None
+            if pushed:
+                if not self._valid_push_target(msg.chat_id):
+                    logger.warning(
+                        "[qqbot] 丢弃出站推送（非法 chat_id=%r）", msg.chat_id,
+                    )
+                    return
+                target = msg.chat_id
+            else:
+                target = self._reply_chat_id
+                if target is None:
+                    return
             if self._dispatcher is not None and msg.seq is not None:
-                delivery_id = f"qqbot|{self._reply_chat_id}|{msg.seq}"
+                delivery_id = f"qqbot|{target}|{msg.seq}"
 
                 async def send(_ch, text):
-                    await self._send_now(msg)
+                    if pushed:
+                        await self._send_plain(msg, target=target)
+                    else:
+                        await self._send_now(msg)
 
                 receipt = await self._dispatcher.dispatch(
                     CHANNEL, delivery_id, msg.text, send,
@@ -298,7 +318,10 @@ class QQBotChannel:
                 if receipt.status != RECEIPT_SUCCESS:
                     raise RuntimeError(f"投递失败: {receipt.detail}")
                 return
-            await self._send_now(msg)
+            if pushed:
+                await self._send_plain(msg, target=target)
+            else:
+                await self._send_now(msg)
         finally:
             self._response_ready.set()
 

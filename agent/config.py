@@ -33,6 +33,9 @@ class Config:
     embedding_api_key: str = ""
     # 图记忆小节（opt9-memory-config）：json 原样存取，缺省 = 全默认
     memory: dict = field(default_factory=dict)
+    # 主动推送（opt9-push-tool）：默认关——防模型滥发，目标合法性靠
+    # 渠道 allow_from 与显式开启
+    enable_push_tool: bool = False
     # compaction（长对话压缩）：均有默认，数值参考
     context_window_tokens: int = 32768
     compaction_soft_limit_ratio: float = 0.74
@@ -116,6 +119,7 @@ class Config:
             ),
             embedding_api_key=_resolve(data.get("embedding_api_key", "")),
             memory=dict(data.get("memory", {})),
+            enable_push_tool=data.get("enable_push_tool", False),
             context_window_tokens=data.get("context_window_tokens", 32768),
             compaction_soft_limit_ratio=data.get("compaction_soft_limit_ratio", 0.74),
             compaction_keep_recent_tokens=data.get("compaction_keep_recent_tokens", 20000),

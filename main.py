@@ -36,6 +36,7 @@ from agent.prompting import (
 )
 from agent.provider import LLMProvider
 from agent.session_store import SessionStore
+from agent.tools.message_push import PushTool
 from agent.tools.registry import ToolRegistry
 from agent.tools.shell import ShellTool
 from agent.tools.web_fetch import WebFetchTool
@@ -71,6 +72,10 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
     tools = ToolRegistry()
     tools.register(ShellTool())
     tools.register(WebFetchTool())
+    # 主动推送（opt9-push-tool）：默认关——显式开启后模型可经
+    # function calling 推送指定渠道/会话
+    if config.enable_push_tool:
+        tools.register(PushTool(bus))
 
     provider = LLMProvider(
         api_key=config.api_key,

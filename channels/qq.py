@@ -212,21 +212,36 @@ class QQChannel:
                 user_id=int(chat_id), message=text,
             )
 
+    def _valid_push_target(self, chat_id: str) -> bool:
+        """chat_id 路由目标校验（opt9-push-tool）：纯数字私聊或
+        gqq: 前缀群聊。"""
+        return chat_id.startswith("gqq:") or chat_id.isdigit()
+
     async def _on_response(self, msg) -> None:
         """只消费本渠道出站：按 gqq: 前缀路由到 send_group_msg /
         send_private_msg；整条发送不切分（QQ 无硬性文本长度上限，常规设计
-        同此）；delivery 开启时先落账再发送（delivered 重复幂等跳过）；
-        finally 恒置事件——出站失败不卡渠道。"""
+        同此）；msg.chat_id 显式指定时以它为目标覆盖串行 _reply_chat_id
+        （非法格式丢弃）；delivery 开启时先落账再发送（delivered 重复幂等
+        跳过）；finally 恒置事件——出站失败不卡渠道。"""
         try:
             if getattr(msg, "channel", None) != CHANNEL:
                 return
-            if self._reply_chat_id is None:
-                return
+            if getattr(msg, "chat_id", None) is not None:
+                if not self._valid_push_target(msg.chat_id):
+                    logger.warning(
+                        "[qq] 丢弃出站推送（非法 chat_id=%r）", msg.chat_id,
+                    )
+                    return
+                target = msg.chat_id
+            else:
+                target = self._reply_chat_id
+                if target is None:
+                    return
             if self._dispatcher is not None and msg.seq is not None:
-                delivery_id = f"qq|{self._reply_chat_id}|{msg.seq}"
+                delivery_id = f"qq|{target}|{msg.seq}"
 
                 async def send(_ch, text):
-                    await self._send_to(self._reply_chat_id, text)
+                    await self._send_to(target, text)
 
                 receipt = await self._dispatcher.dispatch(
                     CHANNEL, delivery_id, msg.text, send,
@@ -234,7 +249,7 @@ class QQChannel:
                 if receipt.status != RECEIPT_SUCCESS:
                     raise RuntimeError(f"投递失败: {receipt.detail}")
                 return
-            await self._send_to(self._reply_chat_id, msg.text)
+            await self._send_to(target, msg.text)
         finally:
             self._response_ready.set()
 

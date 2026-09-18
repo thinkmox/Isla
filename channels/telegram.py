@@ -330,33 +330,55 @@ class TelegramChannel:
                 )
                 await self._send_segments(text, parse_mode="HTML" if self._markdown else None)
 
+    def _valid_push_target(self, chat_id: str) -> bool:
+        """chat_id 路由目标校验（opt9-push-tool）：纯数字私聊或
+        tggroup: 前缀群聊。"""
+        return chat_id.startswith("tggroup:") or chat_id.isdigit()
+
     async def _on_response(self, msg) -> None:
-        """只消费结构化 OutboundMessage：切分逐段限速发送；delivery
-        开启时先落账再发送（delivered 重复幂等跳过），send 失败账本
-        failed 并照旧上抛保持 finally 事件语义。"""
+        """只消费结构化 OutboundMessage：切分逐段限速发送；msg.chat_id
+        显式指定时以它为目标覆盖串行 _reply_chat_id（非法格式丢弃）；
+        delivery 开启时先落账再发送（delivered 重复幂等跳过），send 失败
+        账本 failed 并照旧上抛保持 finally 事件语义。"""
         try:
             if getattr(msg, "channel", None) != CHANNEL:
                 return
-            if self._reply_chat_id is None:
-                return
+            pushed = getattr(msg, "chat_id", None) is not None
+            if pushed:
+                if not self._valid_push_target(msg.chat_id):
+                    logger.warning(
+                        "[telegram] 丢弃出站推送（非法 chat_id=%r）", msg.chat_id,
+                    )
+                    return
+                target = msg.chat_id
+            else:
+                target = self._reply_chat_id
+                if target is None:
+                    return
             parse_mode = "HTML" if self._markdown else None
             if self._dispatcher is not None and msg.seq is not None:
-                delivery_id = f"telegram|{self._reply_chat_id}|{msg.seq}"
+                delivery_id = f"telegram|{target}|{msg.seq}"
+
                 async def send(_ch, text):
-                    if self._live_active:
+                    if self._live_active and not pushed:
                         await self._finish_live(text)
                     else:
-                        await self._send_segments(text, parse_mode=parse_mode)
+                        await self._send_segments(
+                            text, parse_mode=parse_mode, target=target,
+                        )
+
                 receipt = await self._dispatcher.dispatch(
                     CHANNEL, delivery_id, msg.text, send,
                 )
                 if receipt.status != RECEIPT_SUCCESS:
                     raise RuntimeError(f"投递失败: {receipt.detail}")
                 return
-            if self._live_active:
+            if self._live_active and not pushed:
                 await self._finish_live(msg.text)
             else:
-                await self._send_segments(msg.text, parse_mode=parse_mode)
+                await self._send_segments(
+                    msg.text, parse_mode=parse_mode, target=target,
+                )
         finally:
             self._response_ready.set()
 

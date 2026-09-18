@@ -18,3 +18,6 @@ class OutboundMessage:
     text: str = ""                      # 完整文本内容
     seq: int | None = None              # 渠道内序号，由 SessionStore 分配
     delivery_status: str = "pending"    # 投递状态（E5 前只有 pending/delivered）
+    # 显式推送目标（opt9-push-tool）：None = 渠道按串行 _reply_chat_id
+    # 路由（现状零回归）；非 None = 渠道以它为目标覆盖
+    chat_id: str | None = None
