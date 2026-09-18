@@ -1,0 +1,53 @@
+{
+  "provider": "qwen",
+  "model": "qwen-max",
+  "api_key": "sk-填入你的Key",
+  "system_prompt": "You are a helpful assistant.",
+  "base_url": null,
+  "db_path": "./data/isla.db",
+
+  "embedding_model": "text-embedding-v4",
+  "embedding_dimensions": 1024,
+  "embedding_base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+  "embedding_api_key": "",
+
+  "context_window_tokens": 32768,
+  "compaction_soft_limit_ratio": 0.74,
+  "compaction_keep_recent_tokens": 20000,
+  "compaction_summary_max_tokens": 8192,
+  "consolidation_every_turns": 10,
+
+  "memory": {},
+
+  "web_host": "127.0.0.1",
+  "web_port": 8000,
+  "web_stream_delta": true,
+  "delivery_sharded": false,
+  "delivery_delta_bytes": 4096,
+
+  "telegram_bot_token": "",
+  "telegram_allow_from": [],
+  "telegram_poll_timeout": 50,
+  "telegram_send_interval_s": 2.0,
+  "telegram_live_edit": false,
+  "telegram_markdown": false,
+  "telegram_allow_groups": [],
+  "telegram_bot_username": "",
+  "telegram_delivery": false,
+
+  "qq_ws_url": "",
+  "qq_access_token": "",
+  "qq_bot_uin": "",
+  "qq_allow_from": [],
+  "qq_groups": [],
+  "qq_images": false,
+  "qq_delivery": false,
+
+  "qqbot_app_id": "",
+  "qqbot_client_secret": "",
+  "qqbot_allow_from": [],
+  "qqbot_stream_preview": false,
+  "qqbot_delivery": false,
+
+  "enable_push_tool": false
+}
