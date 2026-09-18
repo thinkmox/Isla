@@ -60,10 +60,20 @@ class TelegramChannel:
         回复发送完成（一问一答串行，参照 CLI 渠道）。"""
         message = update.get("message")
         if not message:
+            logger.info(
+                "[telegram] 忽略 update（无 message 字段）：keys=%s",
+                sorted(update.keys()),
+            )
             return False
         chat = message.get("chat") or {}
         text = message.get("text")
         if chat.get("type") != "private" or not isinstance(text, str) or not text:
+            logger.info(
+                "[telegram] 忽略 update：chat.type=%s text=%s message_keys=%s",
+                chat.get("type"),
+                "无" if not isinstance(text, str) else f"<{len(text)}字>",
+                sorted(message.keys()),
+            )
             return False
         user = message.get("from") or {}
         if not self.is_allowed(user):
