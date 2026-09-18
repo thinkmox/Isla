@@ -71,6 +71,7 @@ class QQBotChannel:
         reconnect_backoff_s: float = 5.0,
         connect: Connect | None = None,
         stream_preview: bool = False,
+        interrupt=None,
     ) -> None:
         self.bus = bus
         self.api = api
@@ -78,6 +79,7 @@ class QQBotChannel:
         self._reconnect_backoff_s = reconnect_backoff_s
         self._connect = connect
         self._stream_preview = stream_preview
+        self._interrupt = interrupt  # InterruptController | None（opt9-stop）
         self._live: _LiveStreamState | None = None
         bus.subscribe_outbound(CHANNEL, self._on_response)
         if stream_preview:
@@ -127,6 +129,14 @@ class QQBotChannel:
             logger.info("[qqbot] 忽略私聊消息（空文本）  user_openid=%s", user_openid)
             return False
         message_id = str(data.get("id") or "")
+        # /stop：不投递 inbound、不置 response_ready——请求中断并沿本
+        # 渠道直接发回执；interrupt 为 None 时按普通消息处理（现状回归）
+        if content == "/stop" and self._interrupt is not None:
+            result = self._interrupt.request(f"{CHANNEL}:{user_openid}")
+            await self.api.send_c2c_message(
+                user_openid, result, self._next_msg_seq(), msg_id=message_id or None,
+            )
+            return False
         if message_id:
             # 记录 msg_id 供被动回复（官方平台要求带最近收到的消息 id）
             self._last_c2c_msg_id[user_openid] = message_id

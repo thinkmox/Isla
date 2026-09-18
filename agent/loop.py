@@ -13,6 +13,7 @@ from agent.consolidation import (
     build_consolidation_prompt,
     parse_consolidation_draft,
 )
+from agent.interrupt import INTERRUPT_MARK
 from agent.outbound import OutboundMessage
 from agent.prompting import PromptAssembler
 from agent.provider import LLMProvider
@@ -65,6 +66,7 @@ class AgentLoop:
         compaction: "CompactionManager | None" = None,
         consolidation: "ProfileStore | None" = None,
         consolidation_every_turns: int = 10,
+        interrupt=None,
     ) -> None:
         self.bus = bus
         self.provider = provider
@@ -78,6 +80,7 @@ class AgentLoop:
         self.compaction = compaction
         self.consolidation = consolidation
         self.consolidation_every_turns = consolidation_every_turns
+        self.interrupt = interrupt  # InterruptController | None（opt9-stop）
         self._running = False
         self._history: dict[str, list[dict]] = {}  # session_key → OpenAI messages
         # 与 _history 平行的事件 seq（None=非事件条目：摘要前置消息、工具消息）
@@ -182,7 +185,9 @@ class AgentLoop:
                 await self.bus.publish_delta(msg.channel, delta)
             on_delta = sink
 
-        reply = await self._run_agent_loop(history, ctx=ctx, on_delta=on_delta)
+        reply = await self._run_agent_loop(
+            history, ctx=ctx, on_delta=on_delta, session_key=msg.session_key,
+        )
         self._pad_seqs(msg.session_key, history)
         stored = self._log_event(msg.channel, "assistant", reply, delivery_status="delivered")
         if stored is not None:
@@ -313,13 +318,26 @@ class AgentLoop:
             channel=channel, role=role, text=text, delivery_status=delivery_status,
         ))
 
+    def _interrupt_hit(self, session_key: str | None) -> bool:
+        """消费该会话的中断请求（interrupt 未装配或会话未知时恒 False）。"""
+        if self.interrupt is None or not session_key:
+            return False
+        return self.interrupt.consume(session_key)
+
     async def _run_agent_loop(
         self,
         history: list[dict],
         ctx: dict | None = None,
         on_delta=None,
+        session_key: str | None = None,
     ) -> str:
-        """迭代调用 LLM，直到无工具调用或达到上限"""
+        """迭代调用 LLM，直到无工具调用或达到上限。
+
+        opt9-stop：interrupt 在场时，每轮 provider 调用前与每次工具执行
+        后检查 consume(session_key)——命中则立即跳出，返回已累积正文
+        （可为空）拼「（已中断）」；记忆 commit/落库由 _process 照常
+        记录 partial。
+        """
         ctx = ctx or {}
         # system prompt 由组装块按 priority 渲染；未装配块时退回 provider 默认
         system = self.prompts.render_system(ctx) if self.prompts is not None else None
@@ -328,7 +346,12 @@ class AgentLoop:
         chat_kwargs: dict = {}
         if on_delta is not None and getattr(self.provider, "streams_deltas", False):
             chat_kwargs["on_delta"] = on_delta
+        accumulated = ""
+        broke = False
         for _ in range(self.max_iterations):
+            if self._interrupt_hit(session_key):
+                broke = True
+                break
             response = await self.provider.chat(
                 messages=history,
                 tools=self.tools.get_schemas(),
@@ -340,6 +363,7 @@ class AgentLoop:
 
             if response.tool_calls:
                 # assistant 消息（含 tool_calls 字段）
+                accumulated += response.content or ""
                 history.append({
                     "role": "assistant",
                     "content": response.content,
@@ -360,8 +384,12 @@ class AgentLoop:
                     logger.info(f"调用工具: {tc.name}  参数: {tc.arguments}")
                     result = await self.tools.execute(tc.name, tc.arguments)
                     history.append({"role": "tool", "tool_call_id": tc.id, "content": result})
+                    if self._interrupt_hit(session_key):
+                        return accumulated + INTERRUPT_MARK
             else:
                 history.append({"role": "assistant", "content": response.content})
                 return response.content or "（无响应）"
 
+        if broke:
+            return accumulated + INTERRUPT_MARK
         return "（已达到最大迭代次数）"

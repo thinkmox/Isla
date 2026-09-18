@@ -41,6 +41,7 @@ class QQChannel:
         allow_from: list | None = None,
         groups: list[dict] | None = None,
         reconnect_backoff_s: float = 3.0,
+        interrupt=None,
     ) -> None:
         self.bus = bus
         self.client = client
@@ -48,6 +49,7 @@ class QQChannel:
         self._allow_from = {str(u) for u in allow_from} if allow_from else set()
         self._groups = parse_groups(groups)
         self._reconnect_backoff_s = reconnect_backoff_s
+        self._interrupt = interrupt  # InterruptController | None（opt9-stop）
         bus.subscribe_outbound(CHANNEL, self._on_response)
         self._reply_chat_id: str | None = None
         self._response_ready = asyncio.Event()
@@ -78,6 +80,14 @@ class QQChannel:
         text = extract_text(event.get("raw_message") or "")
         if not text:
             logger.info("[qq] 忽略私聊消息（纯文本为空）  user_id=%s", user_id)
+            return False
+        # /stop：不投递 inbound、不置 response_ready——请求中断并沿本
+        # 渠道直接发回执；interrupt 为 None 时按普通消息处理（现状回归）
+        if text.strip() == "/stop" and self._interrupt is not None:
+            result = self._interrupt.request(f"{CHANNEL}:{user_id}")
+            await self.client.send_private_msg(
+                user_id=int(user_id), message=result,
+            )
             return False
         self._reply_chat_id = user_id
         self._response_ready.clear()

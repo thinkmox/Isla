@@ -46,12 +46,14 @@ class TelegramChannel:
         poll_backoff_s: float = 3.0,
         poll_timeout_s: int = 0,
         live_edit: bool = False,
+        interrupt=None,
     ) -> None:
         self.bus = bus
         self.api = api
         self._allow_from = set(allow_from) if allow_from else set()
         self._poll_backoff_s = poll_backoff_s
         self._poll_timeout_s = poll_timeout_s  # >0 = 长轮询（挂住等消息）
+        self._interrupt = interrupt  # InterruptController | None（opt9-stop）
         self._live_enabled = live_edit
         self._live_active = False
         self._live_suppressed = False  # 本轮 live 已熔断（失败后不再重建）
@@ -104,6 +106,16 @@ class TelegramChannel:
             logger.warning(
                 "[telegram] 拒绝未授权用户  id=%s  username=@%s",
                 user.get("id"), user.get("username"),
+            )
+            return False
+
+        # /stop：不投递 inbound、不置 response_ready——请求中断并沿本
+        # 渠道直接发回执；interrupt 为 None 时按普通消息处理（现状回归）
+        if text.strip() == "/stop" and self._interrupt is not None:
+            result = self._interrupt.request(f"{CHANNEL}:{chat['id']}")
+            chat_id = str(chat["id"])
+            await self._limiter.run(
+                chat_id, lambda: self.api.send_message(chat_id, result),
             )
             return False
 

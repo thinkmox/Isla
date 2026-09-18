@@ -22,6 +22,7 @@ from agent.memory.embedder import (
     EmbeddingClient,
     bind_embedding_space,
 )
+from agent.interrupt import InterruptController
 from agent.memory.engine import MemoryEngine
 from agent.memory.store import MemoryStore
 from agent.persona import ensure_veda, read_veda, reset_veda
@@ -137,6 +138,8 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
             WORKSPACE / "memory" / "backups" / "consolidation",
         ),
         consolidation_every_turns=config.consolidation_every_turns,
+        # /stop 中断控制器（opt9-stop，开箱行为；渠道经 loop.interrupt 取用）
+        interrupt=InterruptController(),
     )
 
     # 装配会话事件存储（append-only，路径可由 config.db_path 覆盖）
@@ -193,6 +196,7 @@ def _build_telegram(config_path: str = "config.json") -> tuple[AgentLoop, Messag
         send_interval_s=config.telegram_send_interval_s,
         poll_timeout_s=config.telegram_poll_timeout,
         live_edit=config.telegram_live_edit,
+        interrupt=agent_loop.interrupt,
     )
     return agent_loop, bus, channel
 
@@ -252,6 +256,7 @@ def _build_qq(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus, 
         bot_uin=config.qq_bot_uin,
         allow_from=config.qq_allow_from,
         groups=config.qq_groups,
+        interrupt=agent_loop.interrupt,
     )
     return agent_loop, bus, channel
 
@@ -316,6 +321,7 @@ def _build_qqbot(config_path: str = "config.json") -> tuple[AgentLoop, MessageBu
     channel = QQBotChannel(
         bus=bus, api=api, allow_from=config.qqbot_allow_from,
         stream_preview=config.qqbot_stream_preview,
+        interrupt=agent_loop.interrupt,
     )
     return agent_loop, bus, channel
 
