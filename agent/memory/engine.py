@@ -89,6 +89,9 @@ class MemoryEngine:
         # pre-turn 查询填充，commit 学习用它写 independent 信用
         self.current_external: dict[int, float] = {}
         self.current_event: int | None = None
+        # opt9-memory-batch：commit_turn 内的边级更新先收集，收尾一次
+        # update_edges 批量落盘（语义零变：边终态与落盘时机无关）
+        self._pending_edge_updates: list[Edge] = []
         self.last_external_seed_seconds: dict[int, float] = {}
         raw_state = store.get_metadata(EXTERNAL_SEED_STATE_KEY)
         if raw_state:
@@ -180,7 +183,14 @@ class MemoryEngine:
 
         # 5. 时间边学习后：事件印迹 hub（成员边共适应 + 新 hub 写入）
         self._learn_episodic_hub(node_id, observed)
+        # 6. 批量落盘本轮全部边级更新（单事务；opt9-memory-batch）
+        self.store.update_edges(self._pending_edge_updates)
+        self._pending_edge_updates.clear()
         return turn
+
+    def _queue_edge_update(self, edge: Edge) -> None:
+        """就地收集边级更新，commit_turn 收尾一次批量落盘。"""
+        self._pending_edge_updates.append(edge)
 
     def _prepare_event(
         self, event: int, evidence: dict[int, float] | None
@@ -310,7 +320,7 @@ class MemoryEngine:
                 * self.current_external.get(target, 0.0)
             ),
         )
-        self.store.update_edge(edge)
+        self._queue_edge_update(edge)
         return edge.weight - old
 
     def _adapt_temporal_relations(
@@ -361,7 +371,7 @@ class MemoryEngine:
                 math.sqrt(source_activity * target_activity),
                 independent,
             )
-            self.store.update_edge(edge)
+            self._queue_edge_update(edge)
             self._normalize_temporal_source(edge.source, edge.kind)
 
     # ── 边级塑性原语（照搬 graph.py）─────────────────────────────
@@ -642,7 +652,7 @@ class MemoryEngine:
             old = edge.weight
             edge.weight = old * scale
             inhibited += old - edge.weight
-            self.store.update_edge(edge)
+            self._queue_edge_update(edge)
         return inhibited
 
     # ── 情景印迹 hub（照搬 graph.py 的 _create_hub/_adapt_exposed_hubs/
@@ -793,7 +803,7 @@ class MemoryEngine:
                     math.sqrt(member_activity * hub_activity),
                     independent,
                 )
-                self.store.update_edge(edge)
+                self._queue_edge_update(edge)
                 affected_members.add(member)
             self._normalize_hub(hub_node)
         for member in sorted(affected_members):
@@ -896,7 +906,7 @@ class MemoryEngine:
             old = edge.weight
             edge.weight = old * scale
             inhibited += old - edge.weight
-            self.store.update_edge(edge)
+            self._queue_edge_update(edge)
         return inhibited
 
     def _normalize_membership_source(self, source: int) -> float:
@@ -918,7 +928,7 @@ class MemoryEngine:
             old = edge.weight
             edge.weight = old * scale
             inhibited += old - edge.weight
-            self.store.update_edge(edge)
+            self._queue_edge_update(edge)
         return inhibited
 
     def hub_members(self, hub_node: int) -> tuple[int, ...]:

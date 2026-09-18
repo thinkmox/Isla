@@ -236,6 +236,39 @@ class MemoryStore:
             raise ValueError(f"edge_id 不存在: {edge.edge_id}")
         self._conn.commit()
 
+    def update_edges(self, edges: list[Edge]) -> None:
+        """按 edge_id 批量更新边级状态（单事务一次 commit）。
+
+        逐条 UPDATE 复用 update_edge 的 SQL 与校验（edge_id 缺失或不存在
+        抛 ValueError），整体只提交一次；空列表 no-op。opt9-memory-batch：
+        修 commit_turn 热路径逐条 commit 的 O(n²) 落盘；边终态与更新
+        顺序无关（字段值均来自调用方内存态）。
+        """
+        if not edges:
+            return
+        for edge in edges:
+            if edge.edge_id is None:
+                raise ValueError("update_edge 需要 edge_id；新边请用 upsert_edge")
+        try:
+            for edge in edges:
+                cur = self._conn.execute(
+                    """
+                    UPDATE edges SET
+                        weight = ?, resource = ?, plasticity_threshold = ?,
+                        observed_credit = ?, recurrent_credit = ?, support_credit = ?,
+                        independent_credit = ?, last_support_seconds = ?,
+                        last_stimulated_seconds = ?, created_event = ?, last_updated = ?
+                    WHERE edge_id = ?
+                    """,
+                    (*self._edge_state_params(edge), edge.edge_id),
+                )
+                if cur.rowcount == 0:
+                    raise ValueError(f"edge_id 不存在: {edge.edge_id}")
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
+
     def load_edges(self) -> list[Edge]:
         rows = self._conn.execute(
             """
