@@ -170,3 +170,6 @@ def test_defaults_offline_shape():
     api = TelegramApi(token="abc")
     assert api.token == "abc"
     assert api.base_url == "https://api.telegram.org"
+    assert api._request_timeout is None  # 缺省 = httpx 默认超时
+
+    assert TelegramApi(token="t", request_timeout=60.0)._request_timeout == 60.0

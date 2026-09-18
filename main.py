@@ -176,12 +176,18 @@ def _build_telegram(config_path: str = "config.json") -> tuple[AgentLoop, Messag
 
     config = Config.load(config_path)
     agent_loop, bus = build_agent(config_path)
-    api = TelegramApi(token=config.telegram_bot_token)
+    # 读超时放宽到长轮询上限之上，否则 getUpdates 挂住等待时会被
+    # httpx 默认 5s 读超时掐断
+    api = TelegramApi(
+        token=config.telegram_bot_token,
+        request_timeout=float(config.telegram_poll_timeout) + 10.0,
+    )
     channel = TelegramChannel(
         bus=bus,
         api=api,
         allow_from=config.telegram_allow_from,
         send_interval_s=config.telegram_send_interval_s,
+        poll_timeout_s=config.telegram_poll_timeout,
     )
     return agent_loop, bus, channel
 
@@ -195,6 +201,8 @@ def run_telegram(config_path: str = "config.json") -> None:
             "（请在 config.json 配置 telegram_bot_token）",
         )
         sys.exit(1)
+    # bot 运行需要看得见的日志（收发/拒绝/退避），INFO 起步
+    logging.getLogger().setLevel(logging.INFO)
 
     async def _run() -> None:
         # Python 3.9：asyncio.Event/Queue 构造时绑定 loop，装配须在

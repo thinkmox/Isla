@@ -81,11 +81,13 @@ def test_build_telegram_smoke(tmp_path, monkeypatch):
 
     agent_loop, bus, channel = main_module._build_telegram(str(config_path))
 
-    # 接线断言：token/allow_from 透传、出站已订阅
+    # 接线断言：token/allow_from 透传、出站已订阅、长轮询参数接线
     assert channel.api.token == "123:ABC"
     assert channel._allow_from == {"42", "alice"}
     assert channel._on_response in bus._subscribers["telegram"]
     assert bus._subscribers["telegram"]
+    assert channel._poll_timeout_s == 50               # telegram_poll_timeout 接线
+    assert channel.api._request_timeout == 60.0        # 读超时 = 长轮询 + 10s
     bus.stop()
 
 

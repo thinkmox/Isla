@@ -20,6 +20,7 @@ class FakeApi:
     def __init__(self, script=None) -> None:
         self.script = list(script or [])
         self.offsets: list[int] = []
+        self.timeouts: list[int] = []
         self.sent: list[tuple] = []
 
     async def get_updates(self, offset: int = 0, timeout: int = 50) -> list[dict]:
@@ -27,6 +28,7 @@ class FakeApi:
         # 会以纯同步方式空转、霸占事件循环
         await asyncio.sleep(0)
         self.offsets.append(offset)
+        self.timeouts.append(timeout)
         if not self.script:
             return []
         item = self.script.pop(0)
@@ -149,6 +151,23 @@ def test_constructor_subscribes_outbound():
     bus = MessageBus()
     channel = _channel(FakeApi(), bus=bus)
     assert channel._on_response in bus._subscribers[CHANNEL]
+
+
+def test_poll_timeout_passthrough_to_run_polling():
+    async def flow():
+        api = FakeApi()  # 空脚本：每批空 updates，但 timeout 仍透传
+        channel = _channel(api, poll_timeout_s=7)
+        task = asyncio.create_task(channel.run_polling())
+        await asyncio.sleep(0.05)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        return api.timeouts
+
+    timeouts = asyncio.run(flow())
+    assert timeouts and timeouts[-1] == 7
 
 
 def test_on_response_splits_and_sends_in_order():

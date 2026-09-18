@@ -30,11 +30,13 @@ class TelegramChannel:
         allow_from: list[str] | None = None,
         send_interval_s: float = 2.0,
         poll_backoff_s: float = 3.0,
+        poll_timeout_s: int = 0,
     ) -> None:
         self.bus = bus
         self.api = api
         self._allow_from = set(allow_from) if allow_from else set()
         self._poll_backoff_s = poll_backoff_s
+        self._poll_timeout_s = poll_timeout_s  # >0 = 长轮询（挂住等消息）
         bus.subscribe_outbound(CHANNEL, self._on_response)
         self._offset = 0
         self._reply_chat_id: str | None = None
@@ -73,6 +75,10 @@ class TelegramChannel:
 
         self._reply_chat_id = str(chat["id"])
         self._response_ready.clear()
+        logger.info(
+            "[telegram] 收到私聊消息  id=%s  username=@%s  chat=%s",
+            user.get("id"), user.get("username"), chat["id"],
+        )
         await self.bus.publish_inbound(InboundMessage(
             channel=CHANNEL,
             sender=str(user.get("id")),
@@ -107,15 +113,22 @@ class TelegramChannel:
             self._offset = max(
                 self._offset, max(int(u["update_id"]) for u in updates) + 1,
             )
+            logger.info(
+                "[telegram] 本批处理 %d 条 updates，offset 推进到 %d",
+                len(updates), self._offset,
+            )
         return len(updates)
 
     async def run_polling(self) -> None:
         """轮询主循环：网络类异常退避后继续（不退出，409 Conflict 同样
         只告警）；CancelledError 直接上抛。"""
+        import httpx  # 分支内 import：网络层异常归入退避容错，不让轮询任务崩掉
+
         while True:
             try:
-                await self._poll_once()
-            except (TelegramApiError, RetryAfter, OSError, ConnectionError) as e:
+                await self._poll_once(timeout=self._poll_timeout_s)
+            except (TelegramApiError, RetryAfter, OSError, ConnectionError,
+                    httpx.HTTPError) as e:
                 logger.warning(
                     "[telegram] 轮询异常，%.1fs 后重试: %s", self._poll_backoff_s, e,
                 )

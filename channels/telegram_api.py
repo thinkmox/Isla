@@ -51,10 +51,12 @@ class TelegramApi:
         token: str,
         base_url: str = "https://api.telegram.org",
         transport: Transport | None = None,
+        request_timeout: float | None = None,
     ) -> None:
         self.token = token
         self.base_url = base_url
         self._transport = transport
+        self._request_timeout = request_timeout  # None = httpx 默认（5s 读超时）
 
     async def call(self, method: str, **payload: Any) -> Any:
         """调用 Bot API 方法：ok=true 返回 result；ok=false 按错误分类抛出。"""
@@ -84,7 +86,8 @@ class TelegramApi:
             return await self._transport(method, payload)
         import httpx  # 分支内 import：非网络路径（veda-reset/--once 等）不加载
 
-        async with httpx.AsyncClient() as client:
+        # 长轮询（getUpdates timeout=50）会挂住连接等待，读超时必须放宽
+        async with httpx.AsyncClient(timeout=self._request_timeout) as client:
             resp = await client.post(
                 build_url(self.base_url, self.token, method),
                 json=payload,
