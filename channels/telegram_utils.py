@@ -8,6 +8,12 @@ _utf16_cut / _TELEGRAM_MSG_LIMIT=4096 与 TelegramOutboundLimiter（限速
 """
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+from channels.telegram_api import RetryAfter
+
 # Telegram 单条消息上限（UTF-16 码元口径）
 TELEGRAM_MSG_LIMIT = 4096
 
@@ -66,3 +72,75 @@ def split_text(text: str, limit: int = TELEGRAM_MSG_LIMIT) -> list[str]:
     if current:
         chunks.append("".join(current))
     return chunks
+
+
+class TelegramRateLimiter:
+    """出站限速器（常规设计 TelegramOutboundLimiter 的 send 路径简化）。
+
+    per-chat 发送间隔 + 全局间隔 + RetryAfter 退避重试；edit/typing
+    间隔不移植——Isla 无 live-edit。clock 可注入单调时钟（缺省
+    asyncio.get_running_loop().time），供离线测试断言等待计算逻辑。
+    """
+
+    def __init__(
+        self,
+        send_interval_s: float = 2.0,
+        global_interval_s: float = 0.25,
+        retry_padding_s: float = 1.0,
+        max_attempts: int = 5,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self._send_interval_s = send_interval_s
+        self._global_interval_s = global_interval_s
+        self._retry_padding_s = retry_padding_s
+        self._max_attempts = max_attempts
+        self._clock = clock
+        self._chat_locks: dict[Any, asyncio.Lock] = {}
+        self._last_chat_at: dict[Any, float] = {}
+        self._last_global_at: float | None = None
+
+    def _now(self) -> float:
+        if self._clock is not None:
+            return self._clock()
+        return asyncio.get_running_loop().time()
+
+    async def _wait_for_slot(self, chat_id) -> None:
+        """等到该 chat 距上次成功发送 >= send_interval_s 且全局距上次
+        成功发送 >= global_interval_s（算出剩余一次 sleep，不忙等）。"""
+        now = self._now()
+        waits = []
+        last_chat = self._last_chat_at.get(chat_id)
+        if last_chat is not None:
+            waits.append(last_chat + self._send_interval_s - now)
+        if self._last_global_at is not None:
+            waits.append(self._last_global_at + self._global_interval_s - now)
+        wait_s = max(waits) if waits else 0.0
+        if wait_s > 0:
+            await asyncio.sleep(wait_s)
+
+    async def run(self, chat_id, action: Callable[[], Awaitable[Any]]) -> Any:
+        """执行 action：per-chat 串行；RetryAfter 退避重试，最多
+        max_attempts 次执行，耗尽重抛最后一次异常；成功记录时间戳。"""
+        lock = self._chat_locks.get(chat_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._chat_locks[chat_id] = lock
+        async with lock:
+            last_err: Exception | None = None
+            for attempt in range(1, self._max_attempts + 1):
+                await self._wait_for_slot(chat_id)
+                try:
+                    result = await action()
+                except RetryAfter as e:
+                    last_err = e
+                    if attempt >= self._max_attempts:
+                        break
+                    await asyncio.sleep(float(e.retry_after) + self._retry_padding_s)
+                    continue
+                now = self._now()
+                self._last_chat_at[chat_id] = now
+                self._last_global_at = now
+                return result
+            if last_err is not None:
+                raise last_err
+            raise RuntimeError("限速动作未执行")
