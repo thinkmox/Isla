@@ -39,6 +39,9 @@ class Config:
     compaction_summary_max_tokens: int = 8192
     # Markdown 整理：每 K 个完成回合触发一次（0 或负数 = 不触发）
     consolidation_every_turns: int = 10
+    # Web 渠道（E4）：仅监听本机回环地址，本机单用户
+    web_host: str = "127.0.0.1"
+    web_port: int = 8000
 
     @classmethod
     def load(cls, path: str | Path = "config.json") -> Config:
@@ -72,6 +75,8 @@ class Config:
             compaction_keep_recent_tokens=data.get("compaction_keep_recent_tokens", 20000),
             compaction_summary_max_tokens=data.get("compaction_summary_max_tokens", 8192),
             consolidation_every_turns=data.get("consolidation_every_turns", 10),
+            web_host=data.get("web_host", "127.0.0.1"),
+            web_port=data.get("web_port", 8000),
         )
 
 

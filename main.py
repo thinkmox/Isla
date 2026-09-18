@@ -2,6 +2,8 @@
 入口：读取 config.json，启动 AgentLoop + CLI channel
 用法：python main.py [config.json] | python main.py --once "文本" | python main.py veda-reset
 """
+from __future__ import annotations
+
 import argparse
 import asyncio
 import logging
@@ -165,11 +167,35 @@ async def run_once(text: str, config_path: str = "config.json") -> None:
     print(reply.text)
 
 
+def run_web(config_path: str = "config.json", port: int | None = None) -> None:
+    """Web 启动入口：build_agent → create_app → uvicorn（仅监听本机回环）。
+
+    fastapi/uvicorn 在分支内 import：veda-reset 等路径不加载 Web 运行时。
+    """
+    import uvicorn
+
+    from channels.web import create_app
+
+    config = Config.load(config_path)
+    agent_loop, _bus = build_agent(config_path)
+    app = create_app(agent_loop)
+    # host 来自 config.web_host（默认 127.0.0.1），本机单用户、无鉴权
+    uvicorn.run(app, host=config.web_host, port=port or config.web_port)
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="isla", description="Isla 虚拟人核心")
     parser.add_argument(
         "--once", metavar="TEXT", default=None,
         help="一次性模式：处理一条输入、打印回复后退出",
+    )
+    parser.add_argument(
+        "--web", action="store_true",
+        help="以 Web Chat 渠道启动（FastAPI + WebSocket 单页 UI）",
+    )
+    parser.add_argument(
+        "--port", type=int, default=None,
+        help="Web 端口（默认取 config 的 web_port=8000）",
     )
     parser.add_argument("config", nargs="?", default="config.json",
                         help="配置文件路径（默认 config.json）")
@@ -189,7 +215,9 @@ if __name__ == "__main__":
         print(f"找不到配置文件 {ns.config!r}，请先复制 config.example.json 为 config.json 并填写 API Key。")
         sys.exit(1)
 
-    if ns.once is not None:
+    if ns.web:
+        run_web(ns.config, ns.port)
+    elif ns.once is not None:
         asyncio.run(run_once(ns.once, ns.config))
     else:
         asyncio.run(main(ns.config))
