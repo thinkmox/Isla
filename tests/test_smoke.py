@@ -54,3 +54,33 @@ def test_parse_once_args():
 
     ns3 = main.parse_args(["my.json"])
     assert ns3.once is None and ns3.config == "my.json"
+
+
+def test_memory_recall_failure_does_not_kill_turn():
+    """记忆召回抛错（如 embedding 服务不可用）只降级，不拖垮对话回合。"""
+    import asyncio
+    from types import SimpleNamespace
+
+    from agent.loop import AgentLoop
+    from agent.tools.registry import ToolRegistry
+    from bus.events import InboundMessage
+    from bus.queue import MessageBus
+
+    class FakeProvider:
+        async def chat(self, *, messages, tools, model, max_tokens, system):
+            return SimpleNamespace(tool_calls=None, content="还好")
+
+    class BoomMemory:
+        def recall(self, text):
+            raise RuntimeError("embedding 服务挂了")
+
+    async def flow():
+        bus = MessageBus()
+        loop = AgentLoop(bus=bus, provider=FakeProvider(), tools=ToolRegistry(),
+                         memory=BoomMemory())
+        reply = await loop.handle_message(InboundMessage(
+            channel="cli", sender="user", chat_id="default", content="还好吗",
+        ))
+        return reply.text
+
+    assert asyncio.run(flow()) == "还好"

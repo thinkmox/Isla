@@ -88,6 +88,7 @@ def test_build_telegram_smoke(tmp_path, monkeypatch):
     assert bus._subscribers["telegram"]
     assert channel._poll_timeout_s == 50               # telegram_poll_timeout 接线
     assert channel.api._request_timeout == 60.0        # 读超时 = 长轮询 + 10s
+    assert agent_loop.memory is None  # 未配 embedding_api_key → 记忆停用不报错
     bus.stop()
 
 

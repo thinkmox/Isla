@@ -140,9 +140,11 @@ def test_restart_recall_ranking_across_channels(tmp_path):
 
 
 def test_build_agent_constructs_without_embedding_key(tmp_path, monkeypatch):
-    """main.build_agent：未配置 embedding_api_key 时仍可构造，调用才报错。
+    """main.build_agent：未配置 embedding_api_key 时仍可构造。
 
-    --once 与交互路径共用同一装配（run_once/main 都经由 build_agent）。
+    2026-09-18 契约更新：留空 = 记忆闭环整体停用（loop.memory is None，
+    对话/人格/档案/压缩不受影响），而不是装配一个每轮调用都报错的
+    引擎拖垮回合。--once 与交互路径共用同一装配。
     """
 
     config_path = tmp_path / "config.json"
@@ -161,13 +163,7 @@ def test_build_agent_constructs_without_embedding_key(tmp_path, monkeypatch):
 
     loop, bus = main_module.build_agent(str(config_path))
     assert isinstance(loop, AgentLoop)
-    assert loop.memory is not None  # 记忆引擎已装配
-    # embedding key 为空：客户端可构造，真正调用才报错
-    client = loop.memory.embedder._inner
-    assert client._api_key == ""
-    assert client.identity == "text-embedding-v4:1024"
-    with __import__("pytest").raises(RuntimeError, match="embedding_api_key"):
-        client.embed("你好")
+    assert loop.memory is None  # embedding_api_key 留空：记忆闭环停用
     bus.stop()
 
     # --once 与交互路径共用 build_agent 装配

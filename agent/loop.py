@@ -151,11 +151,15 @@ class AgentLoop:
 
         # 读写闭环：LLM 调用前召回（pre-turn 查询），结果既注入 prompt
         # 也以内存传递供 commit 复用（RetrievalTicket 语义的简化）。
+        # 召回失败不拖垮对话回合（容错同 commit/compaction）。
         ctx = {"channel": msg.channel}
         hits = None
         if self.memory is not None:
-            hits = self.memory.recall(msg.content)
-            ctx["memory_block"] = self.memory.context_block(hits)
+            try:
+                hits = self.memory.recall(msg.content)
+                ctx["memory_block"] = self.memory.context_block(hits)
+            except Exception as e:
+                logger.warning(f"记忆召回失败（本轮不注入）: {e}", exc_info=True)
 
         # 长期档案预取（consolidation 已装配时；缺文件为空，读取失败本轮不注入）
         if self.consolidation is not None:

@@ -91,21 +91,25 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
     prompts.add(behavior_rules_block(config.system_prompt))  # priority 100：行为规范
     prompts.add(session_context_block())                     # priority 200：渠道与时间
 
-    # 图记忆读写闭环：单库 + embedding 客户端（key 留空时构造不炸，
-    # 真正调用才报错；离线测试注入 FakeEmbedder）
-    memory_config = memory_config_from_dict(None)
-    memory_store = MemoryStore(memory_config.memory_db_path)
-    embedding_client = EmbeddingClient(
-        base_url=config.embedding_base_url,
-        api_key=config.embedding_api_key,
-        model=config.embedding_model,
-        dimensions=config.embedding_dimensions,
-    )
-    bind_embedding_space(memory_store, embedding_client.identity)
-    embedder = CachedEmbedder(
-        embedding_client, memory_store, model=config.embedding_model,
-    )
-    memory = MemoryEngine(memory_store, embedder, memory_config)
+    # 图记忆读写闭环：配置了 embedding_api_key 才装配——留空 = 停用
+    # 记忆（对话/人格/档案/压缩不受影响），否则每轮召回都会报错拖垮回合
+    memory = None
+    if config.embedding_api_key:
+        memory_config = memory_config_from_dict(None)
+        memory_store = MemoryStore(memory_config.memory_db_path)
+        embedding_client = EmbeddingClient(
+            base_url=config.embedding_base_url,
+            api_key=config.embedding_api_key,
+            model=config.embedding_model,
+            dimensions=config.embedding_dimensions,
+        )
+        bind_embedding_space(memory_store, embedding_client.identity)
+        embedder = CachedEmbedder(
+            embedding_client, memory_store, model=config.embedding_model,
+        )
+        memory = MemoryEngine(memory_store, embedder, memory_config)
+    else:
+        logger.info("未配置 embedding_api_key，图记忆闭环停用（对话不受影响）")
 
     loop = AgentLoop(
         bus=bus,
