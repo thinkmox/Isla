@@ -230,6 +230,62 @@ def run_telegram(config_path: str = "config.json") -> None:
         logger.info("Telegram 渠道已停止")
 
 
+def _build_qq(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus, "QQChannel"]:
+    """装配 QQ 渠道（run_qq 与测试共用的纯装配函数）。"""
+    from channels.qq import QQChannel
+    from channels.qq_api import OneBotClient
+
+    config = Config.load(config_path)
+    agent_loop, bus = build_agent(config_path)
+    client = OneBotClient(
+        url=config.qq_ws_url,
+        access_token=config.qq_access_token,
+    )
+    channel = QQChannel(
+        bus=bus,
+        client=client,
+        bot_uin=config.qq_bot_uin,
+        allow_from=config.qq_allow_from,
+        groups=config.qq_groups,
+    )
+    return agent_loop, bus, channel
+
+
+def run_qq(config_path: str = "config.json") -> None:
+    """QQ 启动入口。qq_ws_url / qq_bot_uin 任一为空即拒绝启动（fail-closed）。"""
+    config = Config.load(config_path)
+    if not config.qq_ws_url or not config.qq_bot_uin:
+        logger.error(
+            "qq_ws_url / qq_bot_uin 为空：无 NapCat 正向 WS 地址或 bot QQ 号"
+            "无法工作，拒绝启动（请在 config.json 配置 qq_ws_url 与 qq_bot_uin）",
+        )
+        sys.exit(1)
+    # bot 运行需要看得见的日志（收发/拒绝/重连），INFO 起步
+    logging.getLogger().setLevel(logging.INFO)
+
+    async def _run() -> None:
+        # Python 3.9：asyncio.Event/Queue 构造时绑定 loop，装配须在
+        # asyncio.run 的事件循环内完成
+        agent_loop, bus, channel = _build_qq(config_path)
+        loop_task = asyncio.create_task(agent_loop.run())
+        bus_task = asyncio.create_task(bus.dispatch_outbound())
+        channel_task = asyncio.create_task(channel.run())
+        try:
+            # 渠道连接循环是生命周期锚点：Ctrl+C 中断即整体收停
+            await channel_task
+        finally:
+            agent_loop.stop()
+            bus.stop()
+            await asyncio.gather(loop_task, bus_task, channel_task,
+                                 return_exceptions=True)
+
+    try:
+        asyncio.run(_run())
+    except KeyboardInterrupt:
+        # Ctrl+C 停止连接循环：收停已在 _run 的 finally 完成，这里干净退出
+        logger.info("QQ 渠道已停止")
+
+
 def run_web(config_path: str = "config.json", port: int | None = None) -> None:
     """Web 启动入口：build_agent → create_app → uvicorn（仅监听本机回环）。
 
@@ -270,6 +326,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="以 Telegram Bot 渠道启动（需在 config.json 配置 telegram_bot_token）",
     )
     parser.add_argument(
+        "--qq", action="store_true",
+        help="以 QQ Bot 渠道启动（需 NapCat 正向 WS 地址与 bot QQ 号，"
+             "见 config.json 的 qq_ws_url / qq_bot_uin）",
+    )
+    parser.add_argument(
         "--port", type=int, default=None,
         help="Web 端口（默认取 config 的 web_port=8000）",
     )
@@ -295,6 +356,8 @@ if __name__ == "__main__":
         run_web(ns.config, ns.port)
     elif ns.telegram:
         run_telegram(ns.config)
+    elif ns.qq:
+        run_qq(ns.config)
     elif ns.once is not None:
         asyncio.run(run_once(ns.once, ns.config))
     else:

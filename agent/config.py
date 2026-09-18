@@ -49,6 +49,13 @@ class Config:
     telegram_allow_from: list = field(default_factory=list)  # 空 = 放行所有（原 _is_allowed 同语义）
     telegram_poll_timeout: int = 50
     telegram_send_interval_s: float = 2.0
+    # QQ 渠道（E7）：ws_url/bot_uin 留空 = 拒绝启动（fail-closed——无 WS 地址
+    # 无法工作；群聊 @ 判断与白名单根需要 bot QQ 号）
+    qq_ws_url: str = ""             # NapCat OneBot v11 正向 WS 地址
+    qq_access_token: str = ""       # 可选，NapCat access_token（走 URL query）
+    qq_bot_uin: str = ""            # bot QQ 号
+    qq_allow_from: list = field(default_factory=list)  # 空 = 放行所有（公开 bot 必须配置）
+    qq_groups: list = field(default_factory=list)      # list[dict]：{group_id, allow_from, require_at}
 
     @classmethod
     def load(cls, path: str | Path = "config.json") -> Config:
@@ -90,6 +97,11 @@ class Config:
             telegram_allow_from=list(data.get("telegram_allow_from", [])),
             telegram_poll_timeout=data.get("telegram_poll_timeout", 50),
             telegram_send_interval_s=data.get("telegram_send_interval_s", 2.0),
+            qq_ws_url=data.get("qq_ws_url", ""),
+            qq_access_token=data.get("qq_access_token", ""),
+            qq_bot_uin=data.get("qq_bot_uin", ""),
+            qq_allow_from=list(data.get("qq_allow_from", [])),
+            qq_groups=list(data.get("qq_groups", [])),
         )
 
 
