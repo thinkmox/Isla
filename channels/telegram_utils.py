@@ -17,6 +17,10 @@ from channels.telegram_api import RetryAfter
 # Telegram 单条消息上限（UTF-16 码元口径）
 TELEGRAM_MSG_LIMIT = 4096
 
+# live-edit 节流常量（opt9-tg-live-edit；原 _LIVE_EDIT_MIN_INTERVAL_S 语义）
+LIVE_EDIT_MIN_INTERVAL_S = 1.0
+LIVE_EDIT_MIN_DELTA_CHARS = 24
+
 
 def utf16_len(text: str) -> int:
     """UTF-16 码元长度：BMP 内字符计 1，增补平面（emoji 等）计 2。"""
@@ -72,6 +76,54 @@ def split_text(text: str, limit: int = TELEGRAM_MSG_LIMIT) -> list[str]:
     if current:
         chunks.append("".join(current))
     return chunks
+
+
+class TelegramLiveEditor:
+    """live-edit 缓冲节流器（原 TelegramLiveEditQueue 精神的 Isla 简化）。
+
+    feed(delta) 累积缓冲；距上次编辑间隔 >= min_interval_s 且新增
+    >= min_delta_chars 时返回当前缓冲全文（调用方据此 edit），否则
+    None。final_text() 返回缓冲全文。clock 可注入单调时钟（缺省
+    asyncio.get_running_loop().time），供离线测试快进。
+    """
+
+    def __init__(
+        self,
+        min_interval_s: float = LIVE_EDIT_MIN_INTERVAL_S,
+        min_delta_chars: int = LIVE_EDIT_MIN_DELTA_CHARS,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self._min_interval_s = min_interval_s
+        self._min_delta_chars = min_delta_chars
+        self._clock = clock
+        self._buffer: list[str] = []
+        self._edited_len = 0        # 上次编辑已呈现的缓冲长度
+        self._last_edit_at: float | None = None  # None=尚未编辑（首个窗口）
+
+    def _now(self) -> float:
+        if self._clock is not None:
+            return self._clock()
+        return asyncio.get_running_loop().time()
+
+    def feed(self, delta: str) -> str | None:
+        """累积一个分片；到节流窗口时返回缓冲全文，否则 None。"""
+        self._buffer.append(delta)
+        now = self._now()
+        if self._last_edit_at is None:
+            # 占位消息刚发出：首个窗口内不编辑
+            self._last_edit_at = now
+            return None
+        if (
+            now - self._last_edit_at >= self._min_interval_s
+            and len("".join(self._buffer)) - self._edited_len >= self._min_delta_chars
+        ):
+            self._last_edit_at = now
+            self._edited_len = len("".join(self._buffer))
+            return "".join(self._buffer)
+        return None
+
+    def final_text(self) -> str:
+        return "".join(self._buffer)
 
 
 class TelegramRateLimiter:

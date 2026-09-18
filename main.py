@@ -192,6 +192,7 @@ def _build_telegram(config_path: str = "config.json") -> tuple[AgentLoop, Messag
         allow_from=config.telegram_allow_from,
         send_interval_s=config.telegram_send_interval_s,
         poll_timeout_s=config.telegram_poll_timeout,
+        live_edit=config.telegram_live_edit,
     )
     return agent_loop, bus, channel
 
@@ -214,6 +215,7 @@ def run_telegram(config_path: str = "config.json") -> None:
         agent_loop, bus, channel = _build_telegram(config_path)
         loop_task = asyncio.create_task(agent_loop.run())
         bus_task = asyncio.create_task(bus.dispatch_outbound())
+        delta_task = asyncio.create_task(bus.dispatch_deltas())
         poll_task = asyncio.create_task(channel.run_polling())
         try:
             # 轮询是生命周期锚点：Ctrl+C 中断 poll_task 即整体收停
@@ -221,7 +223,10 @@ def run_telegram(config_path: str = "config.json") -> None:
         finally:
             agent_loop.stop()
             bus.stop()
-            await asyncio.gather(loop_task, bus_task, poll_task, return_exceptions=True)
+            await asyncio.gather(
+                loop_task, bus_task, delta_task, poll_task,
+                return_exceptions=True,
+            )
 
     try:
         asyncio.run(_run())

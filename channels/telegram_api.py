@@ -99,6 +99,19 @@ class TelegramApi:
         """拉取 updates（offset 确认语义由调用方维护），返回 result 原样。"""
         return await self.call("getUpdates", offset=offset, timeout=timeout)
 
-    async def send_message(self, chat_id, text: str) -> dict:
-        """发送纯文本消息（Markdown 渲染显式不移植），返回消息 dict。"""
-        return await self.call("sendMessage", chat_id=chat_id, text=text)
+    async def send_message(self, chat_id, text: str, parse_mode: str | None = None) -> dict:
+        """发送消息（parse_mode=None 不传该键=纯文本），返回消息 dict。"""
+        payload: dict[str, Any] = {"chat_id": chat_id, "text": text}
+        if parse_mode is not None:
+            payload["parse_mode"] = parse_mode
+        return await self.call("sendMessage", **payload)
+
+    async def edit_message_text(self, chat_id, message_id, text: str,
+                                parse_mode: str | None = None) -> dict:
+        """编辑文本消息（opt9-tg-live-edit），返回消息 dict。"""
+        payload: dict[str, Any] = {
+            "chat_id": chat_id, "message_id": message_id, "text": text,
+        }
+        if parse_mode is not None:
+            payload["parse_mode"] = parse_mode
+        return await self.call("editMessageText", **payload)

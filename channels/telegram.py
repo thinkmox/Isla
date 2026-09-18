@@ -13,15 +13,29 @@ import logging
 from bus.events import InboundMessage
 from bus.queue import MessageBus
 from channels.telegram_api import RetryAfter, TelegramApiError
-from channels.telegram_utils import TelegramRateLimiter, split_text
+from channels.telegram_utils import (
+    TELEGRAM_MSG_LIMIT,
+    TelegramLiveEditor,
+    TelegramRateLimiter,
+    split_text,
+    utf16_len,
+)
 
 logger = logging.getLogger(__name__)
 
 CHANNEL = "telegram"
 
+_LIVE_PLACEHOLDER = "…"  # live-edit 占位消息文本
+
 
 class TelegramChannel:
-    """入站 getUpdates 轮询 + 出站 sendMessage（一问一答串行）。"""
+    """入站 getUpdates 轮询 + 出站 sendMessage（一问一答串行）。
+
+    opt9-tg-live-edit：live_edit=True 时订阅 bus delta 通道——首个分片
+    发占位消息，后续节流编辑，final 编辑为全文（超上限/失败回退既有
+    分段发送）。串行语义不变：delta 编辑发生在等待 _response_ready
+    期间。
+    """
 
     def __init__(
         self,
@@ -31,13 +45,23 @@ class TelegramChannel:
         send_interval_s: float = 2.0,
         poll_backoff_s: float = 3.0,
         poll_timeout_s: int = 0,
+        live_edit: bool = False,
     ) -> None:
         self.bus = bus
         self.api = api
         self._allow_from = set(allow_from) if allow_from else set()
         self._poll_backoff_s = poll_backoff_s
         self._poll_timeout_s = poll_timeout_s  # >0 = 长轮询（挂住等消息）
+        self._live_enabled = live_edit
+        self._live_active = False
+        self._live_suppressed = False  # 本轮 live 已熔断（失败后不再重建）
+        self._live_editor: TelegramLiveEditor | None = None
+        self._live_chat_id: str | None = None
+        self._live_message_id = None
+        self._live_lock = asyncio.Lock()  # 中间编辑与终帧编辑串行
         bus.subscribe_outbound(CHANNEL, self._on_response)
+        if live_edit:
+            bus.subscribe_delta(CHANNEL, self._on_delta)
         self._offset = 0
         self._reply_chat_id: str | None = None
         self._response_ready = asyncio.Event()
@@ -85,6 +109,7 @@ class TelegramChannel:
 
         self._reply_chat_id = str(chat["id"])
         self._response_ready.clear()
+        self._live_suppressed = False  # 新一轮：live-edit 可重新建立
         logger.info(
             "[telegram] 收到私聊消息  id=%s  username=@%s  chat=%s",
             user.get("id"), user.get("username"), chat["id"],
@@ -99,18 +124,108 @@ class TelegramChannel:
         await self._response_ready.wait()
         return True
 
+    # ── live-edit（opt9-tg-live-edit）──────────────────────────────
+
+    def _live_disable(self) -> None:
+        """禁用本轮 live（回退普通路径），下一轮 update 重置后可重建。"""
+        self._live_active = False
+        self._live_suppressed = True
+
+    async def _on_delta(self, delta) -> None:
+        """bus delta 订阅回调：首片发占位消息，后续节流编辑。"""
+        if not self._live_enabled or getattr(delta, "channel", None) != CHANNEL:
+            return
+        if self._live_suppressed:
+            return
+        # 终帧已发送（本轮结束）：迟到的 delta 直接忽略，不再发占位
+        if self._response_ready.is_set():
+            return
+        if not self._live_active:
+            if self._reply_chat_id is None:
+                return
+            try:
+                sent = await self._limiter.run(
+                    self._reply_chat_id,
+                    lambda: self.api.send_message(self._reply_chat_id,
+                                                  _LIVE_PLACEHOLDER),
+                )
+                self._live_chat_id = self._reply_chat_id
+                self._live_message_id = sent.get("message_id")
+                self._live_editor = TelegramLiveEditor()
+                self._live_editor.feed(delta.text)  # 首片入缓冲（首窗口不编辑）
+                self._live_active = True
+            except Exception as e:
+                logger.warning(
+                    "[telegram] live-edit 占位消息失败（本轮回退普通发送）: %s", e,
+                )
+                self._live_disable()
+            return
+        text = self._live_editor.feed(delta.text)
+        if text is None or self._live_message_id is None:
+            return
+        async with self._live_lock:
+            if not self._live_active:  # 终帧编辑已先行：丢弃迟到的中间编辑
+                return
+            try:
+                await self._limiter.run(
+                    self._live_chat_id,
+                    lambda: self.api.edit_message_text(
+                        self._live_chat_id, self._live_message_id, text,
+                    ),
+                )
+            except Exception as e:
+                logger.warning(
+                    "[telegram] live-edit 编辑失败（本轮回退普通发送）: %s", e,
+                )
+                self._live_disable()
+
+    async def _send_segments(self, text: str) -> None:
+        """既有出站路径：切分逐段限速发送。"""
+        chat_id = self._reply_chat_id
+        for segment in split_text(text):
+            await self._limiter.run(
+                chat_id,
+                lambda s=segment: self.api.send_message(chat_id, s),
+            )
+
+    async def _finish_live(self, text: str) -> None:
+        """live 活跃时的终帧：编辑占位消息为全文；超上限或失败回退
+        既有分段发送。"""
+        async with self._live_lock:
+            chat_id = self._live_chat_id
+            message_id = self._live_message_id
+            editor_text = (
+                self._live_editor.final_text() if self._live_editor else ""
+            )
+            self._live_disable()
+            if chat_id is None or message_id is None or not editor_text:
+                await self._send_segments(text)
+                return
+            if utf16_len(text) > TELEGRAM_MSG_LIMIT:
+                # edit 不适用超长文本：清理 live 状态走既有分段发送
+                await self._send_segments(text)
+                return
+            try:
+                await self._limiter.run(
+                    chat_id,
+                    lambda: self.api.edit_message_text(chat_id, message_id, text),
+                )
+            except Exception as e:
+                logger.warning(
+                    "[telegram] live-edit 终帧编辑失败（回退普通发送）: %s", e,
+                )
+                await self._send_segments(text)
+
     async def _on_response(self, msg) -> None:
         """只消费结构化 OutboundMessage：切分逐段限速发送。"""
         try:
             if getattr(msg, "channel", None) != CHANNEL:
                 return
             if self._reply_chat_id is not None:
-                chat_id = self._reply_chat_id
-                for segment in split_text(msg.text):
-                    await self._limiter.run(
-                        chat_id,
-                        lambda s=segment: self.api.send_message(chat_id, s),
-                    )
+                if self._live_active:
+                    await self._finish_live(msg.text)
+                else:
+                    await self._send_segments(msg.text)
         finally:
             self._response_ready.set()
 
