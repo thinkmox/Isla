@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+from pathlib import Path
 
 from agent.dispatch.dispatcher import ChannelDispatcher
 from agent.dispatch.events import RECEIPT_SUCCESS
@@ -54,6 +56,7 @@ class TelegramChannel:
         allow_groups: list[str] | None = None,
         bot_username: str = "",
         inbox=None,
+        offset_path: str = "data/telegram-offset",
     ) -> None:
         self.bus = bus
         self.api = api
@@ -85,7 +88,11 @@ class TelegramChannel:
         bus.subscribe_outbound(CHANNEL, self._on_response)
         if live_edit:
             bus.subscribe_delta(CHANNEL, self._on_delta)
-        self._offset = 0
+        # offset 持久化（night10 安全轮 sec10-tg-offset-persist）：文件
+        # 存在且可解析为非负 int 则恢复（解析失败静默从 0），否则 0——
+        # 重启不重复拉取/处理近期消息
+        self._offset_path = offset_path
+        self._offset = self._load_offset()
         self._reply_chat_id: str | None = None
         self._response_ready = asyncio.Event()
         self._limiter = TelegramRateLimiter(send_interval_s=send_interval_s)
@@ -414,6 +421,28 @@ class TelegramChannel:
             logger.info("[telegram] 重启续投完成: %d 条", delivered)
         return delivered
 
+    def _load_offset(self) -> int:
+        """从 offset_path 恢复 offset：非负 int 原样；文件缺失/解析失败/
+        负数一律静默从 0（轮询主流程优先，不因持久化问题启动失败）。"""
+        try:
+            with open(self._offset_path, encoding="utf-8") as f:
+                value = int(f.read().strip())
+        except (OSError, ValueError):
+            return 0
+        return value if value >= 0 else 0
+
+    def _persist_offset(self) -> None:
+        """offset 原子落盘（tmp + os.replace）；失败只 debug 不抛错
+        （sec10-tg-offset-persist：持久化是增强，轮询主流程优先）。"""
+        try:
+            path = Path(self._offset_path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(str(self._offset), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError as e:
+            logger.debug("[telegram] offset 落盘失败（忽略）: %s", e)
+
     async def _poll_once(self, timeout: int = 0) -> int:
         """拉一批 updates 逐个处理；offset 确认语义：只推进不回退。"""
         updates = await self.api.get_updates(offset=self._offset, timeout=timeout)
@@ -423,6 +452,7 @@ class TelegramChannel:
             self._offset = max(
                 self._offset, max(int(u["update_id"]) for u in updates) + 1,
             )
+            self._persist_offset()
             logger.info(
                 "[telegram] 本批处理 %d 条 updates，offset 推进到 %d",
                 len(updates), self._offset,
