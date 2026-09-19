@@ -1,0 +1,15 @@
+# Isla 每日数据库备份（night11 r11-data-retention）。
+#
+# 安装（服务器上执行；单元文件入库，enable 留待所有者执行）：
+#   sudo cp /opt/isla/systemd/isla-backup.service /opt/isla/systemd/isla-backup.timer /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now isla-backup.timer
+# 查看状态：systemctl list-timers isla-backup.timer
+# 停用：sudo systemctl disable --now isla-backup.timer
+
+[Unit]
+Description=Isla daily backup
+
+[Service]
+Type=oneshot
+ExecStart=/opt/isla/.venv/bin/python /opt/isla/tools/server_backup.py backup --dest /opt/backups /opt/isla/data/isla.db /opt/isla/data/memory.db

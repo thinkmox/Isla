@@ -8,7 +8,7 @@ recovery port / 分设备 cursor。纯 stdlib sqlite3，单库单表。
 from __future__ import annotations
 
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 STATUS_PENDING = "pending"
@@ -115,6 +115,25 @@ class DeliveryInbox:
             (delivery_id,),
         ).fetchone()
         return _to_dict(row) if row is not None else None
+
+    def prune_delivered(self, keep_days: int = 7) -> int:
+        """删除 delivered 且 created_at 早于 now-keep_days 的过期行，
+        返回删除数（night11 r11-data-retention）。
+
+        安全边界：只物理清理 delivered 终态过期行——pending/failed 永不
+        删；created_at 为 NULL 的存量行保守不清理（NULL 比较恒假，显式
+        写明）。delivered 终态不可逆语义不变，这只是过期行的磁盘卫生。
+        """
+        cutoff = (datetime.now() - timedelta(days=keep_days)).isoformat(
+            timespec="milliseconds",
+        )
+        cur = self._conn.execute(
+            "DELETE FROM deliveries"
+            " WHERE status = ? AND created_at IS NOT NULL AND created_at < ?",
+            (STATUS_DELIVERED, cutoff),
+        )
+        self._conn.commit()
+        return cur.rowcount
 
     def count(self, channel: str | None = None) -> int:
         query = "SELECT COUNT(*) FROM deliveries"

@@ -1,0 +1,12 @@
+# Isla 每日数据库备份定时器（night11 r11-data-retention）。
+# 安装命令见 isla-backup.service 头注释。
+
+[Unit]
+Description=Isla daily backup timer
+
+[Timer]
+OnCalendar=*-*-* 04:10:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

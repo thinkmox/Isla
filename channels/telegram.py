@@ -419,6 +419,14 @@ class TelegramChannel:
         delivered = sum(1 for r in receipts if r.status == RECEIPT_SUCCESS)
         if delivered:
             logger.info("[telegram] 重启续投完成: %d 条", delivered)
+        # 过期 delivered 账本行顺手清理（night11 r11-data-retention）：
+        # 失败仅 debug，不影响续投主流程
+        try:
+            pruned = self._inbox.prune_delivered()
+            if pruned:
+                logger.info("[telegram] 清理 %d 条过期 delivered 记录", pruned)
+        except Exception as e:
+            logger.debug("[telegram] delivered 清理失败（忽略）: %s", e)
         return delivered
 
     def _load_offset(self) -> int:
