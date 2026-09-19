@@ -49,5 +49,6 @@
   "qqbot_stream_preview": false,
   "qqbot_delivery": false,
 
+  "enable_shell_tool": false,
   "enable_push_tool": false
 }

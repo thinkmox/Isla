@@ -70,7 +70,11 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
     bus = MessageBus()
 
     tools = ToolRegistry()
-    tools.register(ShellTool())
+    # night10 安全轮（sec10-shell-gate）：ShellTool 仅在显式开启时注册
+    # ——默认关（演练证明模型可被诱导执行任意命令，见
+    # NOTES/security-exercise-20260919.md）
+    if config.enable_shell_tool:
+        tools.register(ShellTool())
     tools.register(WebFetchTool())
     # 主动推送（opt9-push-tool）：默认关——显式开启后模型可经
     # function calling 推送指定渠道/会话
