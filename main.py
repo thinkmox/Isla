@@ -164,6 +164,12 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
     store = SessionStore(config.db_path)
     loop.session_store = store
 
+    # 外部目录插件（night12 plug12-external-e2e）：plugins_dir 非空时加载
+    # 目录内单文件插件（目录不存在=静默零加载；外部插件恒注册在内置
+    # 四件之后、目录内按文件名排序）
+    if config.plugins_dir:
+        loop.load_external_plugins(config.plugins_dir)
+
     return loop, bus
 
 
