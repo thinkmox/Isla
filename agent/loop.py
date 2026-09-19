@@ -15,6 +15,10 @@ from agent.plugins.builtin.consolidation_plugin import (
     ConsolidationPlugin,
     long_term_memory_text,  # 兼容 re-export（既有测试 import 面，随迁插件模块）
 )
+from agent.plugins.builtin.memory_plugin import (
+    MemoryBreaker,  # 兼容 re-export（既有测试 import 面，随迁插件模块）
+    MemoryPlugin,
+)
 from agent.plugins.loader import PluginRegistry
 from agent.prompting import PromptAssembler
 from agent.provider import LLMProvider
@@ -29,9 +33,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# embedding 故障熔断常量（opt9-embedder-breaker，修 night2 假设第 21 条）
-_MEMORY_BREAKER_FAILURES = 3
-_MEMORY_BREAKER_COOLDOWN_S = 300.0
+# MemoryBreaker 与熔断常量已随迁 agent/plugins/builtin/memory_plugin.py
+# （本模块顶部保留兼容 re-export）。
 
 # 空回复主动重试的修复 user 消息（night11 r11-empty-retry-fallback）：
 # 响应无 tool_calls 且 content 非非空字符串时追加进 history 重试一次
@@ -81,46 +84,6 @@ def _sanitize_history(history: list[dict]) -> None:
         elif role in ("user", "tool"):
             if not isinstance(m.get("content"), str):
                 m["content"] = ""
-
-
-class MemoryBreaker:
-    """embedding 故障熔断器：连续失败达阈值 → 冷却期内跳过召回/commit，
-    冷却过后放行试探（试探失败重新开门，成功清零回关闭态）。clock 可注入
-    单调时钟，供离线测试逐值快进。
-    """
-
-    def __init__(
-        self,
-        failures: int = _MEMORY_BREAKER_FAILURES,
-        cooldown_s: float = _MEMORY_BREAKER_COOLDOWN_S,
-        clock=time.monotonic,
-    ) -> None:
-        self._threshold = failures
-        self._cooldown_s = cooldown_s
-        self._clock = clock
-        self._failures = 0
-        self._open_until = 0.0
-
-    def record_success(self) -> None:
-        self._failures = 0
-        self._open_until = 0.0
-
-    def record_failure(self) -> None:
-        self._failures += 1
-        if self._failures >= self._threshold:
-            self._open_until = self._clock() + self._cooldown_s
-
-    def allow(self) -> bool:
-        """关闭态放行；开门后冷却期内拒绝；冷却已过放行试探。"""
-        if self._open_until == 0.0:
-            return True
-        if self._clock() >= self._open_until:
-            return True
-        return False
-
-
-# long_term_memory_text 已随迁 agent/plugins/builtin/consolidation_plugin.py，
-# 本模块顶部保留兼容 re-export（既有测试 import 面）。
 
 
 class AgentLoop:
@@ -175,7 +138,6 @@ class AgentLoop:
         self._alarm_chat_id = alarm_chat_id
         self._consecutive_failures = 0
         self._last_alarm_at = 0.0
-        self._memory_breaker = MemoryBreaker()  # embedding 熔断（opt9）
         self._running = False
         self._history: dict[str, list[dict]] = {}  # session_key → OpenAI messages
         # 与 _history 平行的事件 seq（None=非事件条目：摘要前置消息、工具消息）
@@ -185,8 +147,13 @@ class AgentLoop:
         # （不经构造器——本轮不新增构造器参数）。注册表空时全部分发点
         # no-op，行为与无插件逐字节一致。
         # 内置注册顺序 = 现行管线顺序：compaction → memory → consolidation
-        # → alarm（本步仅 consolidation 在册，后续迁移步按位插入）。
+        # → alarm（本步 memory+consolidation 在册，后续迁移步按位插入）。
         self._plugins = PluginRegistry()
+        self._memory_plugin = None
+        self._idle_memory_breaker = MemoryBreaker()  # 无 memory 插件时兜底
+        if memory is not None:
+            self._memory_plugin = MemoryPlugin(memory)
+            self.register_plugin(self._memory_plugin)
         if consolidation is not None:
             self.register_plugin(ConsolidationPlugin(
                 consolidation, consolidation_every_turns))
@@ -229,6 +196,21 @@ class AgentLoop:
     def load_external_plugins(self, path) -> int:
         """转发注册表：外部目录单文件插件加载（目录不存在=静默零加载）。"""
         return self._plugins.load_external_plugins(path)
+
+    @property
+    def _memory_breaker(self) -> MemoryBreaker:
+        """兼容转发（night12 迁移）：memory 熔断器由 MemoryPlugin 持有，
+        既有测试经本属性读取/注入自定义熔断器的路径不变。"""
+        if self._memory_plugin is not None:
+            return self._memory_plugin.breaker
+        return self._idle_memory_breaker
+
+    @_memory_breaker.setter
+    def _memory_breaker(self, breaker: MemoryBreaker) -> None:
+        if self._memory_plugin is not None:
+            self._memory_plugin.breaker = breaker
+        else:
+            self._idle_memory_breaker = breaker
 
     def _ensure_plugins_initialized(self) -> None:
         """惰性初始化（首条消息处理前 / run() 启动前各守卫一次）：恰好
@@ -340,23 +322,7 @@ class AgentLoop:
         turn.history = history
         turn.seqs = self._seqs.get(msg.session_key, turn.seqs)
 
-        # 读写闭环：LLM 调用前召回（pre-turn 查询），结果既注入 prompt
-        # 也以内存传递供 commit 复用（RetrievalTicket 语义的简化）。
-        # 召回失败不拖垮对话回合（容错同 commit/compaction）；熔断开门
-        # 时直接跳过（opt9-embedder-breaker）。
-        hits = None
-        if self.memory is not None and self._memory_breaker.allow():
-            try:
-                hits = self.memory.recall(msg.content)
-                ctx["memory_block"] = self.memory.context_block(hits)
-                self._memory_breaker.record_success()
-            except Exception as e:
-                self._memory_breaker.record_failure()
-                logger.warning(f"记忆召回失败（本轮不注入）: {e}", exc_info=True)
-        elif self.memory is not None:
-            logger.debug("记忆熔断冷却期内，本轮跳过召回")
-
-        # 长期档案预取已迁 ConsolidationPlugin.before_turn（night12）。
+        # 记忆召回已迁 MemoryPlugin.before_turn（night12）。
 
         # 流式分片路由：传入 on_delta 时只用传入者（web 直推，不走 bus）；
         # 否则 provider 具备流式能力时经 bus delta 通道分发（供
@@ -379,28 +345,8 @@ class AgentLoop:
         turn.reply = reply
         await self._plugins.dispatch_after_turn(turn)
 
-        if self.memory is not None and self._memory_breaker.allow():
-            try:
-                self.memory.commit_turn(
-                    channel=msg.channel,
-                    user_text=msg.content,
-                    assistant_text=reply,
-                    evidence=(
-                        {hit.node_id: hit.seed for hit in hits if hit.direct}
-                        if hits
-                        else None
-                    ),
-                )
-                self._memory_breaker.record_success()
-            except Exception as e:
-                # 记忆故障不拖垮对话回合（参考事件解耦的容错语义）
-                self._memory_breaker.record_failure()
-                logger.error(f"记忆 commit 失败: {e}", exc_info=True)
-        elif self.memory is not None:
-            logger.debug("记忆熔断冷却期内，本轮跳过 commit")
-
-        # Markdown 整理（每 K 个完成回合触发）已迁
-        # ConsolidationPlugin.after_turn（night12）。
+        # 记忆 commit 与 Markdown 整理（每 K 个完成回合触发）已分别迁
+        # MemoryPlugin.after_turn / ConsolidationPlugin.after_turn（night12）。
 
         return OutboundMessage(
             channel=msg.channel, role="assistant", text=reply,

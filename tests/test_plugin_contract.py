@@ -180,6 +180,37 @@ def test_scratch_namespaced_by_plugin_name():
     assert seen["p2"] == {}
 
 
+# ── scratch 跨钩子交接（plug12-memory：before_turn 暂存 → after_turn 消费） ──
+
+def test_scratch_cross_hook_handoff_staged_then_consumed():
+    seen_after: dict[str, object] = {}
+
+    class HandoffPlugin(Plugin):
+        name = "handoff"
+
+        async def before_turn(self, turn: TurnHandle) -> None:
+            # 暂存（模拟 MemoryPlugin 召回 hits 暂存）
+            turn.scratch["recall_hits"] = ["hit-1", "hit-2"]
+
+        async def after_turn(self, turn: TurnHandle) -> None:
+            # 消费后即清（不跨回合泄漏）
+            seen_after["hits"] = turn.scratch.pop("recall_hits", None)
+            seen_after["cleared"] = "recall_hits" not in turn.scratch
+
+    async def flow():
+        bus = MessageBus()
+        loop = AgentLoop(bus=bus, provider=ScriptedProvider(),
+                         tools=ToolRegistry())
+        loop.register_plugin(HandoffPlugin())
+        await _turn(loop, "第一条")
+        loop.stop()
+        bus.stop()
+
+    asyncio.run(flow())
+    assert seen_after["hits"] == ["hit-1", "hit-2"]  # before_turn 暂存可见
+    assert seen_after["cleared"] is True             # 消费后即清除
+
+
 # ── transform_history 特权分发 ────────────────────────────────────
 
 def test_transform_history_only_for_declared_and_rewrites_in_place():
