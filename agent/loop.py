@@ -4,19 +4,17 @@ import asyncio
 import json
 import logging
 import time
-from collections import deque
 from typing import TYPE_CHECKING
 
 from bus.events import InboundMessage
 from bus.queue import MessageBus
-from agent.consolidation import (
-    CONSOLIDATION_SYSTEM_PROMPT,
-    build_consolidation_prompt,
-    parse_consolidation_draft,
-)
 from agent.interrupt import INTERRUPT_MARK
 from agent.outbound import OutboundMessage
 from agent.plugins.base import PluginContext, TurnHandle
+from agent.plugins.builtin.consolidation_plugin import (
+    ConsolidationPlugin,
+    long_term_memory_text,  # 兼容 re-export（既有测试 import 面，随迁插件模块）
+)
 from agent.plugins.loader import PluginRegistry
 from agent.prompting import PromptAssembler
 from agent.provider import LLMProvider
@@ -121,20 +119,8 @@ class MemoryBreaker:
         return False
 
 
-def long_term_memory_text(store) -> str:
-    """拼接 MEMORY/SELF 为注入文本（缺文件为空段；两者皆缺返回空串）。
-
-    格式：首行 '# 长期档案' + MEMORY.md 正文；有 SELF.md 再接
-    '# Isla 自我认知' 与其正文。
-    """
-    parts = []
-    memory_text = (store.read_memory() or "").strip()
-    if memory_text:
-        parts.append("# 长期档案\n" + memory_text)
-    self_text = (store.read_self() or "").strip()
-    if self_text:
-        parts.append("# Isla 自我认知\n" + self_text)
-    return "\n\n".join(parts)
+# long_term_memory_text 已随迁 agent/plugins/builtin/consolidation_plugin.py，
+# 本模块顶部保留兼容 re-export（既有测试 import 面）。
 
 
 class AgentLoop:
@@ -194,14 +180,16 @@ class AgentLoop:
         self._history: dict[str, list[dict]] = {}  # session_key → OpenAI messages
         # 与 _history 平行的事件 seq（None=非事件条目：摘要前置消息、工具消息）
         self._seqs: dict[str, list[int | None]] = {}
-        # consolidation：渠道 → 已完成回合数 / 最近 K 轮 (user, assistant) 文本
-        self._turn_counts: dict[str, int] = {}
-        self._recent_turns: dict[str, deque] = {}
         # 插件注册表（night12 系统功能插件化）：内置四件由迁移步经 kwargs
         # 包装注册，外部插件经 register_plugin/load_external_plugins 注册
         # （不经构造器——本轮不新增构造器参数）。注册表空时全部分发点
         # no-op，行为与无插件逐字节一致。
+        # 内置注册顺序 = 现行管线顺序：compaction → memory → consolidation
+        # → alarm（本步仅 consolidation 在册，后续迁移步按位插入）。
         self._plugins = PluginRegistry()
+        if consolidation is not None:
+            self.register_plugin(ConsolidationPlugin(
+                consolidation, consolidation_every_turns))
 
     async def run(self) -> None:
         self._running = True
@@ -368,14 +356,7 @@ class AgentLoop:
         elif self.memory is not None:
             logger.debug("记忆熔断冷却期内，本轮跳过召回")
 
-        # 长期档案预取（consolidation 已装配时；缺文件为空，读取失败本轮不注入）
-        if self.consolidation is not None:
-            try:
-                text = long_term_memory_text(self.consolidation)
-                if text:
-                    ctx["long_term_memory"] = text
-            except Exception as e:
-                logger.warning(f"长期档案读取失败（本轮不注入）: {e}", exc_info=True)
+        # 长期档案预取已迁 ConsolidationPlugin.before_turn（night12）。
 
         # 流式分片路由：传入 on_delta 时只用传入者（web 直推，不走 bus）；
         # 否则 provider 具备流式能力时经 bus delta 通道分发（供
@@ -418,21 +399,8 @@ class AgentLoop:
         elif self.memory is not None:
             logger.debug("记忆熔断冷却期内，本轮跳过 commit")
 
-        # Markdown 整理：每 K 个完成回合触发一次（consolidation=None 不启用）。
-        # 整理失败只记 warning，本回合回复与后续流程不受影响（容错同记忆 commit）。
-        # 整理状态（turn 计数与最近轮次）按 session_key 维护（night11 会话
-        # LRU：与 _history/_seqs 同键，随会话淘汰一起清理）。
-        if self.consolidation is not None:
-            sk = msg.session_key
-            self._turn_counts[sk] = self._turn_counts.get(sk, 0) + 1
-            self._recent_turns.setdefault(
-                sk, deque(maxlen=max(1, self.consolidation_every_turns)),
-            ).append((msg.content, reply))
-            if (
-                self.consolidation_every_turns > 0
-                and self._turn_counts[sk] % self.consolidation_every_turns == 0
-            ):
-                await self._run_consolidation(sk)
+        # Markdown 整理（每 K 个完成回合触发）已迁
+        # ConsolidationPlugin.after_turn（night12）。
 
         return OutboundMessage(
             channel=msg.channel, role="assistant", text=reply,
@@ -440,51 +408,21 @@ class AgentLoop:
             delivery_status="delivered",
         )
 
-    async def _run_consolidation(self, session_key: str) -> None:
-        """读现有档案 + 最近 K 轮 → provider 生成整理稿 → 解析 → apply 落盘。
-
-        任何一步失败（provider 异常、解析失败、校验拒绝）只记 warning，
-        档案保持不变（apply_draft 本身保证不落半稿）。
-        """
-        store = self.consolidation
-        assert store is not None
-        try:
-            recent = self._recent_turns.get(session_key) or deque()
-            turns_text = "\n".join(
-                f"user: {user}\nassistant: {assistant}" for user, assistant in recent
-            )
-            prompt = build_consolidation_prompt(
-                store.read_memory(), store.read_self(), turns_text,
-            )
-            response = await self.provider.chat(
-                messages=[{"role": "user", "content": prompt}],
-                tools=[],
-                model=self.model,
-                max_tokens=4096,
-                system=CONSOLIDATION_SYSTEM_PROMPT,
-            )
-            memory_text, self_text = parse_consolidation_draft(response.content or "")
-            store.apply_draft(memory_text, self_text)
-            logger.info(f"consolidation 完成: session={session_key}")
-        except Exception as e:
-            logger.warning(f"consolidation 失败（档案保持不变）: {e}", exc_info=True)
-
     def _lru_touch(self, session_key: str) -> None:
-        """会话 LRU 访问续期：已存在的 key 移到末尾（三平行字典统一）。"""
-        for d in (self._history, self._seqs, self._turn_counts):
+        """会话 LRU 访问续期：已存在的 key 移到末尾（平行字典统一）。"""
+        for d in (self._history, self._seqs):
             if session_key in d:
                 d[session_key] = d.pop(session_key)
 
     async def _lru_enforce(self, session_key: str) -> None:
         """会话 LRU 插入超限淘汰：新会话插入后超过统一上限时，淘汰最旧
-        session_key 在三个平行字典中的条目（连带 _recent_turns 的整理
-        状态）。被淘汰会话下次消息自然走 _restore_history 从事件库重建，
-        语义无损。淘汰时向插件分发 on_session_evicted（night12：插件
-        per-session 状态联动清理；注册表空时 no-op）。"""
+        session_key 在平行字典中的条目；插件 per-session 状态（如整理
+        计数/最近轮次）经 on_session_evicted 钩子联动清理（night12）。
+        被淘汰会话下次消息自然走 _restore_history 从事件库重建，
+        语义无损。"""
         while len(self._history) > _MAX_TRACKED_SESSIONS:
             oldest = next(iter(self._history))
-            for d in (self._history, self._seqs, self._turn_counts,
-                      self._recent_turns):
+            for d in (self._history, self._seqs):
                 d.pop(oldest, None)
             await self._plugins.dispatch_on_session_evicted(oldest)
 

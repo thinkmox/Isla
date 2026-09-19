@@ -351,6 +351,59 @@ def test_contributions_registered_once_at_init():
     assert result == "echo"
 
 
+# ── LRU 淘汰 → 插件 per-session 状态联动清理（plug12-consolidation） ──
+
+def test_on_session_evicted_clears_plugin_per_session_state(tmp_path):
+    """淘汰会话后插件内计数与 deque 同步清除，再访问该会话计数从 0
+    重新开始（经真实分发路径复验）。"""
+    from agent.consolidation import ProfileStore
+    from agent.plugins.builtin.consolidation_plugin import ConsolidationPlugin
+
+    class CountingProvider:
+        streams_deltas = False
+
+        def __init__(self) -> None:
+            self.consolidation_calls = 0
+
+        async def chat(self, *, messages, tools, model, max_tokens, system):
+            from agent.consolidation import CONSOLIDATION_SYSTEM_PROMPT
+            if system == CONSOLIDATION_SYSTEM_PROMPT:
+                self.consolidation_calls += 1
+                return SimpleNamespace(tool_calls=None, content="不是整理稿")
+            return SimpleNamespace(tool_calls=None, content="好的")
+
+    async def flow():
+        provider = CountingProvider()
+        store = ProfileStore(
+            tmp_path / "MEMORY.md", tmp_path / "SELF.md",
+            tmp_path / "backups",
+        )
+        bus = MessageBus()
+        loop = AgentLoop(bus=bus, provider=provider, tools=ToolRegistry(),
+                         consolidation=store, consolidation_every_turns=2)
+        plugin = loop._plugins.plugins[0]
+        assert isinstance(plugin, ConsolidationPlugin)
+
+        await _turn(loop, "一")   # 计数 1
+        await _turn(loop, "二")   # 计数 2 → 触发整理
+        assert provider.consolidation_calls == 1
+        assert plugin._turn_counts["cli:c"] == 2
+
+        # 经 loop 分发路径淘汰该会话：插件状态同步清除
+        await loop._plugins.dispatch_on_session_evicted("cli:c")
+        assert "cli:c" not in plugin._turn_counts
+        assert "cli:c" not in plugin._recent_turns
+
+        await _turn(loop, "三")   # 计数从 0 重新开始
+        await _turn(loop, "四")   # 再次计数 2 → 再次触发整理
+        assert provider.consolidation_calls == 2
+        loop.stop()
+        bus.stop()
+        return provider
+
+    asyncio.run(flow())
+
+
 # ── 外部目录加载 ──────────────────────────────────────────────────
 
 GOOD_PLUGIN = '''

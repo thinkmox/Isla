@@ -1,0 +1,114 @@
+"""Markdown 整理插件（night12 plug12-consolidation 自 agent/loop.py 迁入）。
+
+整理触发 + 长期档案预取逐行等价迁移：turn 计数/最近 K 轮 deque/每 K
+触发判断/_run_consolidation 逻辑原样（provider 调用改经 ctx.provider/
+ctx.model）；before_turn 注入 ctx["long_term_memory"]；on_session_evicted
+清理本插件 per-session 状态（原 _lru_enforce 连带清理，改经钩子到达）。
+失败容错语义保持原样：预取读失败本轮不注入；整理失败只记 warning，
+档案保持不变（apply_draft 本身保证不落半稿）。
+"""
+from __future__ import annotations
+
+import logging
+from collections import deque
+
+from agent.consolidation import (
+    CONSOLIDATION_SYSTEM_PROMPT,
+    build_consolidation_prompt,
+    parse_consolidation_draft,
+)
+from agent.plugins.base import Plugin, PluginContext, TurnHandle
+
+logger = logging.getLogger(__name__)
+
+
+def long_term_memory_text(store) -> str:
+    """拼接 MEMORY/SELF 为注入文本（缺文件为空段；两者皆缺返回空串）。
+
+    格式：首行 '# 长期档案' + MEMORY.md 正文；有 SELF.md 再接
+    '# Isla 自我认知' 与其正文。
+    """
+    parts = []
+    memory_text = (store.read_memory() or "").strip()
+    if memory_text:
+        parts.append("# 长期档案\n" + memory_text)
+    self_text = (store.read_self() or "").strip()
+    if self_text:
+        parts.append("# Isla 自我认知\n" + self_text)
+    return "\n\n".join(parts)
+
+
+class ConsolidationPlugin(Plugin):
+    """整理插件：每 K 个完成回合触发一次 MEMORY/SELF 整理 + 档案预取。"""
+
+    name = "consolidation"
+
+    def __init__(self, profile_store, every_turns: int = 10) -> None:
+        self._store = profile_store
+        self._every = every_turns
+        self._ctx: PluginContext | None = None
+        # session_key → 已完成回合数 / 最近 K 轮 (user, assistant) 文本
+        # （原 loop._turn_counts/_recent_turns，随会话 LRU 淘汰经
+        # on_session_evicted 联动清理）
+        self._turn_counts: dict[str, int] = {}
+        self._recent_turns: dict[str, deque] = {}
+
+    def initialize(self, ctx: PluginContext) -> None:
+        self._ctx = ctx
+
+    async def before_turn(self, turn: TurnHandle) -> None:
+        # 长期档案预取（缺文件为空，读取失败本轮不注入）
+        try:
+            text = long_term_memory_text(self._store)
+            if text:
+                turn.ctx["long_term_memory"] = text
+        except Exception as e:
+            logger.warning(f"长期档案读取失败（本轮不注入）: {e}", exc_info=True)
+
+    async def after_turn(self, turn: TurnHandle) -> None:
+        # 每 K 个完成回合触发一次（every_turns<=0 不触发语义保持）
+        sk = turn.session_key
+        self._turn_counts[sk] = self._turn_counts.get(sk, 0) + 1
+        self._recent_turns.setdefault(
+            sk, deque(maxlen=max(1, self._every)),
+        ).append((turn.msg.content, turn.reply))
+        if (
+            self._every > 0
+            and self._turn_counts[sk] % self._every == 0
+        ):
+            await self._run_consolidation(sk)
+
+    async def on_session_evicted(self, session_key: str) -> None:
+        # 会话被 LRU 淘汰：清理本插件 per-session 状态（原 _lru_enforce
+        # 对这两个 dict 的连带清理，改经钩子到达）
+        self._turn_counts.pop(session_key, None)
+        self._recent_turns.pop(session_key, None)
+
+    async def _run_consolidation(self, session_key: str) -> None:
+        """读现有档案 + 最近 K 轮 → provider 生成整理稿 → 解析 → apply 落盘。
+
+        任何一步失败（provider 异常、解析失败、校验拒绝）只记 warning，
+        档案保持不变（apply_draft 本身保证不落半稿）。
+        """
+        store = self._store
+        assert store is not None
+        try:
+            recent = self._recent_turns.get(session_key) or deque()
+            turns_text = "\n".join(
+                f"user: {user}\nassistant: {assistant}" for user, assistant in recent
+            )
+            prompt = build_consolidation_prompt(
+                store.read_memory(), store.read_self(), turns_text,
+            )
+            response = await self._ctx.provider.chat(
+                messages=[{"role": "user", "content": prompt}],
+                tools=[],
+                model=self._ctx.model,
+                max_tokens=4096,
+                system=CONSOLIDATION_SYSTEM_PROMPT,
+            )
+            memory_text, self_text = parse_consolidation_draft(response.content or "")
+            store.apply_draft(memory_text, self_text)
+            logger.info(f"consolidation 完成: session={session_key}")
+        except Exception as e:
+            logger.warning(f"consolidation 失败（档案保持不变）: {e}", exc_info=True)
