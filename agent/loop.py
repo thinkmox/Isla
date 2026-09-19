@@ -438,8 +438,16 @@ class AgentLoop:
                     if self._interrupt_hit(session_key):
                         return accumulated + INTERRUPT_MARK
             else:
-                history.append({"role": "assistant", "content": response.content})
-                return response.content or "（无响应）"
+                # 空回复归一化：assistant 消息必须有 content 或 tool_calls，
+                # content=None 进历史会成为"毒消息"——该会话后续每轮请求
+                # 都被 provider 以 400 拒绝（2026-09-19 服务器实测）
+                content = (
+                    response.content
+                    if isinstance(response.content, str) and response.content.strip()
+                    else "（无响应）"
+                )
+                history.append({"role": "assistant", "content": content})
+                return content
 
         if broke:
             return accumulated + INTERRUPT_MARK
