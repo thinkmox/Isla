@@ -75,7 +75,8 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
     # NOTES/security-exercise-20260919.md）
     if config.enable_shell_tool:
         tools.register(ShellTool())
-    tools.register(WebFetchTool())
+    # web_fetch 域名白名单（night11 r11-webfetch-hardening）：空=不限制
+    tools.register(WebFetchTool(allow_domains=config.web_fetch_allow_domains))
     # 主动推送（opt9-push-tool）：默认关——显式开启后模型可经
     # function calling 推送指定渠道/会话
     if config.enable_push_tool:

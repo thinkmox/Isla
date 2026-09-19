@@ -57,6 +57,10 @@ class Config:
     # Web 渠道（E4）：仅监听本机回环地址，本机单用户
     web_host: str = "127.0.0.1"
     web_port: int = 8000
+    # web_fetch 可选域名白名单（night11 r11-webfetch-hardening）：空=
+    # 不限制（语义照旧）；条目为精确域名，或以点开头（如 .example.com）
+    # 时命中其子域。非白名单域名直接错误串不触网
+    web_fetch_allow_domains: list = field(default_factory=list)
     # 真 delta 渲染（opt9-web-delta）：唯一默认开的开关——delta 帧只在
     # provider 流式时产生，非流式路径天然无 delta 帧（零回归）
     web_stream_delta: bool = True
@@ -144,6 +148,7 @@ class Config:
             consolidation_every_turns=data.get("consolidation_every_turns", 10),
             web_host=data.get("web_host", "127.0.0.1"),
             web_port=data.get("web_port", 8000),
+            web_fetch_allow_domains=list(data.get("web_fetch_allow_domains", [])),
             web_stream_delta=data.get("web_stream_delta", True),
             delivery_sharded=data.get("delivery_sharded", False),
             delivery_delta_bytes=data.get("delivery_delta_bytes", 4096),
