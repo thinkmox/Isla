@@ -58,6 +58,13 @@ class TelegramChannel:
         self.bus = bus
         self.api = api
         self._allow_from = set(allow_from) if allow_from else set()
+        # night10 安全轮（sec10-allowlist-warning）：空白名单=放行所有
+        # （语义照常规设计不变），但必须有启动时的显眼可见性
+        if not self._allow_from:
+            logger.warning(
+                "[telegram] telegram_allow_from 为空：当前放行所有用户——"
+                "公开 bot 必须配置白名单（见 NOTES/telegram-assumptions.md 第 7 条）",
+            )
         self._poll_backoff_s = poll_backoff_s
         self._poll_timeout_s = poll_timeout_s  # >0 = 长轮询（挂住等消息）
         self._interrupt = interrupt  # InterruptController | None（opt9-stop）

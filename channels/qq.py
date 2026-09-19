@@ -55,6 +55,13 @@ class QQChannel:
         self.client = client
         self.bot_uin = str(bot_uin)
         self._allow_from = {str(u) for u in allow_from} if allow_from else set()
+        # night10 安全轮（sec10-allowlist-warning）：空白名单=放行所有
+        # （语义照常规设计不变），但必须有启动时的显眼可见性
+        if not self._allow_from:
+            logger.warning(
+                "[qq] qq_allow_from 为空：当前放行所有用户——"
+                "公开 bot 必须配置白名单（见 NOTES/qq-assumptions.md 第 9 条）",
+            )
         self._groups = parse_groups(groups)
         self._reconnect_backoff_s = reconnect_backoff_s
         self._interrupt = interrupt  # InterruptController | None（opt9-stop）
