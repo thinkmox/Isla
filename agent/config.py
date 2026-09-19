@@ -107,6 +107,9 @@ class Config:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
 
+        # 全键校验（night11 r11-config-schema）：插值/构造前 fail-loud
+        _validate(data)
+
         provider = data["provider"]
         api_key = _resolve(data.get("api_key", ""))
 
@@ -171,3 +174,94 @@ class Config:
 def _resolve(value: str) -> str:
     """将 ${VAR_NAME} 替换为对应环境变量值"""
     return re.sub(r"\$\{(\w+)\}", lambda m: os.environ.get(m.group(1), m.group(0)), value)
+
+
+# ── 全键类型/范围校验（night11 r11-config-schema）────────────────
+# fail-loud：错值在加载期聚合报出，不再裸 .get 静默吞（对齐 night9
+# memory 小节 memory_config_from_dict 先例）。未知键继续忽略（向前
+# 兼容——外部配置可含本表之外的键）。仅校验原始 data dict 中**存在**
+# 的键（缺省键走默认值，不校验）。
+
+_BOOL_KEYS = (
+    "enable_shell_tool", "enable_push_tool", "web_stream_delta",
+    "delivery_sharded", "telegram_live_edit", "telegram_markdown",
+    "telegram_delivery", "qq_images", "qq_delivery",
+    "qqbot_stream_preview", "qqbot_delivery",
+)
+# 正整数键（consolidation_every_turns 除外：0/负数 = 不触发，见字段注释）
+_INT_KEYS = (
+    "max_tokens", "max_iterations", "embedding_dimensions",
+    "telegram_poll_timeout", "web_port", "context_window_tokens",
+    "compaction_keep_recent_tokens", "compaction_summary_max_tokens",
+    "consolidation_every_turns", "delivery_delta_bytes",
+)
+_LIST_KEYS = (
+    "telegram_allow_from", "telegram_allow_groups", "qq_allow_from",
+    "qq_groups", "qqbot_allow_from", "web_fetch_allow_domains",
+)
+_STR_KEYS = (
+    "system_prompt", "base_url", "embedding_model", "embedding_base_url",
+    "embedding_api_key", "db_path", "web_host", "telegram_bot_token",
+    "telegram_bot_username", "fallback_model", "fallback_base_url",
+    "qq_ws_url", "qq_access_token", "qq_bot_uin", "alarm_channel",
+    "alarm_chat_id",
+)
+_FLOAT_KEYS = ("telegram_send_interval_s",)
+
+
+def _validate(data: dict) -> None:
+    """原始 config dict 的全键类型/范围校验：违规聚合一次抛 ValueError，
+    消息逐条含 config.<键名> 与期望类型与实际类型名。api_key 等凭据键
+    不做类型校验之外的范围检查（本表未列）。"""
+    errors: list[str] = []
+
+    for key in _BOOL_KEYS:
+        if key in data and not isinstance(data[key], bool):
+            errors.append(
+                f"config.{key} 期望 bool，实际 {type(data[key]).__name__}")
+
+    for key in _INT_KEYS:
+        if key in data:
+            v = data[key]
+            # bool 是 int 子类，显式排除（True/False 不是合法的 int 配置值）
+            if isinstance(v, bool) or not isinstance(v, int):
+                errors.append(
+                    f"config.{key} 期望 int，实际 {type(v).__name__}")
+            elif key != "consolidation_every_turns" and v <= 0:
+                errors.append(f"config.{key} 期望正整数，实际 {v!r}")
+
+    if "compaction_soft_limit_ratio" in data:
+        v = data["compaction_soft_limit_ratio"]
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 < v < 1:
+            errors.append(
+                "config.compaction_soft_limit_ratio 期望 0<r<1 的 int/float，"
+                f"实际 {type(v).__name__}({v!r})")
+
+    for key in _LIST_KEYS:
+        if key in data and not isinstance(data[key], list):
+            errors.append(
+                f"config.{key} 期望 list，实际 {type(data[key]).__name__}")
+
+    for key in _STR_KEYS:
+        if key in data:
+            v = data[key]
+            if key == "base_url" and v is None:
+                continue  # null = 未配置，沿用内置预设（既有语义）
+            if not isinstance(v, str):
+                errors.append(
+                    f"config.{key} 期望 str，实际 {type(v).__name__}")
+
+    for key in _FLOAT_KEYS:
+        if key in data:
+            v = data[key]
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                errors.append(
+                    f"config.{key} 期望 int/float，实际 {type(v).__name__}")
+
+    if "memory" in data and not isinstance(data["memory"], dict):
+        errors.append(
+            f"config.memory 期望 dict，实际 {type(data['memory']).__name__}")
+
+    if errors:
+        raise ValueError(
+            f"config 校验失败（{len(errors)} 处）：\n" + "\n".join(errors))
