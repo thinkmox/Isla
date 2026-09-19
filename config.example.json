@@ -1,6 +1,8 @@
 {
   "provider": "qwen",
   "model": "qwen-max",
+  "fallback_model": "",
+  "fallback_base_url": "",
   "api_key": "sk-填入你的Key",
   "system_prompt": "You are a helpful assistant.",
   "base_url": null,

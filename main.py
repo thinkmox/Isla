@@ -151,6 +151,9 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
         consolidation_every_turns=config.consolidation_every_turns,
         # /stop 中断控制器（opt9-stop，开箱行为；渠道经 loop.interrupt 取用）
         interrupt=InterruptController(),
+        # fallback 模型（night11 r11-empty-retry-fallback）：空串=不启用
+        fallback_model=config.fallback_model,
+        fallback_base_url=config.fallback_base_url,
     )
 
     # 装配会话事件存储（append-only，路径可由 config.db_path 覆盖）

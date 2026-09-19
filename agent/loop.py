@@ -32,6 +32,15 @@ logger = logging.getLogger(__name__)
 _MEMORY_BREAKER_FAILURES = 3
 _MEMORY_BREAKER_COOLDOWN_S = 300.0
 
+# 空回复主动重试的修复 user 消息（night11 r11-empty-retry-fallback）：
+# 响应无 tool_calls 且 content 非非空字符串时追加进 history 重试一次
+_EMPTY_REPLY_REPAIR_PROMPT = "你刚才没有给出正式回复或工具调用。请继续：直接回复用户。"
+
+
+def _nonempty_content(content) -> bool:
+    """「非空白字符串」判定：空回复重试与归一化共用。"""
+    return isinstance(content, str) and bool(content.strip())
+
 
 class MemoryBreaker:
     """embedding 故障熔断器：连续失败达阈值 → 冷却期内跳过召回/commit，
@@ -108,6 +117,8 @@ class AgentLoop:
         consolidation: "ProfileStore | None" = None,
         consolidation_every_turns: int = 10,
         interrupt=None,
+        fallback_model: str = "",
+        fallback_base_url: str = "",
     ) -> None:
         self.bus = bus
         self.provider = provider
@@ -122,6 +133,11 @@ class AgentLoop:
         self.consolidation = consolidation
         self.consolidation_every_turns = consolidation_every_turns
         self.interrupt = interrupt  # InterruptController | None（opt9-stop）
+        # fallback 模型（night11 r11-empty-retry-fallback）：主模型调用
+        # 失败时改用 fallback 再调一次；空串=不启用（默认关）
+        self._fallback_model = fallback_model
+        self._fallback_base_url = fallback_base_url
+        self._fallback_provider_obj = None  # 独立 fallback provider（懒构造缓存）
         self._memory_breaker = MemoryBreaker()  # embedding 熔断（opt9）
         self._running = False
         self._history: dict[str, list[dict]] = {}  # session_key → OpenAI messages
@@ -375,6 +391,56 @@ class AgentLoop:
             return False
         return self.interrupt.consume(session_key)
 
+    async def _chat_with_fallback(self, history: list[dict], system, chat_kwargs: dict):
+        """provider 调用 + fallback（night11 r11-empty-retry-fallback）。
+
+        主模型调用失败（provider 瞬态重试耗尽后的异常）且配置了
+        fallback_model 时，以 fallback 模型重调一次；再失败才上抛原始
+        异常链（raise ... from）。未配置 fallback 时异常照旧上抛。
+        """
+        try:
+            return await self.provider.chat(
+                messages=history,
+                tools=self.tools.get_schemas(),
+                model=self.model,
+                max_tokens=self.max_tokens,
+                system=system,
+                **chat_kwargs,
+            )
+        except Exception as primary_exc:
+            if not self._fallback_model:
+                raise
+            fallback_provider, fallback_model = self._resolve_fallback_provider()
+            logger.warning(
+                f"主模型 {self.model} 调用失败，改用 fallback 模型 "
+                f"{fallback_model} 重试: {primary_exc}")
+            try:
+                return await fallback_provider.chat(
+                    messages=history,
+                    tools=self.tools.get_schemas(),
+                    model=fallback_model,
+                    max_tokens=self.max_tokens,
+                    system=system,
+                    **chat_kwargs,
+                )
+            except Exception as fallback_exc:
+                # 再失败才上抛：保留原始异常链（__cause__=主模型异常）
+                raise fallback_exc from primary_exc
+
+    def _resolve_fallback_provider(self):
+        """fallback 调用目标：fallback_base_url 非空时构造独立 provider
+        （与主模型共用 api_key，自主 provider 的 client 提取），空则直接
+        沿用主 provider 只换模型名。独立 provider 构造一次后缓存。"""
+        if not self._fallback_base_url:
+            return self.provider, self._fallback_model
+        if self._fallback_provider_obj is None:
+            client = getattr(self.provider, "_client", None)
+            api_key = getattr(client, "api_key", "") if client is not None else ""
+            self._fallback_provider_obj = LLMProvider(
+                api_key=api_key, base_url=self._fallback_base_url,
+            )
+        return self._fallback_provider_obj, self._fallback_model
+
     async def _run_agent_loop(
         self,
         history: list[dict],
@@ -403,14 +469,21 @@ class AgentLoop:
             if self._interrupt_hit(session_key):
                 broke = True
                 break
-            response = await self.provider.chat(
-                messages=history,
-                tools=self.tools.get_schemas(),
-                model=self.model,
-                max_tokens=self.max_tokens,
-                system=system,
-                **chat_kwargs,
-            )
+            response = await self._chat_with_fallback(history, system, chat_kwargs)
+            if (
+                not response.tool_calls
+                and not _nonempty_content(response.content)
+            ):
+                # 空回复主动重试（night11 r11-empty-retry-fallback）：
+                # 追加修复 user 消息后同迭代内重试恰好一次（不消耗
+                # max_iterations）；重试仍空则走下方「（无响应）」占位
+                # 归一化——96e12a0 语义保持，历史里不得出现 None。
+                logger.warning("空回复（无 content 无 tool_calls），追加修复提示重试一次")
+                history.append({
+                    "role": "user", "content": _EMPTY_REPLY_REPAIR_PROMPT,
+                })
+                response = await self._chat_with_fallback(
+                    history, system, chat_kwargs)
 
             if response.tool_calls:
                 # assistant 消息（含 tool_calls 字段）

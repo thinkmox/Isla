@@ -25,6 +25,12 @@ class Config:
     max_tokens: int = 8192
     max_iterations: int = 10
     base_url: str | None = None     # 内置预设或显式指定
+    # fallback 模型（night11 r11-empty-retry-fallback）：主模型调用失败
+    # （provider 瞬态重试耗尽后）时改用 fallback 模型再试一轮，与主模型
+    # 共用 api_key；fallback_base_url 空则沿用主 base_url。空串=不启用
+    # （默认关，默认配置下行为零回归）
+    fallback_model: str = ""
+    fallback_base_url: str = ""
     db_path: str = "./data/isla.db"  # 会话事件存储（sqlite）路径
     # embedding（图记忆）：均有默认，api_key 留空则真正调用时才报错
     embedding_model: str = "text-embedding-v4"
@@ -115,6 +121,8 @@ class Config:
             max_tokens=data.get("max_tokens", 8192),
             max_iterations=data.get("max_iterations", 10),
             base_url=base_url,
+            fallback_model=data.get("fallback_model", ""),
+            fallback_base_url=data.get("fallback_base_url", ""),
             db_path=data.get("db_path", "./data/isla.db"),
             embedding_model=data.get("embedding_model", "text-embedding-v4"),
             embedding_dimensions=data.get("embedding_dimensions", 1024),
