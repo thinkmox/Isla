@@ -36,10 +36,40 @@ _MEMORY_BREAKER_COOLDOWN_S = 300.0
 # 响应无 tool_calls 且 content 非非空字符串时追加进 history 重试一次
 _EMPTY_REPLY_REPAIR_PROMPT = "你刚才没有给出正式回复或工具调用。请继续：直接回复用户。"
 
+# 空回复占位文本（96e12a0）：assistant 消息必须有 content 或 tool_calls，
+# content=None 进历史会成为"毒消息"——该会话后续每轮请求都被 provider
+# 以 400 拒绝（2026-09-19 服务器实测）
+_EMPTY_REPLY_PLACEHOLDER = "（无响应）"
+
+# 会话 LRU 上限（night11 r11-history-hygiene）：_history/_seqs/
+# _turn_counts 三平行字典统一上限，访问移末尾、插入超限淘汰最旧。
+# 不加 config 键的理由：纯资源上限非业务语义（被淘汰会话下次消息自然
+# 走 _restore_history 从事件库重建，语义无损）。
+_MAX_TRACKED_SESSIONS = 128
+
 
 def _nonempty_content(content) -> bool:
     """「非空白字符串」判定：空回复重试与归一化共用。"""
     return isinstance(content, str) and bool(content.strip())
+
+
+def _sanitize_history(history: list[dict]) -> None:
+    """发送前终闸（night11 r11-history-hygiene）：就地清洗历史，保证
+    出口前必然合法——无论脏消息从哪条路径进来（追加遗漏、存储恢复、
+    未来改动）。与追加点归一化（空回复重试耗尽后的占位）互为冗余，
+    冗余是确定性防线的一部分。
+
+    规则：assistant 且 content 非非空 str 且无 tool_calls →
+    content 置占位文本；user/tool 的 content 非 str → 置空串。
+    """
+    for m in history:
+        role = m.get("role")
+        if role == "assistant":
+            if not _nonempty_content(m.get("content")) and not m.get("tool_calls"):
+                m["content"] = _EMPTY_REPLY_PLACEHOLDER
+        elif role in ("user", "tool"):
+            if not isinstance(m.get("content"), str):
+                m["content"] = ""
 
 
 class MemoryBreaker:
@@ -187,6 +217,10 @@ class AgentLoop:
             history, seqs = self._restore_history(msg.channel)
             self._history[msg.session_key] = history
             self._seqs[msg.session_key] = seqs
+            self._lru_enforce(msg.session_key)
+        else:
+            # 已跟踪会话：LRU 访问续期（移末尾）
+            self._lru_touch(msg.session_key)
         history.append({"role": "user", "content": msg.content})
         stored_user = self._log_event(msg.channel, "user", msg.content)
         self._pad_seqs(msg.session_key, history)
@@ -278,16 +312,19 @@ class AgentLoop:
 
         # Markdown 整理：每 K 个完成回合触发一次（consolidation=None 不启用）。
         # 整理失败只记 warning，本回合回复与后续流程不受影响（容错同记忆 commit）。
+        # 整理状态（turn 计数与最近轮次）按 session_key 维护（night11 会话
+        # LRU：与 _history/_seqs 同键，随会话淘汰一起清理）。
         if self.consolidation is not None:
-            self._turn_counts[msg.channel] = self._turn_counts.get(msg.channel, 0) + 1
+            sk = msg.session_key
+            self._turn_counts[sk] = self._turn_counts.get(sk, 0) + 1
             self._recent_turns.setdefault(
-                msg.channel, deque(maxlen=max(1, self.consolidation_every_turns)),
+                sk, deque(maxlen=max(1, self.consolidation_every_turns)),
             ).append((msg.content, reply))
             if (
                 self.consolidation_every_turns > 0
-                and self._turn_counts[msg.channel] % self.consolidation_every_turns == 0
+                and self._turn_counts[sk] % self.consolidation_every_turns == 0
             ):
-                await self._run_consolidation(msg.channel)
+                await self._run_consolidation(sk)
 
         return OutboundMessage(
             channel=msg.channel, role="assistant", text=reply,
@@ -295,7 +332,7 @@ class AgentLoop:
             delivery_status="delivered",
         )
 
-    async def _run_consolidation(self, channel: str) -> None:
+    async def _run_consolidation(self, session_key: str) -> None:
         """读现有档案 + 最近 K 轮 → provider 生成整理稿 → 解析 → apply 落盘。
 
         任何一步失败（provider 异常、解析失败、校验拒绝）只记 warning，
@@ -304,7 +341,7 @@ class AgentLoop:
         store = self.consolidation
         assert store is not None
         try:
-            recent = self._recent_turns.get(channel) or deque()
+            recent = self._recent_turns.get(session_key) or deque()
             turns_text = "\n".join(
                 f"user: {user}\nassistant: {assistant}" for user, assistant in recent
             )
@@ -320,9 +357,26 @@ class AgentLoop:
             )
             memory_text, self_text = parse_consolidation_draft(response.content or "")
             store.apply_draft(memory_text, self_text)
-            logger.info(f"consolidation 完成: channel={channel}")
+            logger.info(f"consolidation 完成: session={session_key}")
         except Exception as e:
             logger.warning(f"consolidation 失败（档案保持不变）: {e}", exc_info=True)
+
+    def _lru_touch(self, session_key: str) -> None:
+        """会话 LRU 访问续期：已存在的 key 移到末尾（三平行字典统一）。"""
+        for d in (self._history, self._seqs, self._turn_counts):
+            if session_key in d:
+                d[session_key] = d.pop(session_key)
+
+    def _lru_enforce(self, session_key: str) -> None:
+        """会话 LRU 插入超限淘汰：新会话插入后超过统一上限时，淘汰最旧
+        session_key 在三个平行字典中的条目（连带 _recent_turns 的整理
+        状态）。被淘汰会话下次消息自然走 _restore_history 从事件库重建，
+        语义无损。"""
+        while len(self._history) > _MAX_TRACKED_SESSIONS:
+            oldest = next(iter(self._history))
+            for d in (self._history, self._seqs, self._turn_counts,
+                      self._recent_turns):
+                d.pop(oldest, None)
 
     def _restore_history(self, channel: str) -> "tuple[list[dict], list[int | None]]":
         """恢复 (history, 平行 seqs)。compaction checkpoint 存在时：
@@ -398,6 +452,9 @@ class AgentLoop:
         fallback_model 时，以 fallback 模型重调一次；再失败才上抛原始
         异常链（raise ... from）。未配置 fallback 时异常照旧上抛。
         """
+        # 发送前终闸（night11 r11-history-hygiene）：每次 provider 调用
+        # 前就地清洗历史——无论脏消息从哪条路径进来，出口前必然合法
+        _sanitize_history(history)
         try:
             return await self.provider.chat(
                 messages=history,
@@ -511,13 +568,12 @@ class AgentLoop:
                     if self._interrupt_hit(session_key):
                         return accumulated + INTERRUPT_MARK
             else:
-                # 空回复归一化：assistant 消息必须有 content 或 tool_calls，
-                # content=None 进历史会成为"毒消息"——该会话后续每轮请求
-                # 都被 provider 以 400 拒绝（2026-09-19 服务器实测）
+                # 空回复归一化：与发送前终闸互为冗余（追加点单点清洗 +
+                # 出口终闸，冗余是确定性防线的一部分）
                 content = (
                     response.content
-                    if isinstance(response.content, str) and response.content.strip()
-                    else "（无响应）"
+                    if _nonempty_content(response.content)
+                    else _EMPTY_REPLY_PLACEHOLDER
                 )
                 history.append({"role": "assistant", "content": content})
                 return content
