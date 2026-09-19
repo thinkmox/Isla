@@ -6,13 +6,30 @@ api_key / base_url 由 main.py 从 agent/config.py 读取后注入；
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from dataclasses import dataclass, field
 
+import openai
 from openai import AsyncOpenAI
 
 logger = logging.getLogger(__name__)
+
+# night11 r11-provider-retry：请求建立阶段瞬态错误重试（无开关内建韧性，
+# 修复性质——429/5xx/网络抖动此前一律整轮报错）。退避为指数：第 n 次
+# 重试前 sleep base*2**(n-1)，即 1s/2s；至多 _RETRY_MAX_ATTEMPTS 次调用
+# （含首次），耗尽后上抛最后一次异常。可重试集合仅限瞬态类：限流、
+# 服务端内部错误、连接失败、超时；400 invalid_request、401 鉴权等
+# 请求本身有错的异常立即上抛不重试。
+_RETRY_MAX_ATTEMPTS = 3
+_RETRY_BASE_BACKOFF_S = 1.0
+_RETRYABLE_EXCEPTIONS: tuple = (
+    openai.RateLimitError,
+    openai.InternalServerError,
+    openai.APIConnectionError,
+    openai.APITimeoutError,
+)
 
 
 @dataclass
@@ -39,8 +56,15 @@ class LLMProvider:
         api_key: str,
         base_url: str | None = None,
         system_prompt: str = "",
+        *,
+        client=None,
     ) -> None:
-        self._client = AsyncOpenAI(api_key=api_key, base_url=base_url)
+        # client 注入点（night11 r11-provider-retry）：离线测试用假 client
+        # 驱动重试路径；缺省仍构造真实 AsyncOpenAI（既有位置调用零改动）
+        self._client = (
+            client if client is not None
+            else AsyncOpenAI(api_key=api_key, base_url=base_url)
+        )
         self._system = system_prompt
 
     async def chat(
@@ -52,6 +76,7 @@ class LLMProvider:
         system: str | None = None,
         *,
         on_delta=None,
+        sleep=asyncio.sleep,
     ) -> LLMResponse:
         # system prompt：优先用调用方按组装块渲染的文本，否则退回构造时的固定提示
         sys_text = self._system if system is None else system
@@ -63,8 +88,24 @@ class LLMProvider:
         if tools:
             kwargs["tools"] = tools  # 已是 OpenAI function calling 格式，直接传
 
+        # 请求建立阶段的瞬态重试（night11 r11-provider-retry）：重试边界
+        # 止于请求建立——拿到流对象后消费中途的异常不在重试范围（流已在
+        # 消费中，整段重来会产生重复消费面）。退避 sleep 经 keyword-only
+        # 参数注入，缺省 asyncio.sleep；离线测试注入记录器不真睡。
+        attempt = 0
+        while True:
+            try:
+                stream = await self._client.chat.completions.create(
+                    **kwargs, stream=True,
+                )
+                break
+            except _RETRYABLE_EXCEPTIONS as e:
+                attempt += 1
+                if attempt >= _RETRY_MAX_ATTEMPTS:
+                    raise  # 重试耗尽：上抛最后一次异常
+                await sleep(_RETRY_BASE_BACKOFF_S * 2 ** (attempt - 1))
+
         # 流式响应：逐 chunk 累积文本与工具调用，结束后组装完整 LLMResponse
-        stream = await self._client.chat.completions.create(**kwargs, stream=True)
         content_parts: list[str] = []
         pending: dict[int, dict] = {}  # tool_call index → {id, name, arguments}
 
