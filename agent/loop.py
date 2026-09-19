@@ -47,6 +47,16 @@ _EMPTY_REPLY_PLACEHOLDER = "（无响应）"
 # 走 _restore_history 从事件库重建，语义无损）。
 _MAX_TRACKED_SESSIONS = 128
 
+# 自报警常量（night11 r11-self-alarm）：连续失败达阈值且距上次告警
+# ≥ 冷却期才发布（alarm_channel/alarm_chat_id 未配置=永不发布）
+_ALARM_AFTER_CONSECUTIVE = 3
+_ALARM_COOLDOWN_S = 1800.0
+
+
+def _monotonic() -> float:
+    """单调时钟（模块级函数：测试 monkeypatch 注入）。"""
+    return time.monotonic()
+
 
 def _nonempty_content(content) -> bool:
     """「非空白字符串」判定：空回复重试与归一化共用。"""
@@ -149,6 +159,8 @@ class AgentLoop:
         interrupt=None,
         fallback_model: str = "",
         fallback_base_url: str = "",
+        alarm_channel: str = "",
+        alarm_chat_id: str = "",
     ) -> None:
         self.bus = bus
         self.provider = provider
@@ -168,6 +180,12 @@ class AgentLoop:
         self._fallback_model = fallback_model
         self._fallback_base_url = fallback_base_url
         self._fallback_provider_obj = None  # 独立 fallback provider（懒构造缓存）
+        # 自报警状态（night11 r11-self-alarm）：连续失败计数 + 上次告警
+        # 时刻（成功清零计数，冷却照算）
+        self._alarm_channel = alarm_channel
+        self._alarm_chat_id = alarm_chat_id
+        self._consecutive_failures = 0
+        self._last_alarm_at = 0.0
         self._memory_breaker = MemoryBreaker()  # embedding 熔断（opt9）
         self._running = False
         self._history: dict[str, list[dict]] = {}  # session_key → OpenAI messages
@@ -186,6 +204,7 @@ class AgentLoop:
                 try:
                     response = await self.handle_message(msg)
                     await self.bus.publish_outbound(response)
+                    self._consecutive_failures = 0  # 成功即清零（冷却照算）
                 except Exception as e:
                     logger.error(f"处理消息出错: {e}", exc_info=True)
                     await self.bus.publish_outbound(OutboundMessage(
@@ -193,12 +212,38 @@ class AgentLoop:
                         role="assistant",
                         text=f"出错：{e}",
                     ))
+                    await self._maybe_alarm()
             except asyncio.TimeoutError:
                 continue
 
     def stop(self) -> None:
         self._running = False
         logger.info("AgentLoop 停止")
+
+    async def _maybe_alarm(self) -> None:
+        """连续失败自报警（night11 r11-self-alarm）：计数达阈值、距上次
+        告警 ≥ 冷却期、且 alarm_channel/alarm_chat_id 均已配置才发布；
+        发布失败只记 warning 不吞消息主流程。"""
+        self._consecutive_failures += 1
+        if not self._alarm_channel or not self._alarm_chat_id:
+            return  # 未配置：永不发布
+        if self._consecutive_failures < _ALARM_AFTER_CONSECUTIVE:
+            return
+        now = _monotonic()
+        if now - self._last_alarm_at < _ALARM_COOLDOWN_S:
+            return
+        self._last_alarm_at = now
+        n = self._consecutive_failures
+        try:
+            await self.bus.publish_outbound(OutboundMessage(
+                channel=self._alarm_channel,
+                role="assistant",
+                chat_id=self._alarm_chat_id,
+                text=(f"[Isla 自警] 连续 {n} 轮消息处理失败，"
+                      f"请检查 journalctl -u isla-qqbot"),
+            ))
+        except Exception as e:
+            logger.warning(f"自报警发布失败: {e}", exc_info=True)
 
     async def handle_message(self, msg: InboundMessage, on_delta=None) -> OutboundMessage:
         """处理一条入站消息，返回结构化 turn 输出（供 --once 模式复用）。

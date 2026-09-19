@@ -47,6 +47,12 @@ class Config:
     # 主动推送（opt9-push-tool）：默认关——防模型滥发，目标合法性靠
     # 渠道 allow_from 与显式开启
     enable_push_tool: bool = False
+    # 连续失败自报警目标（night11 r11-self-alarm）：需为已启用渠道的
+    # 合法 chat_id（如 qqbot + c2c:xxx，路由复用 OutboundMessage.chat_id
+    # 机制）且在渠道白名单内；连续失败达阈值告警、冷却 30 分钟。
+    # 空=不启用（默认关）
+    alarm_channel: str = ""
+    alarm_chat_id: str = ""
     # compaction（长对话压缩）：均有默认，数值参考
     context_window_tokens: int = 32768
     compaction_soft_limit_ratio: float = 0.74
@@ -141,6 +147,8 @@ class Config:
             memory=dict(data.get("memory", {})),
             enable_shell_tool=data.get("enable_shell_tool", False),
             enable_push_tool=data.get("enable_push_tool", False),
+            alarm_channel=data.get("alarm_channel", ""),
+            alarm_chat_id=data.get("alarm_chat_id", ""),
             context_window_tokens=data.get("context_window_tokens", 32768),
             compaction_soft_limit_ratio=data.get("compaction_soft_limit_ratio", 0.74),
             compaction_keep_recent_tokens=data.get("compaction_keep_recent_tokens", 20000),

@@ -155,6 +155,9 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
         # fallback 模型（night11 r11-empty-retry-fallback）：空串=不启用
         fallback_model=config.fallback_model,
         fallback_base_url=config.fallback_base_url,
+        # 自报警（night11 r11-self-alarm）：空串=不启用
+        alarm_channel=config.alarm_channel,
+        alarm_chat_id=config.alarm_chat_id,
     )
 
     # 装配会话事件存储（append-only，路径可由 config.db_path 覆盖）
