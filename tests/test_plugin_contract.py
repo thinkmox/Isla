@@ -326,6 +326,42 @@ def test_on_error_dispatched_on_run_error_path():
     assert errors[0][2] == "主模型故障"
 
 
+# ── on_error 隔离（plug12-self-alarm：一个插件 on_error 抛异常不影响另一插件） ──
+
+def test_on_error_exception_isolated_other_plugin_still_dispatched():
+    log: list = []
+
+    class ExplodingOnError(Plugin):
+        name = "exploding_on_error"
+
+        async def on_error(self, msg, exc) -> None:
+            log.append((self.name, str(exc)))
+            raise RuntimeError("on_error 自身爆炸")
+
+    class Observer(Plugin):
+        name = "observer"
+
+        async def on_error(self, msg, exc) -> None:
+            log.append((self.name, str(exc)))
+
+    async def flow():
+        bus = MessageBus()
+        loop = AgentLoop(bus=bus, provider=ScriptedProvider(),
+                         tools=ToolRegistry())
+        loop.register_plugin(ExplodingOnError())
+        loop.register_plugin(Observer())
+        # 经真实分发路径触发错误钩子（与 run() 错误路径同一分发器）
+        await loop._plugins.dispatch_on_error(_inbound("m"), RuntimeError("主模型故障"))
+        loop.stop()
+        bus.stop()
+
+    asyncio.run(flow())
+    assert log == [
+        ("exploding_on_error", "主模型故障"),
+        ("observer", "主模型故障"),  # 前者抛异常不挡后者分发
+    ]
+
+
 # ── 贡献钩子 ──────────────────────────────────────────────────────
 
 class EchoTool(Tool):

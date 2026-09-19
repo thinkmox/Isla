@@ -15,7 +15,7 @@ import asyncio
 import time
 from types import SimpleNamespace
 
-import agent.loop as loop_module
+import agent.plugins.builtin.alarm_plugin as alarm_plugin_module
 from agent.loop import AgentLoop
 from agent.tools.registry import ToolRegistry
 from bus.events import InboundMessage
@@ -86,7 +86,7 @@ def _drive(provider, contents, expected_outbound, **kw):
 
 def test_three_consecutive_failures_alarm_once(monkeypatch):
     # 打桩时钟取大常量（≥ 冷却期），首条告警不被初始冷却挡住
-    monkeypatch.setattr(loop_module, "_monotonic", lambda: 100000.0)
+    monkeypatch.setattr(alarm_plugin_module, "_monotonic", lambda: 100000.0)
     received = _drive(ScriptedFailProvider([True, True, True]),
                       ["m1", "m2", "m3"], 4)
 
@@ -101,7 +101,7 @@ def test_three_consecutive_failures_alarm_once(monkeypatch):
 
 def test_fourth_failure_within_cooldown_not_resent(monkeypatch):
     # 时钟恒定不推进：第 4 次失败在冷却期内不重发
-    monkeypatch.setattr(loop_module, "_monotonic", lambda: 100000.0)
+    monkeypatch.setattr(alarm_plugin_module, "_monotonic", lambda: 100000.0)
     received = _drive(ScriptedFailProvider([True] * 4),
                       ["m1", "m2", "m3", "m4"], 5)
 
@@ -119,7 +119,7 @@ def test_success_resets_counter_cooldown_still_counts(monkeypatch):
         state["t"] += 1800.0
         return state["t"]
 
-    monkeypatch.setattr(loop_module, "_monotonic", fake_monotonic)
+    monkeypatch.setattr(alarm_plugin_module, "_monotonic", fake_monotonic)
     received = _drive(ScriptedFailProvider(
         [True, True, True, False, True, True, True]),
         ["a", "b", "c", "ok", "d", "e", "f"], 9)
@@ -130,7 +130,7 @@ def test_success_resets_counter_cooldown_still_counts(monkeypatch):
 
 
 def test_unconfigured_never_publishes(monkeypatch):
-    monkeypatch.setattr(loop_module, "_monotonic", lambda: 100000.0)
+    monkeypatch.setattr(alarm_plugin_module, "_monotonic", lambda: 100000.0)
     received = _drive(ScriptedFailProvider([True] * 5),
                       ["1", "2", "3", "4", "5"],
                       5, alarm_channel="", alarm_chat_id="")

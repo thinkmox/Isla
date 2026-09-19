@@ -20,7 +20,7 @@ from types import SimpleNamespace
 
 import pytest
 
-import agent.loop as loop_module
+import agent.plugins.builtin.alarm_plugin as alarm_plugin_module
 from agent.config import Config
 from agent.loop import AgentLoop, _EMPTY_REPLY_REPAIR_PROMPT
 from agent.tools.registry import ToolRegistry
@@ -130,7 +130,7 @@ class FailingProvider:
 
 def test_self_alarm_full_chain(monkeypatch):
     # 恒定时钟（≥ 冷却期初值）：3 连败告警 1 条；第 4 败冷却期内不重发
-    monkeypatch.setattr(loop_module, "_monotonic", lambda: 100000.0)
+    monkeypatch.setattr(alarm_plugin_module, "_monotonic", lambda: 100000.0)
 
     async def flow():
         bus = MessageBus()

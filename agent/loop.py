@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import time
 from typing import TYPE_CHECKING
 
 from bus.events import InboundMessage
@@ -12,6 +11,7 @@ from agent.interrupt import INTERRUPT_MARK
 from agent.outbound import OutboundMessage
 from agent.plugins.base import PluginContext, TurnHandle
 from agent.plugins.builtin.compaction_plugin import CompactionPlugin
+from agent.plugins.builtin.alarm_plugin import AlarmPlugin
 from agent.plugins.builtin.consolidation_plugin import (
     ConsolidationPlugin,
     long_term_memory_text,  # 兼容 re-export（既有测试 import 面，随迁插件模块）
@@ -52,15 +52,9 @@ _EMPTY_REPLY_PLACEHOLDER = "（无响应）"
 # 走 _restore_history 从事件库重建，语义无损）。
 _MAX_TRACKED_SESSIONS = 128
 
-# 自报警常量（night11 r11-self-alarm）：连续失败达阈值且距上次告警
-# ≥ 冷却期才发布（alarm_channel/alarm_chat_id 未配置=永不发布）
-_ALARM_AFTER_CONSECUTIVE = 3
-_ALARM_COOLDOWN_S = 1800.0
-
-
-def _monotonic() -> float:
-    """单调时钟（模块级函数：测试 monkeypatch 注入）。"""
-    return time.monotonic()
+# 自报警常量与模块级 _monotonic 已随迁
+# agent/plugins/builtin/alarm_plugin.py（night12，_monotonic 不再保留
+# re-export——patch 目标为 agent.plugins.builtin.alarm_plugin._monotonic）。
 
 
 def _nonempty_content(content) -> bool:
@@ -137,8 +131,6 @@ class AgentLoop:
         # 时刻（成功清零计数，冷却照算）
         self._alarm_channel = alarm_channel
         self._alarm_chat_id = alarm_chat_id
-        self._consecutive_failures = 0
-        self._last_alarm_at = 0.0
         self._running = False
         self._history: dict[str, list[dict]] = {}  # session_key → OpenAI messages
         # 与 _history 平行的事件 seq（None=非事件条目：摘要前置消息、工具消息）
@@ -160,6 +152,8 @@ class AgentLoop:
         if consolidation is not None:
             self.register_plugin(ConsolidationPlugin(
                 consolidation, consolidation_every_turns))
+        if alarm_channel or alarm_chat_id:
+            self.register_plugin(AlarmPlugin(alarm_channel, alarm_chat_id))
 
     async def run(self) -> None:
         self._running = True
@@ -171,7 +165,6 @@ class AgentLoop:
                 try:
                     response = await self.handle_message(msg)
                     await self.bus.publish_outbound(response)
-                    self._consecutive_failures = 0  # 成功即清零（冷却照算）
                 except Exception as e:
                     logger.error(f"处理消息出错: {e}", exc_info=True)
                     await self.bus.publish_outbound(OutboundMessage(
@@ -179,8 +172,7 @@ class AgentLoop:
                         role="assistant",
                         text=f"出错：{e}",
                     ))
-                    await self._maybe_alarm()
-                    # 插件错误钩子（night12）：自报警旁的统一分发点
+                    # 插件错误钩子（night12）：自报警等经 on_error 分发
                     await self._plugins.dispatch_on_error(msg, e)
             except asyncio.TimeoutError:
                 continue
@@ -230,31 +222,6 @@ class AgentLoop:
             for block in plugin.contribute_prompt_blocks():
                 if self.prompts is not None:
                     self.prompts.add(block)
-
-    async def _maybe_alarm(self) -> None:
-        """连续失败自报警（night11 r11-self-alarm）：计数达阈值、距上次
-        告警 ≥ 冷却期、且 alarm_channel/alarm_chat_id 均已配置才发布；
-        发布失败只记 warning 不吞消息主流程。"""
-        self._consecutive_failures += 1
-        if not self._alarm_channel or not self._alarm_chat_id:
-            return  # 未配置：永不发布
-        if self._consecutive_failures < _ALARM_AFTER_CONSECUTIVE:
-            return
-        now = _monotonic()
-        if now - self._last_alarm_at < _ALARM_COOLDOWN_S:
-            return
-        self._last_alarm_at = now
-        n = self._consecutive_failures
-        try:
-            await self.bus.publish_outbound(OutboundMessage(
-                channel=self._alarm_channel,
-                role="assistant",
-                chat_id=self._alarm_chat_id,
-                text=(f"[Isla 自警] 连续 {n} 轮消息处理失败，"
-                      f"请检查 journalctl -u isla-qqbot"),
-            ))
-        except Exception as e:
-            logger.warning(f"自报警发布失败: {e}", exc_info=True)
 
     async def handle_message(self, msg: InboundMessage, on_delta=None) -> OutboundMessage:
         """处理一条入站消息，返回结构化 turn 输出（供 --once 模式复用）。
