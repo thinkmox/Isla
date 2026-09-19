@@ -11,6 +11,7 @@ from bus.queue import MessageBus
 from agent.interrupt import INTERRUPT_MARK
 from agent.outbound import OutboundMessage
 from agent.plugins.base import PluginContext, TurnHandle
+from agent.plugins.builtin.compaction_plugin import CompactionPlugin
 from agent.plugins.builtin.consolidation_plugin import (
     ConsolidationPlugin,
     long_term_memory_text,  # 兼容 re-export（既有测试 import 面，随迁插件模块）
@@ -147,10 +148,12 @@ class AgentLoop:
         # （不经构造器——本轮不新增构造器参数）。注册表空时全部分发点
         # no-op，行为与无插件逐字节一致。
         # 内置注册顺序 = 现行管线顺序：compaction → memory → consolidation
-        # → alarm（本步 memory+consolidation 在册，后续迁移步按位插入）。
+        # → alarm（本步 compaction+memory+consolidation 在册）。
         self._plugins = PluginRegistry()
         self._memory_plugin = None
         self._idle_memory_breaker = MemoryBreaker()  # 无 memory 插件时兜底
+        if compaction is not None:
+            self.register_plugin(CompactionPlugin(compaction))
         if memory is not None:
             self._memory_plugin = MemoryPlugin(memory)
             self.register_plugin(self._memory_plugin)
@@ -297,30 +300,8 @@ class AgentLoop:
         await self._plugins.dispatch_transform_history(turn)
         await self._plugins.dispatch_before_turn(turn)
 
-        # 压缩门：调用 LLM 前按水位压缩旧历史（compaction=None 不启用）。
-        # 摘要或落盘失败不拖垮对话回合，本回合继续使用完整历史。
-        if self.compaction is not None:
-            try:
-                old_len = len(history)
-                compacted = await self.compaction.compact_if_needed(
-                    channel=msg.channel,
-                    history=history,
-                    summarize=self._compaction_summarizer(),
-                    seqs=self._seqs.get(msg.session_key),
-                )
-                if len(compacted) != old_len:
-                    self._history[msg.session_key] = compacted
-                    old_seqs = self._seqs.get(msg.session_key) or []
-                    self._seqs[msg.session_key] = (
-                        [None] + old_seqs[old_len - (len(compacted) - 1):]
-                    )
-                    history = compacted
-            except Exception as e:
-                logger.warning(f"compaction 失败（本回合继续完整历史）: {e}", exc_info=True)
-        # 直连压缩门仍以新 list 对象替换 _history/_seqs（step4 迁入特权
-        # 钩子后就地改写后删除）——同步回合柄引用，保持 after_turn 可见
-        turn.history = history
-        turn.seqs = self._seqs.get(msg.session_key, turn.seqs)
+        # 压缩门已迁 CompactionPlugin.transform_history（night12 特权钩子，
+        # 就地改写 history/seqs）。
 
         # 记忆召回已迁 MemoryPlugin.before_turn（night12）。
 
@@ -373,30 +354,17 @@ class AgentLoop:
             await self._plugins.dispatch_on_session_evicted(oldest)
 
     def _restore_history(self, channel: str) -> "tuple[list[dict], list[int | None]]":
-        """恢复 (history, 平行 seqs)。compaction checkpoint 存在时：
-
-        history = 摘要前置消息 + load_history(since_seq=source_from_seq)；
-        摘要前置消息不落事件存储（seqs 中记 None）。
-        """
+        """恢复 (history, 平行 seqs)。checkpoint 恢复语义（已摘要事件
+        截断 + 摘要前置消息前缀）经 on_restore 分发给特权插件处理
+        （night12）；无插件时本方法即纯 load+build。"""
         if self.session_store is None:
             return [], []
-        checkpoint = (
-            self.compaction.latest(channel)
-            if self.compaction is not None
-            else None
-        )
-        events = self.session_store.load_history(
-            channel,
-            since_seq=checkpoint.source_from_seq if checkpoint is not None else None,
-        )
+        events = self.session_store.load_history(channel)
         kept = [e for e in events if e.role in ("user", "assistant")]
         history = [
             {"role": e.role, "content": e.text} for e in kept
         ]
         seqs: list[int | None] = [e.seq for e in kept]
-        if checkpoint is not None:
-            history.insert(0, self.compaction.summary_prefix_message(checkpoint.summary))
-            seqs.insert(0, None)
         return history, seqs
 
     def _pad_seqs(self, session_key: str, history: list[dict]) -> None:
@@ -405,25 +373,7 @@ class AgentLoop:
         while len(seqs) < len(history):
             seqs.append(None)
 
-    def _compaction_summarizer(self):
-        """把 provider 适配为 compaction 的 async summarize(prompt_text)。"""
-        provider, model = self.provider, self.model
-        max_tokens = (
-            self.compaction.config.summary_max_tokens
-            if self.compaction is not None else 8192
-        )
-
-        async def summarize(prompt_text: str):
-            response = await provider.chat(
-                messages=[{"role": "user", "content": prompt_text}],
-                tools=[],
-                model=model,
-                max_tokens=max_tokens,
-                system=None,
-            )
-            return response.content or ""
-
-        return summarize
+    # _compaction_summarizer 已随迁 CompactionPlugin._summarizer（night12）。
 
     def _log_event(self, channel: str, role: str, text: str,
                    delivery_status: str = "received") -> OutboundMessage | None:
