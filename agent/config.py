@@ -53,6 +53,10 @@ class Config:
     # 空=不启用（默认关）
     alarm_channel: str = ""
     alarm_chat_id: str = ""
+    # 外部插件目录（night12 plug12-contract）：非空时经 importlib 加载
+    # 目录内单文件插件（目录不存在=静默零加载，外部插件恒注册在内置
+    # 之后）；内置功能不受此键控制。空=不加载（默认配置零回归）
+    plugins_dir: str = ""
     # compaction（长对话压缩）：均有默认，数值参考
     context_window_tokens: int = 32768
     compaction_soft_limit_ratio: float = 0.74
@@ -149,6 +153,7 @@ class Config:
             enable_push_tool=data.get("enable_push_tool", False),
             alarm_channel=data.get("alarm_channel", ""),
             alarm_chat_id=data.get("alarm_chat_id", ""),
+            plugins_dir=data.get("plugins_dir", ""),
             context_window_tokens=data.get("context_window_tokens", 32768),
             compaction_soft_limit_ratio=data.get("compaction_soft_limit_ratio", 0.74),
             compaction_keep_recent_tokens=data.get("compaction_keep_recent_tokens", 20000),
@@ -217,7 +222,7 @@ _STR_KEYS = (
     "embedding_api_key", "db_path", "web_host", "telegram_bot_token",
     "telegram_bot_username", "fallback_model", "fallback_base_url",
     "qq_ws_url", "qq_access_token", "qq_bot_uin", "alarm_channel",
-    "alarm_chat_id",
+    "alarm_chat_id", "plugins_dir",
 )
 _FLOAT_KEYS = ("telegram_send_interval_s",)
 

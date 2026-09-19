@@ -55,5 +55,6 @@
   "enable_shell_tool": false,
   "enable_push_tool": false,
   "alarm_channel": "",
-  "alarm_chat_id": ""
+  "alarm_chat_id": "",
+  "plugins_dir": ""
 }

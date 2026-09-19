@@ -16,6 +16,8 @@ from agent.consolidation import (
 )
 from agent.interrupt import INTERRUPT_MARK
 from agent.outbound import OutboundMessage
+from agent.plugins.base import PluginContext, TurnHandle
+from agent.plugins.loader import PluginRegistry
 from agent.prompting import PromptAssembler
 from agent.provider import LLMProvider
 from agent.session_store import SessionStore
@@ -25,6 +27,7 @@ if TYPE_CHECKING:
     from agent.compaction import CompactionManager
     from agent.consolidation import ProfileStore
     from agent.memory.engine import MemoryEngine
+    from agent.plugins.base import Plugin
 
 logger = logging.getLogger(__name__)
 
@@ -194,9 +197,15 @@ class AgentLoop:
         # consolidation：渠道 → 已完成回合数 / 最近 K 轮 (user, assistant) 文本
         self._turn_counts: dict[str, int] = {}
         self._recent_turns: dict[str, deque] = {}
+        # 插件注册表（night12 系统功能插件化）：内置四件由迁移步经 kwargs
+        # 包装注册，外部插件经 register_plugin/load_external_plugins 注册
+        # （不经构造器——本轮不新增构造器参数）。注册表空时全部分发点
+        # no-op，行为与无插件逐字节一致。
+        self._plugins = PluginRegistry()
 
     async def run(self) -> None:
         self._running = True
+        self._ensure_plugins_initialized()
         logger.info("AgentLoop 启动")
         while self._running:
             try:
@@ -213,12 +222,41 @@ class AgentLoop:
                         text=f"出错：{e}",
                     ))
                     await self._maybe_alarm()
+                    # 插件错误钩子（night12）：自报警旁的统一分发点
+                    await self._plugins.dispatch_on_error(msg, e)
             except asyncio.TimeoutError:
                 continue
 
     def stop(self) -> None:
         self._running = False
+        self._plugins.terminate_all()  # 逆序幂等
         logger.info("AgentLoop 停止")
+
+    # ── 插件注册（night12：外部插件经方法注册，不经构造器） ────────
+
+    def register_plugin(self, plugin: "Plugin") -> None:
+        """注册一个插件（按注册序分发；内置四件由 kwargs 包装注册）。"""
+        self._plugins.register(plugin)
+
+    def load_external_plugins(self, path) -> int:
+        """转发注册表：外部目录单文件插件加载（目录不存在=静默零加载）。"""
+        return self._plugins.load_external_plugins(path)
+
+    def _ensure_plugins_initialized(self) -> None:
+        """惰性初始化（首条消息处理前 / run() 启动前各守卫一次）：恰好
+        一次执行 initialize 与工具/prompt 块贡献登记。"""
+        if self._plugins.initialized:
+            return
+        self._plugins.initialize_all(PluginContext(
+            bus=self.bus, provider=self.provider,
+            model=self.model, max_tokens=self.max_tokens,
+        ))
+        for plugin in self._plugins.plugins:
+            for tool in plugin.contribute_tools():
+                self.tools.register(tool)
+            for block in plugin.contribute_prompt_blocks():
+                if self.prompts is not None:
+                    self.prompts.add(block)
 
     async def _maybe_alarm(self) -> None:
         """连续失败自报警（night11 r11-self-alarm）：计数达阈值、距上次
@@ -262,7 +300,12 @@ class AgentLoop:
             history, seqs = self._restore_history(msg.channel)
             self._history[msg.session_key] = history
             self._seqs[msg.session_key] = seqs
-            self._lru_enforce(msg.session_key)
+            await self._lru_enforce(msg.session_key)
+            # 插件恢复钩子（night12）：checkpoint 前缀插入位置。与现行
+            # _restore_history 语义一致：无事件存储时不重建、不分发。
+            if self.session_store is not None:
+                await self._plugins.dispatch_on_restore(
+                    msg.channel, history, seqs)
         else:
             # 已跟踪会话：LRU 访问续期（移末尾）
             self._lru_touch(msg.session_key)
@@ -271,6 +314,18 @@ class AgentLoop:
         self._pad_seqs(msg.session_key, history)
         if stored_user is not None:
             self._seqs[msg.session_key][-1] = stored_user.seq
+
+        # 插件回合分发点（night12）：transform_history（特权改写，compaction
+        # 压缩门位置）→ before_turn（recall/档案预取注入 ctx 位置）。注册表
+        # 空时全部 no-op。
+        self._ensure_plugins_initialized()
+        ctx: dict = {"channel": msg.channel}
+        turn = TurnHandle(
+            msg=msg, session_key=msg.session_key, channel=msg.channel,
+            history=history, seqs=self._seqs.get(msg.session_key), ctx=ctx,
+        )
+        await self._plugins.dispatch_transform_history(turn)
+        await self._plugins.dispatch_before_turn(turn)
 
         # 压缩门：调用 LLM 前按水位压缩旧历史（compaction=None 不启用）。
         # 摘要或落盘失败不拖垮对话回合，本回合继续使用完整历史。
@@ -292,12 +347,15 @@ class AgentLoop:
                     history = compacted
             except Exception as e:
                 logger.warning(f"compaction 失败（本回合继续完整历史）: {e}", exc_info=True)
+        # 直连压缩门仍以新 list 对象替换 _history/_seqs（step4 迁入特权
+        # 钩子后就地改写后删除）——同步回合柄引用，保持 after_turn 可见
+        turn.history = history
+        turn.seqs = self._seqs.get(msg.session_key, turn.seqs)
 
         # 读写闭环：LLM 调用前召回（pre-turn 查询），结果既注入 prompt
         # 也以内存传递供 commit 复用（RetrievalTicket 语义的简化）。
         # 召回失败不拖垮对话回合（容错同 commit/compaction）；熔断开门
         # 时直接跳过（opt9-embedder-breaker）。
-        ctx = {"channel": msg.channel}
         hits = None
         if self.memory is not None and self._memory_breaker.allow():
             try:
@@ -334,6 +392,11 @@ class AgentLoop:
         stored = self._log_event(msg.channel, "assistant", reply, delivery_status="delivered")
         if stored is not None:
             self._seqs[msg.session_key][-1] = stored.seq
+
+        # 插件回合收尾分发（night12）：turn.reply 已填（commit/计数触发
+        # 位置）。注册表空时 no-op。
+        turn.reply = reply
+        await self._plugins.dispatch_after_turn(turn)
 
         if self.memory is not None and self._memory_breaker.allow():
             try:
@@ -412,16 +475,18 @@ class AgentLoop:
             if session_key in d:
                 d[session_key] = d.pop(session_key)
 
-    def _lru_enforce(self, session_key: str) -> None:
+    async def _lru_enforce(self, session_key: str) -> None:
         """会话 LRU 插入超限淘汰：新会话插入后超过统一上限时，淘汰最旧
         session_key 在三个平行字典中的条目（连带 _recent_turns 的整理
         状态）。被淘汰会话下次消息自然走 _restore_history 从事件库重建，
-        语义无损。"""
+        语义无损。淘汰时向插件分发 on_session_evicted（night12：插件
+        per-session 状态联动清理；注册表空时 no-op）。"""
         while len(self._history) > _MAX_TRACKED_SESSIONS:
             oldest = next(iter(self._history))
             for d in (self._history, self._seqs, self._turn_counts,
                       self._recent_turns):
                 d.pop(oldest, None)
+            await self._plugins.dispatch_on_session_evicted(oldest)
 
     def _restore_history(self, channel: str) -> "tuple[list[dict], list[int | None]]":
         """恢复 (history, 平行 seqs)。compaction checkpoint 存在时：
