@@ -56,5 +56,9 @@
   "enable_push_tool": false,
   "alarm_channel": "",
   "alarm_chat_id": "",
-  "plugins_dir": ""
+  "plugins_dir": "",
+
+  "schedule_targets": [],
+  "schedule_cooldown_seconds": 3600,
+  "schedule_db_path": "data/schedules.db"
 }

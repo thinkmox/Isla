@@ -290,5 +290,30 @@ class ScheduleStore:
             )
         self._conn.commit()
 
+    def defer_job(self, job_id: str, next_fire: float,
+                  now: float | None = None) -> None:
+        """治理延后（全局冷却等）：保持 enabled，仅把 next_fire 推后到
+        指定时刻——任务不丢，到期再试（night13 sched13-instant）。"""
+        if now is None:
+            now = time.time()
+        self._conn.execute(
+            "UPDATE jobs SET next_fire = ?, last_status = 'deferred',"
+            " updated_at = ? WHERE id = ?",
+            (float(next_fire), _iso(now), job_id),
+        )
+        self._conn.commit()
+
+    def reject_job(self, job_id: str, now: float | None = None) -> None:
+        """治理拒绝（目标不在白名单）：置 disabled + last_status='rejected'
+        ——拒绝的推送不重试（重试等于持续骚扰）。"""
+        if now is None:
+            now = time.time()
+        self._conn.execute(
+            "UPDATE jobs SET enabled = 0, last_status = 'rejected',"
+            " updated_at = ? WHERE id = ?",
+            (_iso(now), job_id),
+        )
+        self._conn.commit()
+
     def close(self) -> None:
         self._conn.close()

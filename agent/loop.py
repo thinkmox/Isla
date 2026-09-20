@@ -108,6 +108,9 @@ class AgentLoop:
         fallback_base_url: str = "",
         alarm_channel: str = "",
         alarm_chat_id: str = "",
+        schedule_targets: list | None = None,
+        schedule_cooldown_seconds: int = 3600,
+        schedule_db_path: str = "data/schedules.db",
     ) -> None:
         self.bus = bus
         self.provider = provider
@@ -155,6 +158,17 @@ class AgentLoop:
                 consolidation, consolidation_every_turns))
         if alarm_channel or alarm_chat_id:
             self.register_plugin(AlarmPlugin(alarm_channel, alarm_chat_id))
+        # 主动推送调度（night13 sched13-instant，keyword-only 按先例新增）：
+        # schedule_targets=None（缺省）= 未配置不注册（逐字节零回归）；
+        # list（可空）= 注册 SchedulerPlugin——空 targets = 拒发一切主
+        # 动消息（保守起步，语义见 agent/config.py 同名三键注释）
+        if schedule_targets is not None:
+            from agent.plugins.builtin.scheduler_plugin import SchedulerPlugin
+            self.register_plugin(SchedulerPlugin(
+                targets=schedule_targets,
+                cooldown_seconds=schedule_cooldown_seconds,
+                db_path=schedule_db_path,
+            ))
 
     async def run(self) -> None:
         self._running = True

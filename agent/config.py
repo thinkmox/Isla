@@ -57,6 +57,14 @@ class Config:
     # 目录内单文件插件（目录不存在=静默零加载，外部插件恒注册在内置
     # 之后）；内置功能不受此键控制。空=不加载（默认配置零回归）
     plugins_dir: str = ""
+    # 主动推送调度（night13 sched13-instant）：三键默认=保守关——
+    # schedule_targets 为目标白名单（元素 "channel:chat_id"），空列表 =
+    # 拒发一切主动消息（工具建任务也被拒）；schedule_cooldown_seconds
+    # 为两次主动消息的最小全局间隔（Alert 类豁免，见 sched13-alert）；
+    # schedule_db_path 为 durable 调度任务库（sqlite，重启必恢复）
+    schedule_targets: list = field(default_factory=list)
+    schedule_cooldown_seconds: int = 3600
+    schedule_db_path: str = "data/schedules.db"
     # compaction（长对话压缩）：均有默认，数值参考
     context_window_tokens: int = 32768
     compaction_soft_limit_ratio: float = 0.74
@@ -154,6 +162,9 @@ class Config:
             alarm_channel=data.get("alarm_channel", ""),
             alarm_chat_id=data.get("alarm_chat_id", ""),
             plugins_dir=data.get("plugins_dir", ""),
+            schedule_targets=list(data.get("schedule_targets", [])),
+            schedule_cooldown_seconds=data.get("schedule_cooldown_seconds", 3600),
+            schedule_db_path=data.get("schedule_db_path", "data/schedules.db"),
             context_window_tokens=data.get("context_window_tokens", 32768),
             compaction_soft_limit_ratio=data.get("compaction_soft_limit_ratio", 0.74),
             compaction_keep_recent_tokens=data.get("compaction_keep_recent_tokens", 20000),
@@ -212,17 +223,19 @@ _INT_KEYS = (
     "telegram_poll_timeout", "web_port", "context_window_tokens",
     "compaction_keep_recent_tokens", "compaction_summary_max_tokens",
     "consolidation_every_turns", "delivery_delta_bytes",
+    "schedule_cooldown_seconds",
 )
 _LIST_KEYS = (
     "telegram_allow_from", "telegram_allow_groups", "qq_allow_from",
     "qq_groups", "qqbot_allow_from", "web_fetch_allow_domains",
+    "schedule_targets",
 )
 _STR_KEYS = (
     "system_prompt", "base_url", "embedding_model", "embedding_base_url",
     "embedding_api_key", "db_path", "web_host", "telegram_bot_token",
     "telegram_bot_username", "fallback_model", "fallback_base_url",
     "qq_ws_url", "qq_access_token", "qq_bot_uin", "alarm_channel",
-    "alarm_chat_id", "plugins_dir",
+    "alarm_chat_id", "plugins_dir", "schedule_db_path",
 )
 _FLOAT_KEYS = ("telegram_send_interval_s",)
 
