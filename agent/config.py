@@ -58,10 +58,13 @@ class Config:
     # 之后）；内置功能不受此键控制。空=不加载（默认配置零回归）
     plugins_dir: str = ""
     # 主动推送调度（night13 sched13-instant）：三键默认=保守关——
-    # schedule_targets 为目标白名单（元素 "channel:chat_id"），空列表 =
-    # 拒发一切主动消息（工具建任务也被拒）；schedule_cooldown_seconds
-    # 为两次主动消息的最小全局间隔（Alert 类豁免，见 sched13-alert）；
-    # schedule_db_path 为 durable 调度任务库（sqlite，重启必恢复）
+    # schedule_targets 为目标白名单（元素 "channel:chat_id"）：build_agent
+    # 仅在非空时装配 scheduler 插件（schedule/list/cancel 工具面上架、
+    # timer 循环启动、Alert 副通道接线），空 = 不装配（调度工具面不
+    # 可见，零回归）；白名单外目标的创建与触发一律拒绝。
+    # schedule_cooldown_seconds 为两次主动消息的最小全局间隔（Alert 类
+    # 豁免，见 sched13-alert）；schedule_db_path 为 durable 调度任务库
+    # （sqlite，重启必恢复）
     schedule_targets: list = field(default_factory=list)
     schedule_cooldown_seconds: int = 3600
     schedule_db_path: str = "data/schedules.db"

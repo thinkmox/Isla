@@ -15,6 +15,7 @@ from bus.queue import MessageBus
 from agent.compaction import CompactionConfig, CompactionManager, CompactionStore
 from agent.config import Config
 from agent.consolidation import ProfileStore
+from agent.eventmail import EventMailStore
 from agent.loop import AgentLoop
 from agent.memory.config import memory_config_from_dict
 from agent.memory.embedder import (
@@ -26,6 +27,7 @@ from agent.interrupt import InterruptController
 from agent.memory.engine import MemoryEngine
 from agent.memory.store import MemoryStore
 from agent.persona import ensure_veda, read_veda, reset_veda
+from agent.plugins.builtin.scheduler_plugin import SchedulerPlugin
 from agent.prompting import (
     PromptAssembler,
     PromptBlock,
@@ -163,6 +165,20 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
     # 装配会话事件存储（append-only，路径可由 config.db_path 覆盖）
     store = SessionStore(config.db_path)
     loop.session_store = store
+
+    # 主动推送调度（night13）：schedule_targets 非空才装配——空 = 不
+    # 注册（调度工具面不对模型可见，与 enable_push_tool 同款保守语义，
+    # 默认配置零回归）。Alert 副通道随装配注入 eventmail 信箱（与
+    # health-probe / feed-watch 共写 data/eventmail.db，运维语义见
+    # NOTES/proactive-assumptions.md）。注册在内置件与 alarm 之后、
+    # 外部目录插件之前（外部恒在最末的顺序不变）
+    if config.schedule_targets:
+        loop.register_plugin(SchedulerPlugin(
+            targets=config.schedule_targets,
+            cooldown_seconds=config.schedule_cooldown_seconds,
+            db_path=config.schedule_db_path,
+            eventmail=EventMailStore(WORKSPACE / "data" / "eventmail.db"),
+        ))
 
     # 外部目录插件（night12 plug12-external-e2e）：plugins_dir 非空时加载
     # 目录内单文件插件（目录不存在=静默零加载；外部插件恒注册在内置
