@@ -146,6 +146,11 @@ class Config:
     # （不进 SessionStore/记忆/consolidation），需思考型模型才有产出
     thinking_enabled: bool = False
     show_thinking: bool = False
+    # 视觉开关（night15-vision-kernel）：默认关——media 不填或开关关
+    # 时消息通路逐字节零回归。开时带 media 的消息经多模态内核下载
+    # （urllib：超时 10s/上限 10MB/Content-Type 须 image/*，失败文本
+    # 降级绝不抛）转 base64 进 provider 视觉消息；模型须支持视觉输入
+    vision_enabled: bool = False
 
     @classmethod
     def load(cls, path: str | Path = "config.json") -> Config:
@@ -226,6 +231,7 @@ class Config:
             qqbot_delivery=data.get("qqbot_delivery", False),
             thinking_enabled=data.get("thinking_enabled", False),
             show_thinking=data.get("show_thinking", False),
+            vision_enabled=data.get("vision_enabled", False),
         )
 
 
@@ -245,7 +251,7 @@ _BOOL_KEYS = (
     "delivery_sharded", "telegram_live_edit", "telegram_markdown",
     "telegram_delivery", "qq_images", "qq_delivery",
     "qqbot_stream_preview", "qqbot_delivery", "wake_enabled",
-    "thinking_enabled", "show_thinking",
+    "thinking_enabled", "show_thinking", "vision_enabled",
 )
 # 正整数键（consolidation_every_turns 与 wake_daily_cap 除外：
 # 0/负数 = 不触发/不设上限，见字段注释）

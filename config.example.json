@@ -67,5 +67,6 @@
   "wake_quiet_hours": "",
   "wake_interest_keywords": [],
   "thinking_enabled": false,
-  "show_thinking": false
+  "show_thinking": false,
+  "vision_enabled": false
 }

@@ -22,6 +22,7 @@ from agent.plugins.builtin.memory_plugin import (
 )
 from agent.plugins.loader import PluginRegistry
 from agent.plugins.builtin.scheduler_plugin import _SOFT_DISABLED_TOOLS
+from agent.multimodal import build_user_content
 from agent.prompting import PromptAssembler
 from agent.provider import LLMProvider
 from agent.session_store import SessionStore
@@ -70,16 +71,29 @@ def _sanitize_history(history: list[dict]) -> None:
     冗余是确定性防线的一部分。
 
     规则：assistant 且 content 非非空 str 且无 tool_calls →
-    content 置占位文本；user/tool 的 content 非 str → 置空串。
+    content 置占位文本；user 的 content 须为 str 或合法 list（vision
+    组装的 OpenAI content part 列表，night15-vision-kernel 放行），
+    其余非 str 置空串；tool 的 content 非 str 置空串。
     """
     for m in history:
         role = m.get("role")
         if role == "assistant":
             if not _nonempty_content(m.get("content")) and not m.get("tool_calls"):
                 m["content"] = _EMPTY_REPLY_PLACEHOLDER
-        elif role in ("user", "tool"):
+        elif role == "user":
+            content = m.get("content")
+            if not isinstance(content, str) and not _valid_content_parts(content):
+                m["content"] = ""
+        elif role == "tool":
             if not isinstance(m.get("content"), str):
                 m["content"] = ""
+
+
+def _valid_content_parts(content) -> bool:
+    """OpenAI 视觉 list content 合法性：非空列表且元素全为 dict。"""
+    return isinstance(content, list) and bool(content) and all(
+        isinstance(part, dict) for part in content
+    )
 
 
 class AgentLoop:
@@ -114,6 +128,7 @@ class AgentLoop:
         schedule_db_path: str = "data/schedules.db",
         thinking_enabled: bool = False,
         show_thinking: bool = False,
+        vision_enabled: bool = False,
     ) -> None:
         self.bus = bus
         self.provider = provider
@@ -178,6 +193,9 @@ class AgentLoop:
         # SessionStore/记忆/consolidation）。
         self._thinking_enabled = thinking_enabled
         self._show_thinking = show_thinking
+        # 视觉开关（night15-vision-kernel，keyword-only）：默认关——
+        # media 不填或开关关时消息通路逐字节零回归
+        self._vision_enabled = vision_enabled
 
     async def run(self) -> None:
         self._running = True
@@ -278,8 +296,23 @@ class AgentLoop:
         else:
             # 已跟踪会话：LRU 访问续期（移末尾）
             self._lru_touch(msg.session_key)
-        history.append({"role": "user", "content": msg.content})
-        stored_user = self._log_event(msg.channel, "user", msg.content)
+        # 多模态组装（night15-vision-kernel）：media 非空且开关开时
+        # user content 以 build_user_content 结果（list）进 provider 消息；
+        # 开关关或 media 空 → 现状路径逐字节（media 此前本就被忽略）。
+        # SessionStore 只存文本：带图回合正文空白时以「[图片]」占位落库
+        # （media 不入库——多模态历史挂账）。
+        media = list(getattr(msg, "media", None) or [])
+        user_event_text = msg.content
+        if media and self._vision_enabled:
+            user_content = build_user_content(
+                msg.content, media, multimodal=True,
+            )
+            if not _nonempty_content(msg.content):
+                user_event_text = "[图片]"
+        else:
+            user_content = msg.content
+        history.append({"role": "user", "content": user_content})
+        stored_user = self._log_event(msg.channel, "user", user_event_text)
         self._pad_seqs(msg.session_key, history)
         if stored_user is not None:
             self._seqs[msg.session_key][-1] = stored_user.seq
