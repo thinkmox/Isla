@@ -427,9 +427,11 @@ def test_external_plugin_full_chain_via_build_agent(tmp_path, monkeypatch):
 # ── (d) 契约冻结断言 ──────────────────────────────────────────────
 
 # 期望集合硬编码（NOTES/plugin-assumptions.md 第 1 节清单）——代码漂移
-# 或文档漂移任一发生即红灯
+# 或文档漂移任一发生即红灯。契约 v1.1（night13 sched13-contract 立项
+# night 程序升级）新增 async start 钩子：本集合随契约版本演进，
+# 逐项精确的断言语义保持不变（多一个少一个都红灯）。
 _FROZEN_HOOKS = {
-    "initialize", "terminate",
+    "initialize", "start", "terminate",
     "before_turn", "transform_history", "after_turn",
     "on_error", "on_restore", "on_session_evicted",
     "contribute_tools", "contribute_prompt_blocks",
