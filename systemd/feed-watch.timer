@@ -1,0 +1,12 @@
+# Isla 内容源 watch 定时器（night13 sched13-rsshub）：每小时。
+# 安装命令见 feed-watch.service 头注释。
+
+[Unit]
+Description=Isla feed watch timer (hourly)
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+
+[Install]
+WantedBy=timers.target

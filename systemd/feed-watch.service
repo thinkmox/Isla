@@ -1,0 +1,18 @@
+# Isla 内容源 watch（night13 sched13-rsshub）：拉 sources.json 各源 →
+# 与水位 diff → 新条目经 eventmail 信箱入箱（Content）。逻辑见
+# tools/feed_watch.py。
+#
+# 安装（服务器上执行；单元文件入库）：
+#   sudo cp /opt/isla/systemd/feed-watch.service /opt/isla/systemd/feed-watch.timer /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now feed-watch.timer
+# 手动触发一次：sudo systemctl start feed-watch.service
+# 查看状态：systemctl list-timers feed-watch.timer
+
+[Unit]
+Description=Isla feed watch (sources.json -> eventmail content)
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/isla
+ExecStart=/opt/isla/.venv/bin/python /opt/isla/tools/feed_watch.py

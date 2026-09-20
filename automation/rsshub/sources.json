@@ -1,0 +1,18 @@
+[
+  {
+    "name": "ruanyifeng-weekly",
+    "url": "https://www.ruanyifeng.com/blog/atom.xml",
+    "kind": "rss",
+    "keyword": "",
+    "enabled": true,
+    "note": "阮一峰科技爱好者周刊——首个启用内容源；直连或经 RSSHub（http://127.0.0.1:1200/ruanyifeng/blog/atom.xml）均可"
+  },
+  {
+    "name": "notice-board",
+    "url": "",
+    "kind": "rss",
+    "keyword": "",
+    "enabled": false,
+    "note": "通知栏关键词条目占位：填 url 与 keyword（标题/摘要命中关键词才入箱），enabled 置 true 即启用"
+  }
+]

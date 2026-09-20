@@ -1,0 +1,24 @@
+# RSSHub 自部署（night13 sched13-rsshub）。
+# 硬约束：3.6G 内存服务器——rsshub 必须 mem_limit=500m；端口只绑
+# 127.0.0.1:1200（本机 feed_watch 轮询，不对公网暴露）。
+services:
+  rsshub:
+    image: diygod/rsshub:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:1200:1200"
+    environment:
+      - CACHE_EXPIRE=3600
+      - REDIS_URL=redis://redis:6379/
+    mem_limit: 500m
+    depends_on:
+      - redis
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    volumes:
+      - redis-data:/data
+    mem_limit: 200m
+
+volumes:
+  redis-data:
