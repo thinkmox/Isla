@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
@@ -290,11 +291,30 @@ class QQBotChannel:
         stripped = chat_id[len("c2c:"):] if chat_id.startswith("c2c:") else chat_id
         return bool(stripped.strip())
 
+    def _proactive_delivery_id(self, target: str) -> str:
+        """proactive 直投账本行 id（night14 wake14-ledger）：
+        `qqbot|{chat_id}|p{unix秒}`——p 前缀与被动 seq 行区分；同秒
+        冲突加 .n 序号后缀保证 id 全新（账本 delivered 去重会抑制同
+        id 重发，直投每条都是新消息，不得复用旧 id）。"""
+
+        base = f"qqbot|{target}|p{int(time.time())}"
+        candidate = base
+        n = 0
+        while self._inbox.get(candidate) is not None:
+            n += 1
+            candidate = f"{base}.{n}"
+        return candidate
+
     async def _on_response(self, msg: OutboundMessage) -> None:
         """只消费本渠道出站：delivery 开启时先落账再发送（delivered 重复
         幂等跳过）；msg.chat_id 显式指定时以它为目标覆盖串行
         _reply_chat_id（非法格式丢弃，推送不走 preview）；preview/普通
-        语义经 _send_now 原样；finally 恒置事件——出站失败不卡渠道。"""
+        语义经 _send_now 原样；finally 恒置事件——出站失败不卡渠道。
+        night14 wake14-ledger：chat_id 定向且无 seq（scheduler instant/
+        Alert 副通道/wake 直投）也入账本——delivery_id 用 p 前缀约定
+        （replay_pending 的 rsplit 解析天然兼容）；带 seq 的被动/soft
+        回复路径账本行为零变化。"""
+
         try:
             if getattr(msg, "channel", None) != CHANNEL:
                 return
@@ -310,8 +330,11 @@ class QQBotChannel:
                 target = self._reply_chat_id
                 if target is None:
                     return
-            if self._dispatcher is not None and msg.seq is not None:
-                delivery_id = f"qqbot|{target}|{msg.seq}"
+            if self._dispatcher is not None and (msg.seq is not None
+                                                 or pushed):
+                delivery_id = (f"qqbot|{target}|{msg.seq}"
+                               if msg.seq is not None
+                               else self._proactive_delivery_id(target))
 
                 async def send(_ch, text):
                     if pushed:
