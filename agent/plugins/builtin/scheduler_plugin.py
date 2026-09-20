@@ -27,12 +27,161 @@ from typing import Callable
 from agent.outbound import OutboundMessage
 from agent.plugins.base import Plugin, PluginContext
 from agent.scheduler import ScheduleStore
+from agent.tools.base import Tool
 
 logger = logging.getLogger(__name__)
 
 # 循环兜底 tick 上限：即使没有近期到期任务也至少每秒推进一轮（wait
 # 可被打断、时钟可被测试注入，短兜底保证响应性）
 _TICK_CAP_S = 1.0
+
+
+def _iso(epoch: float) -> str:
+    from datetime import datetime
+    return datetime.fromtimestamp(epoch).isoformat(timespec="seconds")
+
+
+class ScheduleTool(Tool):
+    """创建定时任务（到点经治理后主动投递/播报）。"""
+
+    name = "schedule"
+    description = (
+        "创建一个定时任务，到点主动推送给用户。trigger=at：在 at_time"
+        "（ISO 时刻，如 2026-09-22T09:00:00）触发一次；trigger=every："
+        "每 interval_seconds 秒重复；trigger=daily_at：每天 anchor_time"
+        "（\"HH:MM\"）触发。mode=instant 到点直投 payload 文本；"
+        "mode=soft 到点由 AI 结合记忆就 payload 主题生成播报。目标缺省"
+        "取白名单唯一项。"
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "trigger": {
+                "type": "string",
+                "enum": ["at", "every", "daily_at"],
+                "description": "触发方式：at 一次性 | every 周期 | daily_at 每日锚点",
+            },
+            "payload": {
+                "type": "string",
+                "description": "要投递的文本内容（instant）或播报主题（soft）",
+            },
+            "at_time": {
+                "type": "string",
+                "description": "trigger=at 必填：目标时刻（ISO 格式，须为未来）",
+            },
+            "interval_seconds": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "trigger=every 必填：重复间隔秒数",
+            },
+            "anchor_time": {
+                "type": "string",
+                "description": "trigger=daily_at 必填：每日锚点 \"HH:MM\"",
+            },
+            "mode": {
+                "type": "string",
+                "enum": ["instant", "soft"],
+                "description": "instant=到点直投 payload（默认）；soft=到点 AI 生成播报",
+            },
+            "channel": {
+                "type": "string",
+                "description": "目标渠道（qqbot/telegram/qq），缺省取白名单唯一项",
+            },
+            "chat_id": {
+                "type": "string",
+                "description": "目标会话 ID，缺省取白名单唯一项",
+            },
+            "name": {
+                "type": "string",
+                "description": "任务名（取消/列举用），缺省取 payload 前 16 字",
+            },
+        },
+        "required": ["trigger", "payload"],
+    }
+
+    def __init__(self, plugin: "SchedulerPlugin") -> None:
+        self._plugin = plugin
+
+    async def execute(self, **kwargs) -> str:
+        trigger = str(kwargs.get("trigger") or "")
+        payload = str(kwargs.get("payload") or "").strip()
+        mode = str(kwargs.get("mode") or "instant")
+        if trigger not in ("at", "every", "daily_at"):
+            return "错误：trigger 必须是 at/every/daily_at 之一"
+        if not payload:
+            return "错误：payload 不能为空"
+        if mode not in ("instant", "soft"):
+            return "错误：mode 必须是 instant/soft 之一"
+        try:
+            channel, chat_id = self._plugin.resolve_target(
+                kwargs.get("channel"), kwargs.get("chat_id"))
+            job = self._plugin.create_job(
+                name=str(kwargs.get("name") or payload[:16]),
+                trigger=trigger, payload=payload, channel=channel,
+                chat_id=chat_id, mode=mode,
+                at_time=kwargs.get("at_time"),
+                interval_seconds=kwargs.get("interval_seconds"),
+                anchor_time=kwargs.get("anchor_time"))
+        except ValueError as e:
+            return f"错误：{e}"
+        return (
+            f"已创建定时任务「{job['name']}」（id={job['id']}）："
+            f"trigger={trigger}，下次触发 {_iso(job['next_fire'])}，"
+            f"mode={mode} → {channel}:{chat_id}"
+        )
+
+
+class ListSchedulesTool(Tool):
+    """列出当前定时任务。"""
+
+    name = "list_schedules"
+    description = "列出当前全部定时任务（id、名称、触发方式、下次触发时间、启用状态）。"
+    parameters = {"type": "object", "properties": {}}
+
+    def __init__(self, plugin: "SchedulerPlugin") -> None:
+        self._plugin = plugin
+
+    async def execute(self, **kwargs) -> str:
+        jobs = self._plugin.list_jobs()
+        if not jobs:
+            return "当前没有定时任务。"
+        lines = [f"当前定时任务（{len(jobs)} 个）："]
+        for i, j in enumerate(jobs, 1):
+            nf = _iso(j["next_fire"]) if j["next_fire"] is not None else "-"
+            lines.append(
+                f"{i}. {j['name']}（id={j['id']}）| {j['trigger']} | "
+                f"下次 {nf} | {'启用' if j['enabled'] else '已停'} | "
+                f"{j['mode']} → {j['channel']}:{j['chat_id']}")
+        return "\n".join(lines)
+
+
+class CancelScheduleTool(Tool):
+    """取消定时任务（id 或 name 前缀匹配）。"""
+
+    name = "cancel_schedule"
+    description = "取消一个定时任务：参数为任务 id 或名称（前缀匹配）。"
+    parameters = {
+        "type": "object",
+        "properties": {
+            "id_or_name": {
+                "type": "string",
+                "description": "任务 id 或名称（前缀匹配）",
+            },
+        },
+        "required": ["id_or_name"],
+    }
+
+    def __init__(self, plugin: "SchedulerPlugin") -> None:
+        self._plugin = plugin
+
+    async def execute(self, **kwargs) -> str:
+        key = str(kwargs.get("id_or_name") or "").strip()
+        if not key:
+            return "错误：id_or_name 不能为空"
+        n = self._plugin.cancel_job(key)
+        if n == 0:
+            return f"未找到匹配「{key}」的启用中定时任务"
+        return f"已取消 {n} 个定时任务（匹配「{key}」）"
 
 
 class SchedulerPlugin(Plugin):
@@ -99,6 +248,10 @@ class SchedulerPlugin(Plugin):
         填充；多于一项目标且未指定 → ValueError 要求明确。"""
         if channel and chat_id:
             return channel, chat_id
+        if not self._targets:
+            raise ValueError(
+                "推送目标未配置（schedule_targets 白名单为空），"
+                "已拒绝创建定时任务")
         if len(self._targets) == 1:
             resolved = self._targets[0].split(":", 1)
             if len(resolved) == 2:
@@ -133,6 +286,14 @@ class SchedulerPlugin(Plugin):
 
     def cancel_job(self, id_or_name: str) -> int:
         return self.store.cancel_job(id_or_name)
+
+    def contribute_tools(self) -> list:
+        """模型工具面（night13 sched13-tools）：建/列/取消三工具，实现
+        直接走本插件封装的 store API——治理（白名单/冷却）不被绕过。
+        targets 未配置时工具照常在场：创建返回错误串提示（模型可解释，
+        零投递零副作用）。"""
+        return [ScheduleTool(self), ListSchedulesTool(self),
+                CancelScheduleTool(self)]
 
     # ── tick（公开方法：测试直调 + 循环体） ──────────────────────
 
