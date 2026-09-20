@@ -43,6 +43,9 @@ class ToolCall:
 class LLMResponse:
     content: str | None
     tool_calls: list[ToolCall] = field(default_factory=list)
+    # 思考全文（night15-cot）：流式 delta.reasoning_content 累积，可
+    # None；只观测不沉淀（不进 SessionStore/记忆/consolidation）
+    thinking: str | None = None
 
 
 class LLMProvider:
@@ -76,6 +79,8 @@ class LLMProvider:
         system: str | None = None,
         *,
         on_delta=None,
+        on_thinking=None,
+        thinking_enabled=False,
         sleep=asyncio.sleep,
     ) -> LLMResponse:
         # system prompt：优先用调用方按组装块渲染的文本，否则退回构造时的固定提示
@@ -87,6 +92,10 @@ class LLMProvider:
         kwargs: dict = dict(model=model, max_tokens=max_tokens, messages=full_messages)
         if tools:
             kwargs["tools"] = tools  # 已是 OpenAI function calling 格式，直接传
+        if thinking_enabled:
+            # 请求侧思考开关透传（night15-cot）：只附加这一个键值——
+            # qwen3 类需要显式开启；deepseek-reasoner 恒思考，多传无害
+            kwargs["enable_thinking"] = True
 
         # 请求建立阶段的瞬态重试（night11 r11-provider-retry）：重试边界
         # 止于请求建立——拿到流对象后消费中途的异常不在重试范围（流已在
@@ -107,6 +116,7 @@ class LLMProvider:
 
         # 流式响应：逐 chunk 累积文本与工具调用，结束后组装完整 LLMResponse
         content_parts: list[str] = []
+        thinking_parts: list[str] = []  # reasoning_content 累积（night15-cot）
         pending: dict[int, dict] = {}  # tool_call index → {id, name, arguments}
 
         async for chunk in stream:
@@ -120,6 +130,18 @@ class LLMProvider:
                 # 仅正文分片走 on_delta（tool_calls 增量不发）
                 if on_delta is not None:
                     await on_delta(delta.content)
+            # 思考分片（night15-cot，语义锚点=常规设计 driver 的
+            # reasoning_content/reasoning 双字段回退）：逐片回调 + 累积，
+            # 逐片 debug——思考只观测不沉淀
+            reasoning = (
+                getattr(delta, "reasoning_content", None)
+                or getattr(delta, "reasoning", None)
+            )
+            if reasoning:
+                thinking_parts.append(reasoning)
+                logger.debug("thinking delta: %s", reasoning)
+                if on_thinking is not None:
+                    await on_thinking(reasoning)
             for tc in delta.tool_calls or []:
                 slot = pending.setdefault(tc.index, {"id": "", "name": "", "arguments": ""})
                 if tc.id:
@@ -137,4 +159,8 @@ class LLMProvider:
             arguments = json.loads(slot["arguments"] or "{}")
             tool_calls.append(ToolCall(id=slot["id"], name=slot["name"], arguments=arguments))
 
-        return LLMResponse(content="".join(content_parts) or None, tool_calls=tool_calls)
+        return LLMResponse(
+            content="".join(content_parts) or None,
+            tool_calls=tool_calls,
+            thinking="".join(thinking_parts) or None,
+        )

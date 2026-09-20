@@ -163,6 +163,9 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
         # 自报警（night11 r11-self-alarm）：空串=不启用
         alarm_channel=config.alarm_channel,
         alarm_chat_id=config.alarm_chat_id,
+        # 思考两键（night15-cot）：默认关零回归
+        thinking_enabled=config.thinking_enabled,
+        show_thinking=config.show_thinking,
     )
 
     # 装配会话事件存储（append-only，路径可由 config.db_path 覆盖）

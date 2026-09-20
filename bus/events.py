@@ -39,3 +39,6 @@ class DeltaMessage:
     串行语义隐含，权威终态仍是 agent.outbound.OutboundMessage。"""
     channel: str
     text: str
+    # 分片种类（night15-cot）：content=正文（默认，零回归）；
+    # thinking=思考分片（show_thinking 开态才产生，渠道可据此跳过）
+    kind: str = "content"

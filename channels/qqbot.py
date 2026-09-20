@@ -215,6 +215,8 @@ class QQBotChannel:
         """bus delta 订阅回调：累积 buffer，节流后发 preview 帧。"""
         if getattr(delta, "channel", None) != CHANNEL:
             return
+        if getattr(delta, "kind", "content") == "thinking":
+            return  # 思考分片不进 QQ 正式消息（night15-cot，只观测不沉淀）
         if not self._stream_preview or self._response_ready.is_set():
             return  # 回合外的迟到 delta 忽略
         state = self._live

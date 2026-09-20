@@ -138,6 +138,14 @@ class Config:
     qqbot_stream_preview: bool = False
     # durable 出站账本（opt9-im-delivery）：默认关——data/inbox-qqbot.db
     qqbot_delivery: bool = False
+    # 思考两键（night15-cot）：默认关——零回归。thinking_enabled 为请求
+    # 侧开关（True 时 provider 请求附加 enable_thinking=True 透传，qwen3
+    # 类需要、deepseek-reasoner 恒思考无需）；show_thinking 为出站展示
+    # 开关（开时思考分片经 bus delta 通道 kind="thinking" 分发，web 前端
+    # 可区分、qqbot preview 跳过；关时只 debug 日志）。思考只观测不沉淀
+    # （不进 SessionStore/记忆/consolidation），需思考型模型才有产出
+    thinking_enabled: bool = False
+    show_thinking: bool = False
 
     @classmethod
     def load(cls, path: str | Path = "config.json") -> Config:
@@ -216,6 +224,8 @@ class Config:
             qqbot_allow_from=list(data.get("qqbot_allow_from", [])),
             qqbot_stream_preview=data.get("qqbot_stream_preview", False),
             qqbot_delivery=data.get("qqbot_delivery", False),
+            thinking_enabled=data.get("thinking_enabled", False),
+            show_thinking=data.get("show_thinking", False),
         )
 
 
@@ -235,6 +245,7 @@ _BOOL_KEYS = (
     "delivery_sharded", "telegram_live_edit", "telegram_markdown",
     "telegram_delivery", "qq_images", "qq_delivery",
     "qqbot_stream_preview", "qqbot_delivery", "wake_enabled",
+    "thinking_enabled", "show_thinking",
 )
 # 正整数键（consolidation_every_turns 与 wake_daily_cap 除外：
 # 0/负数 = 不触发/不设上限，见字段注释）

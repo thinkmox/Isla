@@ -184,6 +184,9 @@ def create_app(loop, inbox=None, sharded=False, delta_bytes=DELTA_BYTES,
                             "delivery_id": _LIVE_DELIVERY_ID,
                             "ordinal": state["ordinal"],
                             "text": text,
+                            # 分片种类（night15-cot）：直推路径只产生正文
+                            # 分片；thinking 帧走 bus 通道由订阅方区分
+                            "kind": "content",
                         }, ensure_ascii=False))
                         state["ordinal"] += 1
                         state["live"] = True

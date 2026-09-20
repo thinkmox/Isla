@@ -60,9 +60,10 @@ class MessageBus:
             except asyncio.TimeoutError:
                 continue
 
-    async def publish_delta(self, channel: str, text: str) -> None:
-        """agent → 渠道的流式分片。队列满即丢并记 debug（不阻塞 turn）。"""
-        delta = DeltaMessage(channel=channel, text=text)
+    async def publish_delta(self, channel: str, text: str, kind: str = "content") -> None:
+        """agent → 渠道的流式分片。队列满即丢并记 debug（不阻塞 turn）。
+        kind 透传（night15-cot）：content/thinking。"""
+        delta = DeltaMessage(channel=channel, text=text, kind=kind)
         try:
             self._deltas.put_nowait(delta)
         except asyncio.QueueFull:

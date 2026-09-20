@@ -112,6 +112,8 @@ class AgentLoop:
         schedule_targets: list | None = None,
         schedule_cooldown_seconds: int = 3600,
         schedule_db_path: str = "data/schedules.db",
+        thinking_enabled: bool = False,
+        show_thinking: bool = False,
     ) -> None:
         self.bus = bus
         self.provider = provider
@@ -170,6 +172,12 @@ class AgentLoop:
                 cooldown_seconds=schedule_cooldown_seconds,
                 db_path=schedule_db_path,
             ))
+        # 思考两键（night15-cot，keyword-only 按先例新增）：均默认关。
+        # thinking_enabled=请求侧透传 enable_thinking=True；show_thinking=
+        # 思考分片经 bus delta 通道出站展示。思考只观测不沉淀（不进
+        # SessionStore/记忆/consolidation）。
+        self._thinking_enabled = thinking_enabled
+        self._show_thinking = show_thinking
 
     async def run(self) -> None:
         self._running = True
@@ -304,9 +312,23 @@ class AgentLoop:
         # night13 sched13-soft：调度器注入的 programmatic 回合——防套娃
         # 剔除工具 schema，回复定向目标会话
         programmatic = bool((msg.metadata or {}).get("programmatic"))
+
+        # 思考分片路由（night15-cot）：show_thinking 开且非 programmatic
+        # 回合时经 bus delta 通道分发 kind="thinking"（渠道自行决定展示
+        # 或跳过）；关态只 logger.debug（思考不消失，进日志）。回调是否
+        # 传给 provider 由 _run_agent_loop 按思考两键与 provider 能力判定
+        # ——默认关态不新增 provider 调用参数。
+        thinking_to_bus = self._show_thinking and not programmatic
+
+        async def think_sink(piece: str) -> None:
+            if thinking_to_bus:
+                await self.bus.publish_delta(msg.channel, piece, kind="thinking")
+            else:
+                logger.debug("thinking: %s", piece)
+
         reply = await self._run_agent_loop(
             history, ctx=ctx, on_delta=on_delta, session_key=msg.session_key,
-            programmatic=programmatic,
+            programmatic=programmatic, on_thinking=think_sink,
         )
         self._pad_seqs(msg.session_key, history)
         stored = self._log_event(msg.channel, "assistant", reply, delivery_status="delivered")
@@ -448,6 +470,7 @@ class AgentLoop:
         on_delta=None,
         session_key: str | None = None,
         programmatic: bool = False,
+        on_thinking=None,
     ) -> str:
         """迭代调用 LLM，直到无工具调用或达到上限。
 
@@ -475,6 +498,17 @@ class AgentLoop:
         chat_kwargs: dict = {}
         if on_delta is not None and getattr(self.provider, "streams_deltas", False):
             chat_kwargs["on_delta"] = on_delta
+        # 思考回调/请求开关（night15-cot）：仅在思考两键任一开启且
+        # provider 声明流式能力时传入——默认关态 provider 调用参数零
+        # 新增（既有全部假 provider 不收到新 kwarg，逐字节零回归）
+        if (
+            on_thinking is not None
+            and (self._thinking_enabled or self._show_thinking)
+            and getattr(self.provider, "streams_deltas", False)
+        ):
+            chat_kwargs["on_thinking"] = on_thinking
+            if self._thinking_enabled:
+                chat_kwargs["thinking_enabled"] = True
         accumulated = ""
         broke = False
         # 工具环路熔断（night15 loopguard）：回合内私有计数，键=
