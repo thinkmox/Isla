@@ -394,3 +394,7 @@ class WakeState:
             "SELECT attempt_id, status, outcome, started_at, finished_at"
             " FROM attempt_state WHERE singleton = 1").fetchone()
         return dict(row) if row is not None else None
+
+    def close(self) -> None:
+        """连接收停（插件 terminate 调用；幂等）。"""
+        self._conn.close()

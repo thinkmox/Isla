@@ -28,6 +28,9 @@ from agent.memory.engine import MemoryEngine
 from agent.memory.store import MemoryStore
 from agent.persona import ensure_veda, read_veda, reset_veda
 from agent.plugins.builtin.scheduler_plugin import SchedulerPlugin
+from agent.plugins.builtin.wake_plugin import WakePlugin
+from agent.proactive_governance import ProactiveGovernance
+from agent.wake import WakeState
 from agent.prompting import (
     PromptAssembler,
     PromptBlock,
@@ -171,14 +174,35 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
     # 默认配置零回归）。Alert 副通道随装配注入 eventmail 信箱（与
     # health-probe / feed-watch 共写 data/eventmail.db，运维语义见
     # NOTES/proactive-assumptions.md）。注册在内置件与 alarm 之后、
-    # 外部目录插件之前（外部恒在最末的顺序不变）
+    # 外部目录插件之前（外部恒在最末的顺序不变）。
+    # 共享治理（night14）：ProactiveGovernance 单实例注入 scheduler
+    # 与 wake——"两次主动消息最小间隔"全局记账两消费者一致。
     if config.schedule_targets:
+        eventmail = EventMailStore(WORKSPACE / "data" / "eventmail.db")
+        governance = ProactiveGovernance(
+            targets=config.schedule_targets,
+            cooldown_seconds=config.schedule_cooldown_seconds,
+        )
         loop.register_plugin(SchedulerPlugin(
             targets=config.schedule_targets,
             cooldown_seconds=config.schedule_cooldown_seconds,
             db_path=config.schedule_db_path,
-            eventmail=EventMailStore(WORKSPACE / "data" / "eventmail.db"),
+            eventmail=eventmail,
+            governance=governance,
         ))
+        # wake 兴趣池（night14）：wake_enabled 且 targets 非空才装配
+        # （默认关——不注册零投递零回归）；注册在 scheduler 之后、
+        # 外部目录插件之前。wake 库 data/wake.db（路径暂不可配）。
+        if config.wake_enabled:
+            loop.register_plugin(WakePlugin(
+                targets=config.schedule_targets,
+                governance=governance,
+                wake_state=WakeState(WORKSPACE / "data" / "wake.db"),
+                eventmail=eventmail,
+                daily_cap=config.wake_daily_cap,
+                quiet_hours=config.wake_quiet_hours,
+                keywords=config.wake_interest_keywords,
+            ))
 
     # 外部目录插件（night12 plug12-external-e2e）：plugins_dir 非空时加载
     # 目录内单文件插件（目录不存在=静默零加载；外部插件恒注册在内置

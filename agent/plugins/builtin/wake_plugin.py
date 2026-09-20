@@ -1,0 +1,333 @@
+"""wake 兴趣池插件（night14 wake14-plugin）。
+
+主动推送四件套的最后一件"活"件——scheduler 是时间驱动（"你让我
+说我就说"），wake 是内容驱动（"我觉得有东西值得说我就说"）：内容
+源（night13 feed-watch 每小时入箱）攒进 eventmail，wake 每 5 分钟
+（EVALUATE_INTERVAL_MINUTES，时钟注入）节流评估一次：
+
+    tick(now)：
+      1. 静音窗 → 跳过本次评估（**只约束 wake**，scheduler 不受约
+         束——instant/digest 是用户主动要求的行为，裁剪见 PLAN 0.4）；
+      2. 每日上限（按注入时钟本地日期计数，0=不限）；
+      3. attempt begin（先 close_interrupted 崩溃恢复）；
+      4. unsettled_content 过滤 seen 与滞留（first_seen 距 now <24h
+         不合格——内容至少滞留一天才可能被分享，冲动抑制）；
+      5. keyword 命中映射 interest（命中 0.8 / 未命中 0.3 / 表空
+         全部 0.5）→ 一次性打分持久化 → measure_pool（新增=未 seen）；
+      6. 不开口 → finish(no_due/pool_insufficient)；
+      7. 开口 → rank top-1 → programmatic 注入（走完整 _process 管
+         线，照常进记忆）→ mark_seen + governance.mark_pushed（全局
+         冷却与 scheduler 共账——wake 的推送推进冷却，scheduler 到
+         期任务据此 defer）→ finish(shared)。
+      异常 → finish(failed) 后上抛（循环记日志继续）。
+
+治理语义（对照偏离，记 NOTES/proactive-assumptions.md）：wake 记账
+推进全局冷却但不读冷却——池阈值 + 24h 滞留 + 每日上限 + 5min 节拍
+已构成 wake 自己的四重节流；scheduler 侧尊重全局冷却不变。
+LLM 复核对照偏离：常规设计有独立 screen_content 筛选回合（share/skip
+工具 + 调查预算），Isla 裁剪为在注入模板中授权生成回合自主判断
+（"实在不值得就一两句带过"）——省一个 LLM 回合。
+
+置信度裁剪说明：Isla 内容源必带 first_seen 时间锚（eventmail
+created_at），打分恒按 has_published_at=True——常规设计"缺发表时间
+低置信 ×0.03"乘数在 Isla 数据面永不触发（语义保留在内核）。条目身
+份 identity = mail_id（eventmail 提交幂等已按 (source,event,rev)
+去重；wake 只读不消费，digest 照旧 settle）。
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import time
+from datetime import datetime
+from typing import Callable, Optional, Tuple
+
+from agent.eventmail import EventMailStore
+from agent.plugins.base import Plugin, PluginContext
+from agent.proactive_governance import ProactiveGovernance
+from agent.wake import (
+    CONTENT_MIN_RESIDENCE_HOURS,
+    EVALUATE_INTERVAL_MINUTES,
+    ContentScore,
+    WakeState,
+    build_initial_score,
+    measure_pool,
+    rank_events,
+)
+from bus.events import InboundMessage
+
+logger = logging.getLogger(__name__)
+
+# 评估循环兜底睡眠（tick 间隔 = 评估节流 5 分钟，时钟注入只在 tick 内）
+_LOOP_INTERVAL_S = EVALUATE_INTERVAL_MINUTES * 60
+
+# keyword 命中/未命中/表空 的兴趣概率（PLAN-night14 第②步锚点）
+_INTEREST_HIT = 0.8
+_INTEREST_MISS = 0.3
+_INTEREST_NEUTRAL = 0.5
+
+# programmatic 注入模板：LLM 复核揉进生成回合的授权语（对照偏离）
+_WAKE_TEMPLATE = (
+    "【主动分享任务】最近攒到一条值得说的：{title}（{summary}）。\n"
+    "来源：{source}。请结合你的记忆判断值不值得展开说；若实在不值得，"
+    "就用一两句自然带过。不要调用任何工具。"
+)
+
+_QUIET_RE = re.compile(r"^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$")
+
+
+def _iso(now: float) -> str:
+    return datetime.fromtimestamp(now).isoformat(timespec="seconds")
+
+
+class WakePlugin(Plugin):
+    """wake 兴趣池插件：池阈值语义 + 静音窗 + 每日上限 + 持久去重。"""
+
+    name = "wake"
+
+    def __init__(self, targets=None,
+                 governance: Optional[ProactiveGovernance] = None,
+                 wake_state: Optional[WakeState] = None,
+                 eventmail: Optional[EventMailStore] = None,
+                 clock: Callable[[], float] = time.time,
+                 daily_cap: int = 1, quiet_hours: str = "",
+                 keywords=None) -> None:
+        # 共享治理（night14 wake14-governance）：与 SchedulerPlugin
+        # 注入同一实例；未注入时自建（targets 白名单，冷却默认 3600s）
+        self._governance = (
+            governance if governance is not None else ProactiveGovernance(
+                targets=targets, clock=clock))
+        self._wake_state = wake_state
+        self._wake_state_path = "data/wake.db"  # 未注入时的惰性缺省路径
+        self._eventmail = eventmail
+        self._clock = clock
+        self._daily_cap = max(0, int(daily_cap))  # 0 = 不设上限
+        self._quiet = self._parse_quiet_hours(quiet_hours)
+        self._keywords = [str(k) for k in (keywords or [])]
+        # 每日本地日期 → 已分享条数（进程内存计数；重启清零 = 宽松上
+        # 限，池阈值/滞留/去重仍兜底）
+        self._push_counts: dict = {}
+        self._ctx: PluginContext | None = None
+        self._task: asyncio.Task | None = None
+        self._terminated = False
+
+    # ── 生命周期（契约 v1.1：无新钩子，wake 不贡献工具） ──────────
+
+    def initialize(self, ctx: PluginContext) -> None:
+        self._ctx = ctx
+
+    async def start(self, ctx: PluginContext) -> None:
+        """常驻宿主（v1.1）：起评估 timer 循环（幂等）。"""
+        self._ctx = ctx
+        if self._task is not None and not self._task.done():
+            return
+        self._task = asyncio.create_task(self._loop())
+
+    def terminate(self) -> None:
+        """同步幂等（契约）：cancel 循环 + 关自有 wake_state。"""
+        if self._terminated:
+            return
+        self._terminated = True
+        if self._task is not None:
+            self._task.cancel()
+            self._task = None
+        if self._wake_state is not None:
+            self._wake_state.close()
+            self._wake_state = None
+
+    @property
+    def governance(self) -> ProactiveGovernance:
+        return self._governance
+
+    @property
+    def state(self) -> WakeState:
+        """惰性建 state：未注入时按缺省路径自建（直调测试/工具面同
+        一实例）。"""
+        if self._wake_state is None:
+            self._wake_state = WakeState(self._wake_state_path)
+        return self._wake_state
+
+    # ── 静音窗（只约束 wake） ─────────────────────────────────────
+
+    @staticmethod
+    def _parse_quiet_hours(spec: str) -> Optional[Tuple[int, int]]:
+        """"HH:MM-HH:MM" → (start_min, end_min)；空 = 不启用；非法
+        fail-loud（配置错误不留到运行期静默吞）。"""
+
+        text = (spec or "").strip()
+        if not text:
+            return None
+        m = _QUIET_RE.match(text)
+        if not m:
+            raise ValueError(
+                f"wake_quiet_hours 格式非法（须 \"HH:MM-HH:MM\"）: {spec!r}")
+        h1, m1, h2, m2 = (int(g) for g in m.groups())
+        if not (h1 <= 23 and h2 <= 23 and m1 <= 59 and m2 <= 59):
+            raise ValueError(f"wake_quiet_hours 时刻越界: {spec!r}")
+        return h1 * 60 + m1, h2 * 60 + m2
+
+    def _in_quiet_window(self, now: float) -> bool:
+        if self._quiet is None:
+            return False
+        start, end = self._quiet
+        if start == end:
+            return False  # 零长窗不静音
+        local = datetime.fromtimestamp(now)
+        tod = local.hour * 60 + local.minute
+        if start < end:
+            return start <= tod < end
+        return tod >= start or tod < end  # 跨夜（如 23:00-08:00）
+
+    # ── 评估循环 ──────────────────────────────────────────────────
+
+    async def _loop(self) -> None:
+        logger.info("[wake] 评估循环启动（targets=%d, daily_cap=%d, "
+                    "quiet=%s, keywords=%d）",
+                    self._governance.count_targets(), self._daily_cap,
+                    bool(self._quiet), len(self._keywords))
+        try:
+            while not self._terminated:
+                now = float(self._clock())
+                try:
+                    await self.tick(now)
+                except Exception as e:
+                    logger.warning("[wake] tick 异常（循环继续）: %s", e,
+                                   exc_info=True)
+                await asyncio.sleep(_LOOP_INTERVAL_S)
+        except asyncio.CancelledError:
+            logger.info("[wake] 评估循环停止")
+            raise
+
+    # ── tick（公开方法：测试直调 + 循环体）；返回本次分享条数 ─────
+
+    def _interest(self, item: dict) -> float:
+        """keyword 命中映射兴趣：命中 0.8 / 未命中 0.3 / 表空 0.5。"""
+
+        if not self._keywords:
+            return _INTEREST_NEUTRAL
+        text = (f"{item.get('title') or ''}\n{item.get('summary') or ''}"
+                ).lower()
+        for kw in self._keywords:
+            if kw.lower() in text:
+                return _INTEREST_HIT
+        return _INTEREST_MISS
+
+    def _share_target(self) -> Tuple[str, str]:
+        """分享目标：白名单第一项（主通道语义；全量播报是 Alert 的
+        语义，wake 单发不轰炸）。白名单空不应发生（装配门），防御
+        报错。"""
+
+        targets = self._governance.targets
+        if not targets:
+            raise ValueError("wake 白名单为空（schedule_targets 未配置）")
+        channel, _, chat_id = str(targets[0]).partition(":")
+        if not channel or not chat_id:
+            raise ValueError(f"wake 白名单目标格式非法（须 "
+                             f"\"channel:chat_id\"）: {targets[0]}")
+        return channel, chat_id
+
+    async def tick(self, now: float) -> int:
+        if self._terminated:
+            return 0
+        # 1. 静音窗：直接跳过本次评估（无 attempt——评估未开始）
+        if self._in_quiet_window(now):
+            logger.info("[wake] 静音窗内，跳过本次评估")
+            return 0
+        # 2. 每日上限（按注入时钟的本地日期计数；0=不限）
+        today = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
+        if 0 < self._daily_cap <= self._push_counts.get(today, 0):
+            logger.info("[wake] 已达每日上限（%d/%d），跳过本次评估",
+                        self._push_counts.get(today, 0), self._daily_cap)
+            return 0
+        # 3. attempt begin（先崩溃恢复：遗留 checking 置 failed）
+        state = self.state
+        state.close_interrupted(now)
+        state.begin_attempt(f"wake-{int(now)}", now)
+        state.note_evaluation(now)
+        try:
+            # 4. unsettled 过滤 seen + 滞留（<24h 不合格）
+            seen_filtered = [i for i in self._eventmail.unsettled_content()
+                             if not state.is_seen(i["mail_id"])]
+            now_dt = datetime.fromtimestamp(now)
+            eligible = []
+            for item in seen_filtered:
+                first_seen = _parse_iso(item.get("created_at"))
+                age_hours = ((now_dt - first_seen).total_seconds() / 3600
+                             if first_seen is not None else 0.0)
+                if age_hours >= CONTENT_MIN_RESIDENCE_HOURS:
+                    eligible.append(item)
+            if not eligible:
+                state.finish_attempt("no_due", now)
+                return 0
+            # 5. keyword 兴趣 → 一次性打分 → measure_pool
+            events = []
+            scores = []
+            for item in eligible:
+                initial = build_initial_score(
+                    self._interest(item),
+                    has_published_at=True, wake_eligible=True)
+                events.append({
+                    "id": item["mail_id"],
+                    "source_id": item.get("source_id") or "unknown",
+                    "first_seen_at": item.get("created_at"),
+                    "_wake_initial_score": initial,
+                })
+                scores.append(ContentScore(
+                    item.get("source_id") or "unknown", item["mail_id"],
+                    "1", initial, 0.0, _iso(now)))
+            state.record_scores(scores)
+            result = measure_pool(events, now_dt,
+                                  {e["id"] for e in events})
+            if not result.should_wake:
+                # eligible 非空必含新增 → 不开口即池不足
+                state.finish_attempt("pool_insufficient", now)
+                logger.info(
+                    "[wake] 池不足（pool_mass=%.3f <= %.1f），继续攒料",
+                    result.pool_mass, result.threshold)
+                return 0
+            # 6. 开口：rank top-1 → programmatic 注入（完整 _process）
+            ranked = rank_events(events, now=now_dt)
+            top = ranked[0]
+            source_item = next(
+                (i for i in eligible if i["mail_id"] == top["id"]), None)
+            summary = (source_item.get("summary") or "").strip() or "（无摘要）"
+            channel, chat_id = self._share_target()
+            await self._ctx.bus.publish_inbound(InboundMessage(
+                channel=channel, sender="wake", chat_id=chat_id,
+                content=_WAKE_TEMPLATE.format(
+                    title=source_item.get("title") or top["id"],
+                    summary=summary,
+                    source=source_item.get("source_id") or "unknown"),
+                metadata={"programmatic": True,
+                          "job_id": f"wake:{top['id']}"},
+            ))
+            # 7. 去重标记 + 全局冷却记账（scheduler 据此 defer）+ 结算
+            state.mark_seen(top["id"])
+            self._governance.mark_pushed(now)
+            state.finish_attempt("shared", now)
+            self._push_counts[today] = self._push_counts.get(today, 0) + 1
+            logger.info("[wake] 分享 1 条（driver=%s pool_mass=%.3f）",
+                        result.driver_item_id, result.pool_mass)
+            return 1
+        except Exception:
+            state.finish_attempt("failed", now)
+            raise
+
+
+def _parse_iso(text):
+    """ISO 串 → naive local datetime；解析失败返回 None（按无时间
+    锚处理：滞留过滤视为不合格年龄 0——宁可不分享）。"""
+
+    if not text:
+        return None
+    t = str(text)
+    if t.endswith("Z"):
+        t = t[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(t)
+    except ValueError:
+        return None
+    if parsed.tzinfo is not None:
+        parsed = parsed.replace(tzinfo=None)  # 落盘串均为本地 naive
+    return parsed

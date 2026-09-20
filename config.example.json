@@ -60,5 +60,10 @@
 
   "schedule_targets": [],
   "schedule_cooldown_seconds": 3600,
-  "schedule_db_path": "data/schedules.db"
+  "schedule_db_path": "data/schedules.db",
+
+  "wake_enabled": false,
+  "wake_daily_cap": 1,
+  "wake_quiet_hours": "",
+  "wake_interest_keywords": []
 }

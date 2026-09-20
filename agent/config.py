@@ -68,6 +68,18 @@ class Config:
     schedule_targets: list = field(default_factory=list)
     schedule_cooldown_seconds: int = 3600
     schedule_db_path: str = "data/schedules.db"
+    # wake 兴趣池（night14）：默认关——不装配、零投递（装配前提
+    # wake_enabled 且 schedule_targets 非空，targets 复用 scheduler
+    # 白名单）。wake_daily_cap 为每日主动分享上限（0=不设上限，校验
+    # 特例如 consolidation_every_turns）；wake_quiet_hours 静音窗
+    # "HH:MM-HH:MM"（支持跨夜如 23:00-08:00，空=不启用；**只约束
+    # wake，不约束 scheduler**——instant/digest 是用户主动要求的行
+    # 为）；wake_interest_keywords 为标题/摘要命中加成关键词（命中
+    # 兴趣 0.8/未命中 0.3，表空=全部中性 0.5）
+    wake_enabled: bool = False
+    wake_daily_cap: int = 1
+    wake_quiet_hours: str = ""
+    wake_interest_keywords: list = field(default_factory=list)
     # compaction（长对话压缩）：均有默认，数值参考
     context_window_tokens: int = 32768
     compaction_soft_limit_ratio: float = 0.74
@@ -168,6 +180,10 @@ class Config:
             schedule_targets=list(data.get("schedule_targets", [])),
             schedule_cooldown_seconds=data.get("schedule_cooldown_seconds", 3600),
             schedule_db_path=data.get("schedule_db_path", "data/schedules.db"),
+            wake_enabled=data.get("wake_enabled", False),
+            wake_daily_cap=data.get("wake_daily_cap", 1),
+            wake_quiet_hours=data.get("wake_quiet_hours", ""),
+            wake_interest_keywords=list(data.get("wake_interest_keywords", [])),
             context_window_tokens=data.get("context_window_tokens", 32768),
             compaction_soft_limit_ratio=data.get("compaction_soft_limit_ratio", 0.74),
             compaction_keep_recent_tokens=data.get("compaction_keep_recent_tokens", 20000),
@@ -218,20 +234,21 @@ _BOOL_KEYS = (
     "enable_shell_tool", "enable_push_tool", "web_stream_delta",
     "delivery_sharded", "telegram_live_edit", "telegram_markdown",
     "telegram_delivery", "qq_images", "qq_delivery",
-    "qqbot_stream_preview", "qqbot_delivery",
+    "qqbot_stream_preview", "qqbot_delivery", "wake_enabled",
 )
-# 正整数键（consolidation_every_turns 除外：0/负数 = 不触发，见字段注释）
+# 正整数键（consolidation_every_turns 与 wake_daily_cap 除外：
+# 0/负数 = 不触发/不设上限，见字段注释）
 _INT_KEYS = (
     "max_tokens", "max_iterations", "embedding_dimensions",
     "telegram_poll_timeout", "web_port", "context_window_tokens",
     "compaction_keep_recent_tokens", "compaction_summary_max_tokens",
     "consolidation_every_turns", "delivery_delta_bytes",
-    "schedule_cooldown_seconds",
+    "schedule_cooldown_seconds", "wake_daily_cap",
 )
 _LIST_KEYS = (
     "telegram_allow_from", "telegram_allow_groups", "qq_allow_from",
     "qq_groups", "qqbot_allow_from", "web_fetch_allow_domains",
-    "schedule_targets",
+    "schedule_targets", "wake_interest_keywords",
 )
 _STR_KEYS = (
     "system_prompt", "base_url", "embedding_model", "embedding_base_url",
@@ -239,6 +256,7 @@ _STR_KEYS = (
     "telegram_bot_username", "fallback_model", "fallback_base_url",
     "qq_ws_url", "qq_access_token", "qq_bot_uin", "alarm_channel",
     "alarm_chat_id", "plugins_dir", "schedule_db_path",
+    "wake_quiet_hours",
 )
 _FLOAT_KEYS = ("telegram_send_interval_s",)
 
@@ -261,7 +279,8 @@ def _validate(data: dict) -> None:
             if isinstance(v, bool) or not isinstance(v, int):
                 errors.append(
                     f"config.{key} 期望 int，实际 {type(v).__name__}")
-            elif key != "consolidation_every_turns" and v <= 0:
+            elif (key not in ("consolidation_every_turns", "wake_daily_cap")
+                  and v <= 0):
                 errors.append(f"config.{key} 期望正整数，实际 {v!r}")
 
     if "compaction_soft_limit_ratio" in data:
