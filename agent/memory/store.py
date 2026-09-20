@@ -89,6 +89,17 @@ CREATE TABLE IF NOT EXISTS hub_nodes (
     threshold REAL NOT NULL,
     innovation_mass REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS memory_usage (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event TEXT NOT NULL CHECK(event IN ('recall', 'cited')),
+    node_id INTEGER NOT NULL,
+    channel TEXT,
+    turn_id TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS ix_memory_usage_node ON memory_usage(node_id, event);
 """
 
 
@@ -408,8 +419,60 @@ class MemoryStore:
         )
         self._conn.commit()
 
-    # ── hub 印迹 ──────────────────────────────────────────────────
+    # ── usage 审计（night15-citation：只加不改，追加式记录）──────
 
+    def record_usage(
+        self,
+        event: str,
+        node_id: int,
+        channel: str | None = None,
+        turn_id: str | None = None,
+        created_at: str | None = None,
+    ) -> None:
+        """记录一条 usage 事件（recall=召回曝光 / cited=回复引用）。
+
+        追加式只写不改；event 非法在此 fail-loud（调用方插件层容错）。
+        """
+        if event not in ("recall", "cited"):
+            raise ValueError(f"event 必须为 'recall'/'cited'，实际 {event!r}")
+        self._conn.execute(
+            """
+            INSERT INTO memory_usage (event, node_id, channel, turn_id, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                event, node_id, channel, turn_id,
+                created_at or datetime.now(timezone.utc).isoformat(),
+            ),
+        )
+        self._conn.commit()
+
+    def list_recent(self, limit: int = 50) -> list[dict]:
+        """最近 limit 条 usage（按写入序倒序），字典列表（JSON 友好）。"""
+        rows = self._conn.execute(
+            """
+            SELECT id, event, node_id, channel, turn_id, created_at
+            FROM memory_usage ORDER BY id DESC LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [
+            {
+                "id": row[0], "event": row[1], "node_id": row[2],
+                "channel": row[3], "turn_id": row[4], "created_at": row[5],
+            }
+            for row in rows
+        ]
+
+    def count_by_node(self) -> dict[int, int]:
+        """各节点被引用（cited）次数映射：node_id → 次数（未出现 = 0）。"""
+        rows = self._conn.execute(
+            "SELECT node_id, COUNT(*) FROM memory_usage "
+            "WHERE event = 'cited' GROUP BY node_id"
+        ).fetchall()
+        return {int(row[0]): int(row[1]) for row in rows}
+
+    # ── hub 印迹 ──────────────────────────────────────────────────
     def upsert_hub(self, hub: HubRecord) -> None:
         self._conn.execute(
             """

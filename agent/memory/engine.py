@@ -1130,6 +1130,12 @@ class MemoryEngine:
             parts.append(
                 self._format_lane("## 右脑联想：潜意识第一反应", graph, now)
             )
+        # 引用指令（night15-citation）：块尾追加一行，告知模型引用协议
+        # ——只追加不改写（既有两段式结构/条数/排序原样）
+        parts.append(
+            "（引用协议：回复中实际用到的记忆，请在句尾以 <mem:ID> 标注；"
+            "未用到不要标注。）"
+        )
         text = "\n\n".join(parts)
         if len(text) <= inject_max_chars:
             return text
@@ -1150,6 +1156,8 @@ class MemoryEngine:
                 f"- user={json.dumps(hit.user_text, ensure_ascii=False)} "
                 f"assistant={json.dumps(_assistant_preview(hit.assistant_text), ensure_ascii=False)} "
                 f"t={timestamp:%m-%d}"
+                # 引用锚点（night15-citation）：行尾 [mem:{node_id}] 标注
+                f" [mem:{hit.node_id}]"
             )
         return "\n".join(lines)
 

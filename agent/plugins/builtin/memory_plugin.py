@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 
 from agent.plugins.base import Plugin, TurnHandle
@@ -17,6 +18,9 @@ logger = logging.getLogger(__name__)
 # embedding 故障熔断常量（opt9-embedder-breaker，修 night2 假设第 21 条）
 _MEMORY_BREAKER_FAILURES = 3
 _MEMORY_BREAKER_COOLDOWN_S = 300.0
+
+# 回复中的记忆引用标注（night15-citation）：<mem:12> → 12；只认非负整数
+_CITED_RE = re.compile(r"<mem:(\d+)>")
 
 
 class MemoryBreaker:
@@ -84,9 +88,22 @@ class MemoryPlugin(Plugin):
         except Exception as e:
             self.breaker.record_failure()
             logger.warning(f"记忆召回失败（本轮不注入）: {e}", exc_info=True)
+            return
+        # 召回审计（night15-citation）：逐 hit 记 recall 事件。追加式
+        # 只写不改；失败只 warning 不拖垮回合、不计入 embedding 熔断
+        # （审计与 embedding 闭环故障面分离）。
+        try:
+            for hit in hits:
+                self._engine.store.record_usage(
+                    "recall", hit.node_id,
+                    channel=turn.channel, turn_id=hit.turn_id,
+                )
+        except Exception as e:
+            logger.warning(f"recall usage 记录失败（不影响回合）: {e}")
 
     async def after_turn(self, turn: TurnHandle) -> None:
         hits = turn.scratch.pop(_SCRATCH_HITS_KEY, None)  # 消费后即清
+        self._record_cited(turn)
         if not self.breaker.allow():
             logger.debug("记忆熔断冷却期内，本轮跳过 commit")
             return
@@ -106,3 +123,31 @@ class MemoryPlugin(Plugin):
             # 记忆故障不拖垮对话回合（参考事件解耦的容错语义）
             self.breaker.record_failure()
             logger.error(f"记忆 commit 失败: {e}", exc_info=True)
+
+    def _record_cited(self, turn: TurnHandle) -> None:
+        """解析回复中的 <mem:N> 标注并逐个记 cited 事件（night15-citation）。
+
+        去重保持出现序；未知节点（未 commit 过的 N）与解析/记录失败一律
+        忽略 + debug/warning，绝不拖垮回合。
+        """
+        try:
+            reply = turn.reply or ""
+            seen: list[int] = []
+            for match in _CITED_RE.finditer(reply):
+                node_id = int(match.group(1))
+                if node_id not in seen:
+                    seen.append(node_id)
+            if not seen:
+                return
+            known = {
+                turn_row.node_id for turn_row in self._engine.store.load_turns()
+            }
+            for node_id in seen:
+                if node_id not in known:
+                    logger.debug(f"cited 引用未知记忆节点 {node_id}，忽略")
+                    continue
+                self._engine.store.record_usage(
+                    "cited", node_id, channel=turn.channel,
+                )
+        except Exception as e:
+            logger.warning(f"cited usage 记录失败（不影响回合）: {e}")
