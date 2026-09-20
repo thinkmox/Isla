@@ -2,8 +2,10 @@
 rem ------------------------------------------------------------
 rem Isla one-click deploy - double-click to sync this checkout
 rem (git HEAD) to the server and restart isla-qqbot.
-rem Wraps automation/deploy.sh; needs Git Bash (bash) + git + ssh
-rem on PATH. Targets (optional env overrides):
+rem Wraps automation/deploy.sh. bash is resolved from the Git for
+rem Windows installation (via where git), NOT from PATH - PATH
+rem "bash" can be WSL (System32\bash.exe), whose ssh has no key.
+rem Targets (optional env overrides):
 rem   ISLA_DEPLOY_HOST  (default user@your-server)
 rem   ISLA_DEPLOY_DIR   (default /opt/isla)
 rem 6 stages: remote backup -> git archive push -> VERSION ->
@@ -15,19 +17,31 @@ cd /d "%~dp0"
 
 chcp 65001 >nul
 
-where bash >nul 2>nul
-if errorlevel 1 (
-  echo [deploy] bash not found in PATH - install Git for Windows
-  echo          and make sure its bin folder is on PATH.
-  pause
-  exit /b 1
-)
 where git >nul 2>nul
 if errorlevel 1 (
-  echo [deploy] git not found in PATH.
+  echo [deploy] git not found in PATH - install Git for Windows.
   pause
   exit /b 1
 )
+
+rem Resolve Git Bash from the git.exe location (avoid WSL bash on PATH)
+set "BASH_EXE="
+for /f "delims=" %%i in ('where git 2^>nul') do (
+  if not defined BASH_EXE (
+    for %%d in ("%%~dpi..") do (
+      if exist "%%~fd\usr\bin\bash.exe" set "BASH_EXE=%%~fd\usr\bin\bash.exe"
+      if not defined BASH_EXE if exist "%%~fd\bin\bash.exe" set "BASH_EXE=%%~fd\bin\bash.exe"
+    )
+  )
+)
+if not defined BASH_EXE (
+  echo [deploy] Git Bash not found next to git.exe - reinstall Git for Windows.
+  pause
+  exit /b 1
+)
+for %%b in ("%BASH_EXE%") do set "BASH_DIR=%%~dpb"
+set "PATH=%BASH_DIR%;%PATH%"
+echo [deploy] bash: %BASH_EXE%
 
 if defined ISLA_DEPLOY_HOST (set "TARGET_HOST=%ISLA_DEPLOY_HOST%") else set "TARGET_HOST=user@your-server (default)"
 if defined ISLA_DEPLOY_DIR (set "TARGET_DIR=%ISLA_DEPLOY_DIR%") else set "TARGET_DIR=/opt/isla (default)"
@@ -45,7 +59,7 @@ if /i not "%CONFIRM%"=="Y" (
   exit /b 0
 )
 
-bash automation/deploy.sh
+"%BASH_EXE%" automation/deploy.sh
 set "RC=%ERRORLEVEL%"
 echo.
 if not "%RC%"=="0" (

@@ -1,0 +1,6 @@
+# 行尾钉死（night12 部署修复）：core.autocrlf=true 时 git archive 会按
+# checkout 规则把文本文件转成 CRLF——服务器上 bash 解析 CRLF 的 `\` 续行
+# 会把 CR 当转义对象，多行 ssh 命令引号不闭合报 unexpected end of file
+# （2026-09-20 实测）。sh 恒 LF、bat 恒 CRLF，archive/checkout 均不再漂移。
+*.sh text eol=lf
+*.bat text eol=crlf
