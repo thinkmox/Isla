@@ -55,6 +55,13 @@ _SOFT_TEMPLATE = (
     "一段要主动发给用户的内容。不要调用任何工具。"
 )
 
+# digest 变体（night13 sched13-digest）：payload 前缀 "digest:" 的 soft
+# 任务注入未读内容清单——LLM 挑选值得说的，结合记忆组织早报/晚报
+_DIGEST_HEADER = (
+    "【定时播报任务·{theme}】以下是积累的未读内容，请挑选值得说的，"
+    "结合你的记忆组织一段自然的早报/晚报发给用户。不要调用任何工具。"
+)
+
 
 def _iso(epoch: float) -> str:
     from datetime import datetime
@@ -364,11 +371,27 @@ class SchedulerPlugin(Plugin):
                 # 全在场，照常进记忆——陪伴定位，区别于 suppress 的
                 # 理由见 NOTES/proactive-assumptions）；回复经正常出站
                 # 送达目标会话。注入即结算（回合由 loop 原子消费）。
+                payload = job["payload"]
+                if payload.startswith("digest:"):
+                    # digest 变体（sched13-digest）：取未读内容拼清单；
+                    # 空仓静默跳过——零注入零投递零打扰
+                    content = self._digest_content(
+                        payload[len("digest:"):].strip() or "早报")
+                    if content is None:
+                        logger.info(
+                            "[scheduler] digest 任务 %s 无未读内容，静默跳过",
+                            job["name"])
+                        self.store.settle(job["id"], ok=True, now=now)
+                        continue
+                else:
+                    content = _SOFT_TEMPLATE.format(payload=payload)
                 await self._ctx.bus.publish_inbound(InboundMessage(
                     channel=channel, sender="scheduler", chat_id=chat_id,
-                    content=_SOFT_TEMPLATE.format(payload=job["payload"]),
+                    content=content,
                     metadata={"programmatic": True, "job_id": job["id"]},
                 ))
+                if payload.startswith("digest:"):
+                    self._settle_digest_items(job["id"], now=now)
                 self._last_push_at = now  # soft 播报同计入全局冷却
                 self.store.settle(job["id"], ok=True, now=now)
                 sent += 1
@@ -392,6 +415,30 @@ class SchedulerPlugin(Plugin):
                 and self._tick_count % _ALERT_DRAIN_EVERY_TICKS == 0):
             sent += await self.drain_alerts(now)
         return sent
+
+    # ── Content 摘要出口（night13 sched13-digest） ───────────────
+
+    def _digest_content(self, theme: str) -> str | None:
+        """未读内容清单注入文本（标题/来源/链接编号列出）；空仓返回
+        None（调用方静默跳过）。"""
+        items = (self._eventmail.unsettled_content()
+                 if self._eventmail is not None else [])
+        if not items:
+            return None
+        lines = [_DIGEST_HEADER.format(theme=theme)]
+        for i, item in enumerate(items, 1):
+            lines.append(
+                f"{i}. [{item['source_id']}] {item['title']}  {item['url']}")
+        return "\n".join(lines)
+
+    def _settle_digest_items(self, job_id: str, now: float) -> None:
+        """消费结算：注入即视为交给回合消费（回合原子），全部未读条
+        目流转 delivered transition（settlement_ref=本次任务 id）。"""
+        if self._eventmail is None:
+            return
+        for item in self._eventmail.unsettled_content():
+            self._eventmail.settle_content(
+                item["mail_id"], settlement_ref=job_id, now=now)
 
     # ── Alert 副通道（night13 sched13-alert） ────────────────────
 
