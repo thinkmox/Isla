@@ -139,6 +139,13 @@ class QQBotChannel:
             logger.warning("[qqbot] 拒绝未授权私聊用户  user_openid=%s", user_openid)
             return False
         content = str(data.get("content") or "").strip()
+        # 附件入站（night15-vision-qqbot）：解析 image/* 附件 URL 收集进
+        # media（下载在组消息层做，渠道不自己下）；防御式——缺失/坏元素
+        # 逐条忽略，绝不影响文本消息路径。纯图消息（正文空白 + 有图）
+        # 不再按空文本丢弃，正文置「[图片]」。
+        media = self._collect_image_attachments(data)
+        if not content and media:
+            content = "[图片]"
         if not content:
             logger.info("[qqbot] 忽略私聊消息（空文本）  user_openid=%s", user_openid)
             return False
@@ -169,11 +176,33 @@ class QQBotChannel:
         )
         await self.bus.publish_inbound(InboundMessage(
             channel=CHANNEL, sender=user_openid,
-            chat_id=f"c2c:{user_openid}", content=content,
+            chat_id=f"c2c:{user_openid}", content=content, media=media,
         ))
         # 回复发送完成后才处理下一条事件（一问一答串行，照 E6/E7）
         await self._response_ready.wait()
         return True
+
+    @staticmethod
+    def _collect_image_attachments(data: dict) -> list[str]:
+        """解析 data["attachments"]：元素为 dict 且 content_type 以
+        image/ 开头且 url 非空的收集进 media URL 列表；其余（缺失/
+        非 dict/字段缺失/URL 空）逐条忽略。任何异常只记 debug，不影
+        响文本消息路径。"""
+        attachments = data.get("attachments")
+        if not isinstance(attachments, list):
+            return []
+        urls: list[str] = []
+        for item in attachments:
+            try:
+                if not isinstance(item, dict):
+                    continue
+                content_type = str(item.get("content_type") or "")
+                url = str(item.get("url") or "").strip()
+                if content_type.startswith("image/") and url:
+                    urls.append(url)
+            except Exception as e:
+                logger.debug("[qqbot] 忽略异常附件元素: %s", e)
+        return urls
 
     # ── 出站回复 ──────────────────────────────────────────────────
 
