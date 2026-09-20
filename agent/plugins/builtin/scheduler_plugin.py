@@ -8,6 +8,11 @@ instant 档经治理检查（目标白名单 + 全局冷却）后经 bus 直投�
 - schedule_targets 默认空 = 拒发一切主动消息（创建与触发双拒绝）；
 - 全局冷却默认 3600s——冷却内到期的任务延后到冷却结束（不丢）；
   Alert 类豁免在 sched13-alert 接线。
+- night14 wake14-governance：白名单/冷却记账提取为共享
+  ProactiveGovernance（agent/proactive_governance.py），构造参数
+  governance 可注入与 WakePlugin 共享的同一实例（未注入自建，既有
+  构造行为不变）；_targets/_cooldown/_last_push_at 以 property 转
+  发保持既有读取/注入路径零改动。
 
 soft 档（AI 生成的定时播报）由 sched13-soft 接线：当前版本 tick 遇
 mode=soft 任务结算为 skipped 并记日志（本轮不存在创建 soft 的路径，
@@ -27,6 +32,7 @@ from typing import Callable
 
 from agent.outbound import OutboundMessage
 from agent.plugins.base import Plugin, PluginContext
+from agent.proactive_governance import ProactiveGovernance
 from agent.scheduler import ScheduleStore
 from agent.tools.base import Tool
 from bus.events import InboundMessage
@@ -219,10 +225,15 @@ class SchedulerPlugin(Plugin):
     def __init__(self, targets=None, cooldown_seconds: int = 3600,
                  db_path: str = "data/schedules.db",
                  clock: Callable[[], float] = time.time,
-                 eventmail=None) -> None:
-        # 目标白名单（"channel:chat_id" 列表）；空 = 拒发一切主动消息
-        self._targets = [str(t) for t in (targets or [])]
-        self._cooldown = max(0, int(cooldown_seconds))
+                 eventmail=None,
+                 governance: ProactiveGovernance | None = None) -> None:
+        # 共享治理（night14 wake14-governance）：未注入时自建（既有
+        # 构造签名行为不变）；build_agent 装配时注入与 WakePlugin 共
+        # 享的同一实例——"两次主动消息最小间隔"全局记账两消费者一致
+        self._governance = (
+            governance if governance is not None else ProactiveGovernance(
+                targets=targets, cooldown_seconds=cooldown_seconds,
+                clock=clock))
         self._db_path = db_path
         self._clock = clock
         # eventmail 信箱（sched13-alert）：注入即启用 Alert 副通道
@@ -234,10 +245,31 @@ class SchedulerPlugin(Plugin):
         self._store: ScheduleStore | None = None
         self._ctx: PluginContext | None = None
         self._task: asyncio.Task | None = None
-        # 距上次主动投递的时刻（epoch 秒）；None = 本进程从未主动投递，
-        # 冷却不挡首条。Alert 豁免通道（sched13-alert）不经此记账。
-        self._last_push_at: float | None = None
         self._terminated = False
+
+    # ── 治理字段转发（night14 wake14-governance） ─────────────────
+    # 白名单/冷却记账移居共享 ProactiveGovernance；property 转发保持
+    # 既有测试的读取与注入路径零改动（如 plugin._last_push_at = X）。
+
+    @property
+    def _targets(self) -> list:
+        return self._governance.targets
+
+    @property
+    def _cooldown(self) -> int:
+        return self._governance.cooldown_seconds
+
+    @property
+    def _last_push_at(self) -> float | None:
+        return self._governance.last_push_at
+
+    @_last_push_at.setter
+    def _last_push_at(self, value: float | None) -> None:
+        self._governance.last_push_at = value
+
+    @property
+    def governance(self) -> ProactiveGovernance:
+        return self._governance
 
     # ── 生命周期（契约 v1.1） ─────────────────────────────────────
 
@@ -274,26 +306,13 @@ class SchedulerPlugin(Plugin):
     # ── 治理 ─────────────────────────────────────────────────────
 
     def _target_allowed(self, channel: str, chat_id: str) -> bool:
-        return f"{channel}:{chat_id}" in self._targets
+        return self._governance.target_allowed(channel, chat_id)
 
     def resolve_target(self, channel: str | None,
                        chat_id: str | None) -> tuple[str, str]:
-        """工具面（sched13-tools）用：缺省目标解析——白名单唯一项自动
-        填充；多于一项目标且未指定 → ValueError 要求明确。"""
-        if channel and chat_id:
-            return channel, chat_id
-        if not self._targets:
-            raise ValueError(
-                "推送目标未配置（schedule_targets 白名单为空），"
-                "已拒绝创建定时任务")
-        if len(self._targets) == 1:
-            resolved = self._targets[0].split(":", 1)
-            if len(resolved) == 2:
-                return (channel or resolved[0], chat_id or resolved[1])
-        raise ValueError(
-            "推送目标未明确：schedule_targets 配置了 "
-            f"{len(self._targets)} 个目标，请在参数中显式给出 channel 与 chat_id"
-        )
+        """工具面（sched13-tools）用：缺省目标解析语义随迁共享治理
+        （唯一白名单项自动填充/多目标要求显式/空白名单明确报错）。"""
+        return self._governance.resolve_target(channel, chat_id)
 
     # ── 插件级任务 API（工具面 step4 直接复用，创建即过治理门） ──
 
@@ -354,8 +373,7 @@ class SchedulerPlugin(Plugin):
                     job["name"], channel, chat_id)
                 self.store.reject_job(job["id"], now=now)
                 continue
-            if (self._last_push_at is not None
-                    and now - self._last_push_at < self._cooldown):
+            if self._governance.cooldown_active(now):
                 # 全局冷却：延后到冷却结束（不丢、不伪造投递）
                 deferred_to = self._last_push_at + self._cooldown
                 if deferred_to <= now:
@@ -392,7 +410,7 @@ class SchedulerPlugin(Plugin):
                 ))
                 if payload.startswith("digest:"):
                     self._settle_digest_items(job["id"], now=now)
-                self._last_push_at = now  # soft 播报同计入全局冷却
+                self._governance.mark_pushed(now)  # soft 播报同计入全局冷却
                 self.store.settle(job["id"], ok=True, now=now)
                 sent += 1
                 continue
@@ -407,7 +425,7 @@ class SchedulerPlugin(Plugin):
                     "[scheduler] 任务 %s 投递失败（下轮重试）: %s",
                     job["name"], e)
                 continue
-            self._last_push_at = now
+            self._governance.mark_pushed(now)
             self.store.settle(job["id"], ok=True, now=now)
             sent += 1
         # Alert 副通道（sched13-alert）：低频轮询 eventmail，豁免冷却
