@@ -20,6 +20,7 @@ mode=soft 任务结算为 skipped 并记日志（本轮不存在创建 soft 的�
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from typing import Callable
@@ -35,6 +36,10 @@ logger = logging.getLogger(__name__)
 # 循环兜底 tick 上限：即使没有近期到期任务也至少每秒推进一轮（wait
 # 可被打断、时钟可被测试注入，短兜底保证响应性）
 _TICK_CAP_S = 1.0
+
+# Alert 副通道低频轮询：每 30 个 tick（≈30s，cap 1s tick）查一次
+# eventmail 的 due/expired 告警——告警不走周期任务表，独立副通道
+_ALERT_DRAIN_EVERY_TICKS = 30
 
 # 防套娃围栏（night13 sched13-soft，确定性不靠模型自觉）：调度器注入
 # 的 programmatic 回合在 _run_agent_loop 组装工具 schema 时剔除本集合
@@ -206,12 +211,19 @@ class SchedulerPlugin(Plugin):
 
     def __init__(self, targets=None, cooldown_seconds: int = 3600,
                  db_path: str = "data/schedules.db",
-                 clock: Callable[[], float] = time.time) -> None:
+                 clock: Callable[[], float] = time.time,
+                 eventmail=None) -> None:
         # 目标白名单（"channel:chat_id" 列表）；空 = 拒发一切主动消息
         self._targets = [str(t) for t in (targets or [])]
         self._cooldown = max(0, int(cooldown_seconds))
         self._db_path = db_path
         self._clock = clock
+        # eventmail 信箱（sched13-alert）：注入即启用 Alert 副通道
+        # （默认 None = 关闭）；实例由装配方构造（db 默认
+        # data/eventmail.db，main.build_agent 接线同 scheduler 三键，
+        # 见运维备注）
+        self._eventmail = eventmail
+        self._tick_count = 0
         self._store: ScheduleStore | None = None
         self._ctx: PluginContext | None = None
         self._task: asyncio.Task | None = None
@@ -325,6 +337,7 @@ class SchedulerPlugin(Plugin):
         """
         if self._terminated:
             return 0
+        self._tick_count += 1
         sent = 0
         for job in self.store.get_due(now):
             channel, chat_id = job["channel"], job["chat_id"]
@@ -374,6 +387,63 @@ class SchedulerPlugin(Plugin):
             self._last_push_at = now
             self.store.settle(job["id"], ok=True, now=now)
             sent += 1
+        # Alert 副通道（sched13-alert）：低频轮询 eventmail，豁免冷却
+        if (self._eventmail is not None
+                and self._tick_count % _ALERT_DRAIN_EVERY_TICKS == 0):
+            sent += await self.drain_alerts(now)
+        return sent
+
+    # ── Alert 副通道（night13 sched13-alert） ────────────────────
+
+    def _alert_text(self, alert: dict, expired: bool = False) -> str:
+        try:
+            payload = json.loads(alert.get("payload_json") or "null")
+        except (TypeError, ValueError):
+            payload = alert.get("payload_json")
+        if isinstance(payload, str):
+            detail = payload
+        else:
+            detail = json.dumps(payload, ensure_ascii=False)
+        if expired:
+            return (f"[Isla 告警] {alert['source_id']}/{alert['event_id']} "
+                    f"已超时未处理（deadline {alert['expires_at']}），"
+                    f"已按过期归档。详情：{detail}")
+        return f"[Isla 告警] {alert['source_id']}/{alert['event_id']} {detail}"
+
+    async def _publish_to_targets(self, text: str) -> int:
+        """逐白名单目标投递（"channel:chat_id" 解析失败的目标跳过并
+        记日志——坏目标不阻断其余目标）。"""
+        sent = 0
+        for target in self._targets:
+            channel, _, chat_id = str(target).partition(":")
+            if not channel or not chat_id:
+                logger.warning("[scheduler] 白名单目标格式非法（须 "
+                               "\"channel:chat_id\"）: %s", target)
+                continue
+            await self._ctx.bus.publish_outbound(OutboundMessage(
+                channel=channel, role="assistant", chat_id=chat_id,
+                text=text))
+            sent += 1
+        return sent
+
+    async def drain_alerts(self, now: float) -> int:
+        """Alert 即时投递副通道：due 告警 → 投白名单目标（**豁免全局
+        冷却——告警优先**）→ deliver_alert(settlement_ref=投递日志)；
+        expired 告警 → expire 并投一条过期通知。同 event_id 幂等
+        （due/expired 只出 pending，投前状态即查——源重试不重复投）。
+        白名单空 → 留 pending 待配置（不丢不弃）。返回投递条数。"""
+        if self._eventmail is None or self._terminated or not self._targets:
+            return 0
+        sent = 0
+        for alert in self._eventmail.expired_alerts(now):
+            self._eventmail.expire_alert(alert["event_id"], now=now)
+            sent += await self._publish_to_targets(
+                self._alert_text(alert, expired=True))
+        for alert in self._eventmail.due_alerts(now):
+            sent += await self._publish_to_targets(self._alert_text(alert))
+            self._eventmail.deliver_alert(
+                alert["event_id"],
+                settlement_ref=f"bus@{_iso(now)}", now=now)
         return sent
 
     # ── 常驻循环 ─────────────────────────────────────────────────

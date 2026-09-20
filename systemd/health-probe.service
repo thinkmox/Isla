@@ -1,0 +1,18 @@
+# Isla 服务器健康探针（night13 sched13-alert）：磁盘/isla-qqbot/备份
+# 三检查，异常经 eventmail 信箱报 Alert。逻辑见
+# automation/health_probe.sh 头注释。
+#
+# 安装（服务器上执行；单元文件入库）：
+#   sudo cp /opt/isla/systemd/health-probe.service /opt/isla/systemd/health-probe.timer /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now health-probe.timer
+# 手动触发一次：sudo systemctl start health-probe.service
+# 查看状态：systemctl list-timers health-probe.timer
+# 停用：sudo systemctl disable --now health-probe.timer
+
+[Unit]
+Description=Isla health probe (disk / isla-qqbot / backup -> eventmail alert)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env bash /opt/isla/automation/health_probe.sh

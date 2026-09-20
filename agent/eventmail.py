@@ -289,14 +289,23 @@ class EventMailStore:
         return self._settle_alert(event_id, "skipped", {"reason": reason},
                                   now=now, to_status="skipped")
 
+    # due/expired 查询带出信封 source 与 payload（投递文本构造用；
+    # 增列对既有按键取用方向后兼容）
+    _ALERT_SELECT = (
+        "SELECT a.event_id, a.mail_id, a.status, a.not_before,"
+        " a.expires_at, e.source_id AS source_id,"
+        " e.payload_json AS payload_json"
+        " FROM alert_projection a JOIN mail_envelopes e"
+        " ON e.mail_id = a.mail_id"
+    )
+
     def due_alerts(self, now: float | None = None) -> list[dict]:
         """待投递告警：pending 且 not_before<=now（NULL 视为立即到期），
         且未超 deadline——超期者归 expired_alerts 走过期路径（两查询
         不相交，投递与过期不会双重处理）。"""
         now_iso = _iso(now)
         rows = self._conn.execute(
-            "SELECT a.event_id, a.mail_id, a.status, a.not_before,"
-            " a.expires_at FROM alert_projection a"
+            self._ALERT_SELECT +
             " WHERE a.status = 'pending'"
             " AND (a.not_before IS NULL OR a.not_before <= ?)"
             " AND (a.expires_at IS NULL OR a.expires_at >= ?)"
@@ -307,10 +316,10 @@ class EventMailStore:
         """超期未处理告警：pending 且 expires_at < now（ deadline 已过）。"""
         now_iso = _iso(now)
         rows = self._conn.execute(
-            "SELECT event_id, mail_id, status, not_before, expires_at"
-            " FROM alert_projection WHERE status = 'pending'"
-            " AND expires_at IS NOT NULL AND expires_at < ?"
-            " ORDER BY event_id", (now_iso,)).fetchall()
+            self._ALERT_SELECT +
+            " WHERE a.status = 'pending'"
+            " AND a.expires_at IS NOT NULL AND a.expires_at < ?"
+            " ORDER BY a.event_id", (now_iso,)).fetchall()
         return [dict(r) for r in rows]
 
     # ── Context（当前事实，新替旧 supersede） ────────────────────

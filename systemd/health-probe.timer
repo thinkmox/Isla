@@ -1,0 +1,12 @@
+# Isla 服务器健康探针定时器（night13 sched13-alert）：每 15 分钟。
+# 安装命令见 health-probe.service 头注释。
+
+[Unit]
+Description=Isla health probe timer (every 15 min)
+
+[Timer]
+OnCalendar=*:0/15
+Persistent=true
+
+[Install]
+WantedBy=timers.target
