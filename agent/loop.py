@@ -143,6 +143,7 @@ class AgentLoop:
         # → alarm（本步 compaction+memory+consolidation 在册）。
         self._plugins = PluginRegistry()
         self._memory_plugin = None
+        self._plugin_ctx = None  # 惰性初始化构造的 PluginContext（start_all 复用）
         self._idle_memory_breaker = MemoryBreaker()  # 无 memory 插件时兜底
         if compaction is not None:
             self.register_plugin(CompactionPlugin(compaction))
@@ -158,6 +159,9 @@ class AgentLoop:
     async def run(self) -> None:
         self._running = True
         self._ensure_plugins_initialized()
+        # 契约 v1.1（night13）：run() 启动后按注册序恰一次 start——插件
+        # 常驻 asyncio 任务的宿主；handle_message 直调路径不触发。
+        await self._plugins.start_all(self._plugin_ctx)
         logger.info("AgentLoop 启动")
         while self._running:
             try:
@@ -209,13 +213,15 @@ class AgentLoop:
 
     def _ensure_plugins_initialized(self) -> None:
         """惰性初始化（首条消息处理前 / run() 启动前各守卫一次）：恰好
-        一次执行 initialize 与工具/prompt 块贡献登记。"""
+        一次执行 initialize 与工具/prompt 块贡献登记。PluginContext
+        构造一处完成并保存（night13 start_all 复用同一 ctx）。"""
         if self._plugins.initialized:
             return
-        self._plugins.initialize_all(PluginContext(
+        self._plugin_ctx = PluginContext(
             bus=self.bus, provider=self.provider,
             model=self.model, max_tokens=self.max_tokens,
-        ))
+        )
+        self._plugins.initialize_all(self._plugin_ctx)
         for plugin in self._plugins.plugins:
             for tool in plugin.contribute_tools():
                 self.tools.register(tool)

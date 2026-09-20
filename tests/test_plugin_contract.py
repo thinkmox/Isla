@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from types import SimpleNamespace
 
 from agent.loop import AgentLoop
@@ -554,3 +555,135 @@ def test_plugin_context_frozen():
         raised = True
     assert raised  # 只读引用
     assert isinstance(PluginBase, type)
+
+
+# ── 契约 v1.1（night13 sched13-contract）：异步生命周期钩子 start ──
+
+class StartPlugin(Plugin):
+    """start 记录器：可选在 start 中抛异常。"""
+
+    def __init__(self, name: str, log: list, explode: bool = False) -> None:
+        self._name = name
+        self.log = log
+        self._explode = explode
+        self.start_count = 0
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    async def start(self, ctx: PluginContext) -> None:
+        self.start_count += 1
+        self.log.append(("start", self._name))
+        if self._explode:
+            raise RuntimeError(f"{self._name} start 爆炸")
+
+    async def after_turn(self, turn: TurnHandle) -> None:
+        self.log.append(("after_turn", self._name))
+
+
+def test_start_called_once_in_registration_order():
+    async def flow():
+        log: list = []
+        bus = MessageBus()
+        loop = AgentLoop(bus=bus, provider=ScriptedProvider(),
+                         tools=ToolRegistry())
+        pa, pb = StartPlugin("a", log), StartPlugin("b", log)
+        loop.register_plugin(pa)
+        loop.register_plugin(pb)
+        loop._ensure_plugins_initialized()
+        # 恰好一次：重复调用 start_all no-op；按注册序
+        await loop._plugins.start_all(loop._plugin_ctx)
+        await loop._plugins.start_all(loop._plugin_ctx)
+        loop.stop()
+        bus.stop()
+        return log, pa, pb
+
+    log, pa, pb = asyncio.run(flow())
+    assert log == [("start", "a"), ("start", "b")]
+    assert pa.start_count == 1 and pb.start_count == 1
+
+
+def test_start_exception_isolated_others_still_start():
+    async def flow():
+        log: list = []
+        bus = MessageBus()
+        loop = AgentLoop(bus=bus, provider=ScriptedProvider(),
+                         tools=ToolRegistry())
+        boom = StartPlugin("boom", log, explode=True)
+        nxt = StartPlugin("next", log)
+        loop.register_plugin(boom)
+        loop.register_plugin(nxt)
+        loop._ensure_plugins_initialized()
+        # start 抛异常不阻断其余插件 start（统一错误隔离政策）
+        await loop._plugins.start_all(loop._plugin_ctx)
+        loop.stop()
+        bus.stop()
+        return log, boom, nxt
+
+    log, boom, nxt = asyncio.run(flow())
+    assert ("start", "next") in log
+    assert nxt.start_count == 1
+    assert boom.start_count == 1
+
+
+def test_run_triggers_start_once_direct_path_does_not():
+    """run() 启动后按注册序恰一次 start；handle_message 直调路径不经
+    start（无 bus 场景行为与 v1 逐字节一致）。"""
+    async def flow():
+        log: list = []
+        bus = MessageBus()
+        provider = ScriptedProvider()
+        loop = AgentLoop(bus=bus, provider=provider, tools=ToolRegistry())
+        plugin = StartPlugin("s", log)
+        loop.register_plugin(plugin)
+
+        # 直调路径：不触发 start，回合行为与 v1 一致
+        reply = await loop.handle_message(_inbound("第一条"))
+        assert reply.text == "好的"
+        assert ("start", "s") not in log  # start 未被调用（after_turn 正常分发）
+        assert provider.calls == [[{"role": "user", "content": "第一条"}]]
+
+        # run() 路径：start 恰好一次（此前直调未计数）
+        await bus.publish_inbound(_inbound("第二条"))
+        runner = asyncio.create_task(loop.run())
+        pump = asyncio.create_task(bus.dispatch_outbound())
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+            if log.count(("start", "s")) >= 1 and ("after_turn", "s") in log:
+                break
+        loop.stop()
+        bus.stop()
+        await asyncio.gather(runner, pump, return_exceptions=True)
+        return log, plugin
+
+    log, plugin = asyncio.run(flow())
+    assert log.count(("start", "s")) == 1  # 整个生命周期恰一次
+    assert ("after_turn", "s") in log  # run() 消费照常
+
+
+def test_start_default_noop_v1_plugins_untouched():
+    """既有插件（不实现 start）经 start_all 零异常零行为变化；
+    start 为普通异步方法、不在抽象集合——name 已实现即可实例化。"""
+
+    class V1Plugin(Plugin):
+        name = "v1_only"
+
+    async def flow():
+        bus = MessageBus()
+        loop = AgentLoop(bus=bus, provider=ScriptedProvider(),
+                         tools=ToolRegistry())
+        loop.register_plugin(V1Plugin())
+        loop._ensure_plugins_initialized()
+        await loop._plugins.start_all(loop._plugin_ctx)  # 空默认不抛
+        reply = await loop.handle_message(_inbound("第一条"))
+        loop.stop()
+        bus.stop()
+        return reply
+
+    reply = asyncio.run(flow())
+    assert reply.text == "好的"
+    import inspect
+    assert not inspect.iscoroutinefunction(Plugin.terminate)  # terminate 仍同步
+    assert inspect.iscoroutinefunction(Plugin.start)  # start 为 async

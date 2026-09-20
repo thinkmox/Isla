@@ -25,6 +25,7 @@ class PluginRegistry:
     def __init__(self) -> None:
         self._plugins: list[Plugin] = []
         self._initialized = False
+        self._started = False
         self._terminated = False
 
     @property
@@ -65,6 +66,22 @@ class PluginRegistry:
             except Exception as e:
                 logger.warning(
                     f"插件 {plugin.name} terminate 异常: {e}", exc_info=True)
+
+    async def start_all(self, ctx: PluginContext) -> None:
+        """全部插件 start（v1.1，night13）：run() 启动后按注册序恰一次
+        调用——插件在此创建常驻 asyncio 任务。一次性幂等（重复调用
+        no-op）；单插件异常按统一错误隔离政策：warning 带插件名、
+        继续其余。handle_message 直调路径不经本方法。"""
+        if self._started:
+            return
+        self._started = True
+        for plugin in self._plugins:
+            try:
+                await plugin.start(ctx)
+            except Exception as e:
+                logger.warning(
+                    f"插件 {plugin.name} start 失败（跳过，其余照常）: {e}",
+                    exc_info=True)
 
     # ── 钩子分发（统一错误隔离） ──────────────────────────────────
 

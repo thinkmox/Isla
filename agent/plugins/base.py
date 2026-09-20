@@ -1,11 +1,13 @@
-"""插件契约（night12 plug12-contract）：核心=指挥器、功能=插件。
+"""插件契约（night12 plug12-contract 立项；night13 sched13-contract 升 v1.1）：核心=指挥器、功能=插件。
 
-契约即 ABI：钩子签名自内置四件消费者（compaction/memory/consolidation/
-alarm）使用起冻结于 NOTES/plugin-assumptions.md，变更须新 night 立项。
-普通插件钩子对 history 只读；唯一特权钩子 transform_history 仅限声明
-rewrites_history=True 的插件（内置件中仅 compaction）。任何插件不得
-绕过 night11 历史终闸——终闸（_sanitize_history）在 _chat_with_fallback
-入口，先于一切插件产物生效，保持核心不动。
+契约即 ABI：钩子签名自内置四件消费者（compaction/memory/
+consolidation/alarm）使用起冻结于 NOTES/plugin-assumptions.md，变更须新 night 立项
+并升 API 版本记录（v1.1 即本次：仅新增异步生命周期钩子 start，其余
+钩子集合不动）。普通插件钩子对 history 只读；唯一特权钩子
+transform_history 仅限声明 rewrites_history=True 的插件（内置件中仅
+compaction）。任何插件不得绕过 night11 历史终闸——终闸
+（_sanitize_history）在 _chat_with_fallback 入口，先于一切插件产物
+生效，保持核心不动。
 """
 from __future__ import annotations
 
@@ -79,6 +81,13 @@ class Plugin(ABC):
 
     def terminate(self) -> None:
         """loop.stop() 逆序调用一次。"""
+
+    async def start(self, ctx: PluginContext) -> None:
+        """常驻任务启动钩子（v1.1，night13）：AgentLoop.run() 启动后
+        按注册序恰一次调用——插件在此创建自己的常驻 asyncio 任务
+        （如 scheduler 的 timer 循环）；任务取消由插件在 terminate()
+        （同步、幂等）自行 task.cancel()。handle_message 直调路径
+        不触发 start（无 bus 场景零改动）。"""
 
     # ── 回合钩子（async；history 只读，transform_history 见特权声明） ──
 
