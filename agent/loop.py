@@ -477,6 +477,11 @@ class AgentLoop:
             chat_kwargs["on_delta"] = on_delta
         accumulated = ""
         broke = False
+        # 工具环路熔断（night15 loopguard）：回合内私有计数，键=
+        # (tool_name, 规范化参数 json)；同键第 3 次调用不再执行，直接
+        # 以 role=tool 错误串返回。跨回合不累计（局部变量，回合结束即
+        # 弃），programmatic 回合同样生效；不改变 max_iterations 语义。
+        tool_call_counts: dict = {}
         for _ in range(self.max_iterations):
             if self._interrupt_hit(session_key):
                 broke = True
@@ -519,6 +524,21 @@ class AgentLoop:
                 # 每个工具结果独立一条 role=tool 消息
                 for tc in response.tool_calls:
                     logger.info(f"调用工具: {tc.name}  参数: {tc.arguments}")
+                    sig_key = (tc.name, json.dumps(tc.arguments, sort_keys=True))
+                    seen = tool_call_counts.get(sig_key, 0) + 1
+                    tool_call_counts[sig_key] = seen
+                    if seen >= 3:
+                        # 熔断：不执行，错误串照常占一次工具结果回合
+                        history.append({
+                            "role": "tool", "tool_call_id": tc.id,
+                            "content": (
+                                f"tool_loop_guard: 同参数重复调用已熔断"
+                                f"（{tc.name} 第 {seen} 次）"
+                            ),
+                        })
+                        if self._interrupt_hit(session_key):
+                            return accumulated + INTERRUPT_MARK
+                        continue
                     result = await self.tools.execute(tc.name, tc.arguments)
                     history.append({"role": "tool", "tool_call_id": tc.id, "content": result})
                     if self._interrupt_hit(session_key):
