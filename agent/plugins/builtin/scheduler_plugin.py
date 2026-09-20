@@ -28,12 +28,27 @@ from agent.outbound import OutboundMessage
 from agent.plugins.base import Plugin, PluginContext
 from agent.scheduler import ScheduleStore
 from agent.tools.base import Tool
+from bus.events import InboundMessage
 
 logger = logging.getLogger(__name__)
 
 # 循环兜底 tick 上限：即使没有近期到期任务也至少每秒推进一轮（wait
 # 可被打断、时钟可被测试注入，短兜底保证响应性）
 _TICK_CAP_S = 1.0
+
+# 防套娃围栏（night13 sched13-soft，确定性不靠模型自觉）：调度器注入
+# 的 programmatic 回合在 _run_agent_loop 组装工具 schema 时剔除本集合
+# ——soft 播报回合不可能再调度任务/推送消息（自我套娃），push 同剔
+# （播报内容只许来自模型本身 + 记忆，不许夹带工具行为）。
+_SOFT_DISABLED_TOOLS = {
+    "push_message", "schedule", "list_schedules", "cancel_schedule",
+}
+
+# soft 档注入模板：programmatic 回合的固定 user 内容（payload 为主题）
+_SOFT_TEMPLATE = (
+    "【定时播报任务】请基于你的记忆与当前时间，就主题「{payload}」生成"
+    "一段要主动发给用户的内容。不要调用任何工具。"
+)
 
 
 def _iso(epoch: float) -> str:
@@ -312,14 +327,6 @@ class SchedulerPlugin(Plugin):
             return 0
         sent = 0
         for job in self.store.get_due(now):
-            if job["mode"] == "soft":
-                # soft 档由 sched13-soft 接线；当前版本占位防御：结算
-                # skipped 防止反复到期刷日志（本轮无创建 soft 的路径）
-                logger.warning(
-                    "[scheduler] soft 任务 %s 到期但 soft 档未接线，跳过",
-                    job["name"])
-                self.store.settle(job["id"], ok=False, now=now)
-                continue
             channel, chat_id = job["channel"], job["chat_id"]
             if not self._target_allowed(channel, chat_id):
                 logger.warning(
@@ -337,6 +344,21 @@ class SchedulerPlugin(Plugin):
                 logger.info(
                     "[scheduler] 任务 %s 命中全局冷却，延后到 %.0f", job["name"],
                     deferred_to)
+                continue
+            if job["mode"] == "soft":
+                # soft 档（night13 sched13-soft）：programmatic 注入走
+                # 完整 _process 管线（记忆召回/compaction/consolidation
+                # 全在场，照常进记忆——陪伴定位，区别于 suppress 的
+                # 理由见 NOTES/proactive-assumptions）；回复经正常出站
+                # 送达目标会话。注入即结算（回合由 loop 原子消费）。
+                await self._ctx.bus.publish_inbound(InboundMessage(
+                    channel=channel, sender="scheduler", chat_id=chat_id,
+                    content=_SOFT_TEMPLATE.format(payload=job["payload"]),
+                    metadata={"programmatic": True, "job_id": job["id"]},
+                ))
+                self._last_push_at = now  # soft 播报同计入全局冷却
+                self.store.settle(job["id"], ok=True, now=now)
+                sent += 1
                 continue
             try:
                 await self._ctx.bus.publish_outbound(OutboundMessage(

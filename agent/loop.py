@@ -21,6 +21,7 @@ from agent.plugins.builtin.memory_plugin import (
     MemoryPlugin,
 )
 from agent.plugins.loader import PluginRegistry
+from agent.plugins.builtin.scheduler_plugin import _SOFT_DISABLED_TOOLS
 from agent.prompting import PromptAssembler
 from agent.provider import LLMProvider
 from agent.session_store import SessionStore
@@ -300,8 +301,12 @@ class AgentLoop:
                 await self.bus.publish_delta(msg.channel, delta)
             on_delta = sink
 
+        # night13 sched13-soft：调度器注入的 programmatic 回合——防套娃
+        # 剔除工具 schema，回复定向目标会话
+        programmatic = bool((msg.metadata or {}).get("programmatic"))
         reply = await self._run_agent_loop(
             history, ctx=ctx, on_delta=on_delta, session_key=msg.session_key,
+            programmatic=programmatic,
         )
         self._pad_seqs(msg.session_key, history)
         stored = self._log_event(msg.channel, "assistant", reply, delivery_status="delivered")
@@ -316,10 +321,13 @@ class AgentLoop:
         # 记忆 commit 与 Markdown 整理（每 K 个完成回合触发）已分别迁
         # MemoryPlugin.after_turn / ConsolidationPlugin.after_turn（night12）。
 
+        # programmatic 回合（night13 sched13-soft）：回复显式定向回调度
+        # 任务的目标会话；普通回合 chat_id=None 保持现状路由（零回归）。
         return OutboundMessage(
             channel=msg.channel, role="assistant", text=reply,
             seq=stored.seq if stored is not None else None,
             delivery_status="delivered",
+            chat_id=msg.chat_id if programmatic else None,
         )
 
     def _lru_touch(self, session_key: str) -> None:
@@ -376,20 +384,24 @@ class AgentLoop:
             return False
         return self.interrupt.consume(session_key)
 
-    async def _chat_with_fallback(self, history: list[dict], system, chat_kwargs: dict):
+    async def _chat_with_fallback(self, history: list[dict], system,
+                                  chat_kwargs: dict, tools=None):
         """provider 调用 + fallback（night11 r11-empty-retry-fallback）。
 
         主模型调用失败（provider 瞬态重试耗尽后的异常）且配置了
         fallback_model 时，以 fallback 模型重调一次；再失败才上抛原始
         异常链（raise ... from）。未配置 fallback 时异常照旧上抛。
-        """
+        tools=None 时用注册表全量 schema；programmatic 回合传过滤后
+        的子集（night13 防套娃围栏），主/备两次调用同集。"""
         # 发送前终闸（night11 r11-history-hygiene）：每次 provider 调用
         # 前就地清洗历史——无论脏消息从哪条路径进来，出口前必然合法
         _sanitize_history(history)
+        if tools is None:
+            tools = self.tools.get_schemas()
         try:
             return await self.provider.chat(
                 messages=history,
-                tools=self.tools.get_schemas(),
+                tools=tools,
                 model=self.model,
                 max_tokens=self.max_tokens,
                 system=system,
@@ -405,7 +417,7 @@ class AgentLoop:
             try:
                 return await fallback_provider.chat(
                     messages=history,
-                    tools=self.tools.get_schemas(),
+                    tools=tools,
                     model=fallback_model,
                     max_tokens=self.max_tokens,
                     system=system,
@@ -435,6 +447,7 @@ class AgentLoop:
         ctx: dict | None = None,
         on_delta=None,
         session_key: str | None = None,
+        programmatic: bool = False,
     ) -> str:
         """迭代调用 LLM，直到无工具调用或达到上限。
 
@@ -442,10 +455,21 @@ class AgentLoop:
         后检查 consume(session_key)——命中则立即跳出，返回已累积正文
         （可为空）拼「（已中断）」；记忆 commit/落库由 _process 照常
         记录 partial。
+
+        night13 sched13-soft 防套娃围栏：programmatic 回合（调度器注入
+        的 soft 播报）确定性剔除 _SOFT_DISABLED_TOOLS 工具 schema——
+        不靠模型自觉，调度回合不可能再调度/推送，杜绝自我套娃。
         """
         ctx = ctx or {}
         # system prompt 由组装块按 priority 渲染；未装配块时退回 provider 默认
         system = self.prompts.render_system(ctx) if self.prompts is not None else None
+        # 工具 schema：普通回合全量；programmatic 回合确定性剔除被剔名单
+        tool_schemas = self.tools.get_schemas()
+        if programmatic:
+            tool_schemas = [
+                s for s in tool_schemas
+                if s["function"]["name"] not in _SOFT_DISABLED_TOOLS
+            ]
         # 关键约束：仅当 provider 声明流式能力时才传 on_delta kwarg——
         # 非流式 provider（含既有全部 FakeProvider）不收到新参数，零改动
         chat_kwargs: dict = {}
@@ -457,7 +481,8 @@ class AgentLoop:
             if self._interrupt_hit(session_key):
                 broke = True
                 break
-            response = await self._chat_with_fallback(history, system, chat_kwargs)
+            response = await self._chat_with_fallback(
+                history, system, chat_kwargs, tools=tool_schemas)
             if (
                 not response.tool_calls
                 and not _nonempty_content(response.content)
@@ -471,7 +496,7 @@ class AgentLoop:
                     "role": "user", "content": _EMPTY_REPLY_REPAIR_PROMPT,
                 })
                 response = await self._chat_with_fallback(
-                    history, system, chat_kwargs)
+                    history, system, chat_kwargs, tools=tool_schemas)
 
             if response.tool_calls:
                 # assistant 消息（含 tool_calls 字段）
