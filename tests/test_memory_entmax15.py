@@ -95,17 +95,30 @@ def test_entmax15_sparsity_kicks_in_on_disparity():
 
 
 class PairEmbedder:
-    """确定性 embedder：偶数 turn ↔ e0，奇数 turn ↔ e1（正交）。"""
+    """确定性 embedder：甲→e0、乙→e1、丙→e2、其余（含 assistant 文本
+    "好的"）→e3（正交单位向量）。
 
-    DIM = 2
+    语料用相异关键词且与 assistant 向量正交：重复 cue（同向量复现）
+    在 surprise 新颖度门下 write_gain=0 不写印迹（night17 语义），
+    链式时间边断言需要新颖 cue。
+    """
+
+    DIM = 4
 
     def embed(self, text: str) -> tuple[float, ...]:
         return self.embed_batch([text])[0]
 
     def embed_batch(self, texts: list[str]) -> list[tuple[float, ...]]:
-        return [
-            (1.0, 0.0) if "甲" in t else (0.0, 1.0) for t in texts
-        ]
+        def one(t: str) -> tuple[float, ...]:
+            if "甲" in t:
+                return (1.0, 0.0, 0.0, 0.0)
+            if "乙" in t:
+                return (0.0, 1.0, 0.0, 0.0)
+            if "丙" in t:
+                return (0.0, 0.0, 1.0, 0.0)
+            return (0.0, 0.0, 0.0, 1.0)
+
+        return [one(t) for t in texts]
 
 
 def _make_engine(tmp_path: Path, name: str = "memory.db") -> MemoryEngine:
@@ -117,7 +130,7 @@ def test_three_commits_chained_temporal_edges(tmp_path):
     engine = _make_engine(tmp_path)
     engine.commit_turn("cli", "甲一", "好的", started_at=T0)
     engine.commit_turn("cli", "乙二", "好的", started_at=T1)
-    engine.commit_turn("cli", "甲三", "好的", started_at=T2)
+    engine.commit_turn("cli", "丙三", "好的", started_at=T2)
 
     forwards = [
         edge for edge in engine._edges.values()

@@ -47,7 +47,8 @@ from .store import MemoryStore
 # 非首 turn 由 _continuation_belief 在线估计；与原版无 cue 回退
 # SeedEvidence((),{},0.5,0.5,1.0) 的 0.5 同语义）
 CONTINUATION_ACTIVITY = 0.5
-# 新颖度先验：Isla 无 surprise 估计，写增益恒 1.0
+# 新颖度回退值（night17 起 SURPRISE_GAIN 退役为首 turn 回退值：非首
+# turn 由 _query_surprise 在线估计；与原版"无可用通道返回 1.0"一致）
 SURPRISE_GAIN = 1.0
 # 注入预算：context block 超长截断（照搬 MemoryConfig.inject_max_chars）
 INJECT_MAX_CHARS = 12_000
@@ -235,9 +236,10 @@ class MemoryEngine:
         if len(vectors) != 2:
             raise RuntimeError("embedding 返回数量与输入不一致")
 
-        # continuation（night17 dense-only 移植）：在写当前 turn 前计算
-        # （只读已提交状态）；首 turn 回退 0.5，非首 turn 用公式值
+        # continuation/surprise（night17 dense-only 移植）：在写当前
+        # turn 前计算（只读已提交状态）；首 turn 回退 0.5 / 1.0
         continuation = self._continuation_belief(turns, gap, vectors[0])
+        write_gain = self._query_surprise(turns, vectors[0])
 
         node_id = previous.node_id + 1 if previous is not None else 0
         committed_at = datetime.now().astimezone().isoformat()
@@ -286,11 +288,11 @@ class MemoryEngine:
             integrated,
             observed,
             continuation=continuation if previous is not None else 0.0,
-            write_gain=SURPRISE_GAIN,
+            write_gain=write_gain,
         )
 
         # 5. 时间边学习后：事件印迹 hub（成员边共适应 + 新 hub 写入）
-        self._learn_episodic_hub(node_id, observed)
+        self._learn_episodic_hub(node_id, observed, write_gain=write_gain)
         # 6. 批量落盘本轮全部边级更新（单事务；opt9-memory-batch）
         self.store.update_edges(self._pending_edge_updates)
         self._pending_edge_updates.clear()
@@ -357,6 +359,32 @@ class MemoryEngine:
         odds = math.log(time_prior / (1.0 - time_prior)) + log_evidence
         return _sigmoid(odds)
 
+    def _query_surprise(
+        self, turns: list[Turn], cue_dense: tuple[float, ...]
+    ) -> float:
+        """query_surprise dense-only 移植（night17，features.py L88-122）。
+
+        dense_prediction=min(1,max(0,max(dense_scores)))（背景分布与
+        continuation 同源），residual=1−dense_prediction；单通道
+        RMS=残差本身（BM25 残差项无，残余偏离记
+        docs/memory.md #11）。无历史/无 dense → 1.0
+        （原版"无可用通道返回 1.0"一致）。语义：cue 被旧记忆完全预测
+        （residual=0）时写增益归零，原版 write_gain<=0 守卫随之不写
+        新印迹（离线正交语料不触发）。只读已提交状态。
+        """
+
+        background = _dense_scores(turns, cue_dense)
+        if not turns or not any(
+            turn.user_dense is not None for turn in turns
+        ):
+            return SURPRISE_GAIN
+        prediction = min(1.0, max(0.0, max(background)))
+        residuals = [1.0 - prediction]
+        return math.sqrt(
+            math.fsum(value * value for value in residuals)
+            / len(residuals)
+        )
+
     def _integrated(
         self, activity: dict[int, float]
     ) -> tuple[tuple[int, float], ...]:
@@ -387,6 +415,8 @@ class MemoryEngine:
 
         past = tuple((node, w) for node, w in integrated if node != event)
         total = math.fsum(weight for _, weight in past)
+        # write_gain<=0：cue 被旧记忆完全预测（surprise 残差 0），原版
+        # 语义下不写新时间印迹
         if total == 0.0 or write_gain <= 0.0 or continuation <= 0.0:
             return 0.0
         written = 0.0
@@ -799,10 +829,18 @@ class MemoryEngine:
     # ── 情景印迹 hub（照搬 graph.py 的 _create_hub/_adapt_exposed_hubs/
     #    _event_activity；支持集 night17 起用同一 entmax15 投影）──────────
 
-    def _learn_episodic_hub(self, event: int, observed: set[int]) -> int | None:
+    def _learn_episodic_hub(
+        self,
+        event: int,
+        observed: set[int],
+        *,
+        write_gain: float,
+    ) -> int | None:
         """时间边学习后：构造事件活动场 → 成员边共适应 → 支持集≥2 建 hub。
 
         读路径零突变：本方法只在 commit 内运行，学习不发生在检索路径。
+        write_gain<=0（cue 被旧记忆完全预测）时只共适应不建新 hub
+        （原版 learn() 的 write_gain=evidence.surprise 语义）。
         """
 
         activity = self._event_activity(event)
@@ -817,7 +855,7 @@ class MemoryEngine:
             activity,
             observed,
             threshold=self._modification_threshold(activity),
-            write_gain=SURPRISE_GAIN,
+            write_gain=write_gain,
         )
 
     def _event_activity(self, event: int) -> dict[int, float]:
@@ -949,6 +987,8 @@ class MemoryEngine:
         """为当前事件写一个印迹 hub 与成员 membership 边（初始权重按
         整合权重×write_gain 尺度后预算归一，对齐原版 _create_hub）。"""
 
+        # write_gain<=0：cue 被旧记忆完全预测（surprise 残差 0），原版
+        # 语义下不写新事件印迹 hub
         if len(support) < 2 or write_gain <= 0.0:
             return None
         raw = [(node, weight * write_gain) for node, weight in support]

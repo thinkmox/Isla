@@ -16,7 +16,16 @@ T3 = "2026-09-18T11:00:00+08:00"
 
 
 class FakeEmbedder:
-    def __init__(self, dim: int = 4) -> None:
+    """确定性单位向量：向量随文本内容变化（同文同向量、异文异向量）。
+
+    night17 sanction：原实现按文本长度造向量且未归一——全部单字文本
+    同向量且模长 >1（点积 >1 被 surprise 钳到 prediction=1），新颖度
+    门下 write_gain=0 不写印迹，hub 用例失锚；改按 FNV-1a 内容哈希取
+    正交单位基向量以守住 embedder 契约（engine._dense_seeds："L2 下
+    即余弦"），断言零改动。
+    """
+
+    def __init__(self, dim: int = 64) -> None:
         self.dim = dim
         self.calls = 0
 
@@ -25,11 +34,15 @@ class FakeEmbedder:
 
     def embed_batch(self, texts: list[str]) -> list[tuple[float, ...]]:
         self.calls += 1
-        return [
-            tuple(float(len(t) + i + 1) / math.sqrt(4 * self.dim)
-                  for i in range(self.dim))
-            for t in texts
-        ]
+        return [self._one(t) for t in texts]
+
+    def _one(self, t: str) -> tuple[float, ...]:
+        fingerprint = 2166136261
+        for ch in t:
+            fingerprint = ((fingerprint ^ ord(ch)) * 16777619) & 0xFFFFFFFF
+        vec = [0.0] * self.dim
+        vec[fingerprint % self.dim] = 1.0
+        return tuple(vec)
 
 
 def _make_engine(tmp_path, name: str = "memory.db"):

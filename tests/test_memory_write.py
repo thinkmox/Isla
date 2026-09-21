@@ -5,7 +5,6 @@ import math
 
 import pytest
 
-from agent.memory.embedder import l2_normalize
 from agent.memory.engine import MemoryEngine
 from agent.memory.model import (
     MEMBERSHIP,
@@ -22,9 +21,16 @@ T2 = "2026-09-18T10:20:00+08:00"  # +15min
 
 
 class FakeEmbedder:
-    """确定性单位向量：向量随文本长度变化，记录每次批量调用。"""
+    """确定性单位向量：向量随文本内容变化（同文同向量、异文异向量）。
 
-    def __init__(self, dim: int = 4) -> None:
+    night17 sanction：原实现按文本长度造向量——异文同向量在 surprise
+    新颖度门下等价"完全重复 cue"（write_gain=0 不写印迹），budget/
+    stimulation 用例随之失锚；改按 FNV-1a 内容哈希取正交单位基向量
+    以守住 embedder 契约（engine._dense_seeds："L2 下即余弦"），断言
+    零改动。
+    """
+
+    def __init__(self, dim: int = 64) -> None:
         self.dim = dim
         self.calls: list[list[str]] = []
 
@@ -33,10 +39,15 @@ class FakeEmbedder:
 
     def embed_batch(self, texts: list[str]) -> list[tuple[float, ...]]:
         self.calls.append(list(texts))
-        return [
-            l2_normalize(tuple(float(len(t) + i + 1) for i in range(self.dim)))
-            for t in texts
-        ]
+        return [self._one(t) for t in texts]
+
+    def _one(self, t: str) -> tuple[float, ...]:
+        fingerprint = 2166136261
+        for ch in t:
+            fingerprint = ((fingerprint ^ ord(ch)) * 16777619) & 0xFFFFFFFF
+        vec = [0.0] * self.dim
+        vec[fingerprint % self.dim] = 1.0
+        return tuple(vec)
 
 
 def _make_engine(tmp_path, config: MemoryConfig | None = None):
