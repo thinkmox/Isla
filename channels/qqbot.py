@@ -36,11 +36,6 @@ INTENTS = 1 << 25  # 官方 GROUP_AND_C2C_EVENT
 _LIVE_STREAM_MIN_CHARS = 120
 _LIVE_STREAM_MIN_INTERVAL_S = 1.5
 _LIVE_MAX_FAILURES = 3
-# 思考预览（night15 补丁，owner 2026-09-21 指示开启）：预览帧展示思考
-# 尾部片段的截断上限与标记——思考不进 state.buffer，终帧/正式消息
-# 仍是干净正文（只展示不沉淀）
-_LIVE_THINK_PREFIX = "💭 思考中…\n\n"
-_LIVE_THINK_MAX_CHARS = 600
 
 Connect = Callable[[str], Awaitable[Any]]  # async (url) -> ws
 
@@ -60,10 +55,6 @@ class _LiveStreamState:
     next_at: float = 0.0
     failures: int = 0
     disabled: bool = False
-    # 思考预览（night15 补丁）：思考片段单独累积（不进 buffer，终帧
-    # 仍是干净正文）；content_started 标记正文阶段切换（节流计数重置）
-    think_buffer: str = ""
-    content_started: bool = False
 
 
 class QQBotChannel:
@@ -226,11 +217,16 @@ class QQBotChannel:
     async def _send_live_frame(self, state: _LiveStreamState, text: str,
                                is_final: bool) -> bool:
         """发送一帧 stream_messages；失败计数熔断（≥3 或不可重试即
-        disabled），成功则串接 stream_msg_id 并推进 index。"""
+        disabled），成功则串接 stream_msg_id 并推进 index。
+
+        msg_seq 每帧递增（2026-09-21 修 40054005 消息被去重）：官方
+        去重键为 msg_id+msg_seq 组合，长回合整流复用同一 seq 时终帧
+        会被判重；官方口径"每次请求使用不同的 msgseq 值"，流式串接
+        由 stream_msg_id 承担、msg_seq 只做去重。"""
         try:
             result = await self.api.send_stream_message(
-                state.openid, text, state.msg_seq, state.msg_id, state.index,
-                is_final, stream_msg_id=state.stream_msg_id or None,
+                state.openid, text, self._next_msg_seq(), state.msg_id,
+                state.index, is_final, stream_msg_id=state.stream_msg_id or None,
             )
         except Exception as e:
             state.failures += 1
@@ -252,15 +248,14 @@ class QQBotChannel:
     async def _on_delta(self, delta) -> None:
         """bus delta 订阅回调：累积 buffer，节流后发 preview 帧。
 
-        night15 补丁（owner 2026-09-21 指示开启）：thinking 帧不再跳过
-        ——预览帧以「💭 思考中…」标记展示思考尾部片段（截断上限
-        _LIVE_THINK_MAX_CHARS）；正文首片到达时切换阶段（节流从头计）。
-        终帧 is_final=True 始终为干净正文全文（思考不进正式消息）。
+        thinking 帧跳过（night15-cot）：QQ 流式消息为只追加协议（官方
+        错误码 40007「已下发内容前缀不可修改」），思考片段与前缀切换
+        不可共存于单条流式消息（2026-09-21 实测 40113003）——思考展示
+        走 web（kind=thinking 帧），QQ 正式消息只含干净正文。
         """
         if getattr(delta, "channel", None) != CHANNEL:
             return
-        kind = getattr(delta, "kind", "content")
-        if kind not in ("content", "thinking"):
+        if getattr(delta, "kind", "content") == "thinking":
             return
         if not self._stream_preview or self._response_ready.is_set():
             return  # 回合外的迟到 delta 忽略
@@ -286,29 +281,16 @@ class QQBotChannel:
                 openid=openid, msg_id=msg_id, msg_seq=self._next_msg_seq(),
             )
             self._live = state
-        if kind == "thinking":
-            state.think_buffer += delta.text
-            display = (
-                _LIVE_THINK_PREFIX
-                + state.think_buffer[-_LIVE_THINK_MAX_CHARS:]
-            )
-        else:
-            if not state.content_started:
-                # 思考阶段 → 正文阶段：节流计数重置（display 长度基准
-                # 从思考尾片换成正文 buffer，旧 last_len 不可比）
-                state.content_started = True
-                state.last_len = 0
-            state.buffer += delta.text
-            display = state.buffer
+        state.buffer += delta.text
         now = asyncio.get_running_loop().time()
         if (
             now < state.next_at
-            or len(display) - state.last_len < _LIVE_STREAM_MIN_CHARS
+            or len(state.buffer) - state.last_len < _LIVE_STREAM_MIN_CHARS
         ):
             return
         state.next_at = now + _LIVE_STREAM_MIN_INTERVAL_S
-        state.last_len = len(display)
-        await self._send_live_frame(state, display, is_final=False)
+        state.last_len = len(state.buffer)
+        await self._send_live_frame(state, state.buffer, is_final=False)
 
     async def _send_plain(self, msg: OutboundMessage,
                           target: str | None = None) -> None:
