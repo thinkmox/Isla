@@ -46,6 +46,12 @@ class LLMResponse:
     # 思考全文（night15-cot）：流式 delta.reasoning_content 累积，可
     # None；只观测不沉淀（不进 SessionStore/记忆/consolidation）
     thinking: str | None = None
+    # night16-usage：结束原因（choices[0].finish_reason，最后非空者
+    # 胜，截断=length）与 token 用量三键 dict（prompt_tokens/
+    # completion_tokens/total_tokens，include_usage 终帧）；假流无
+    # usage 属性时两者保持 None（零回归）
+    finish_reason: str | None = None
+    usage: dict | None = None
 
 
 class LLMProvider:
@@ -92,14 +98,19 @@ class LLMProvider:
         kwargs: dict = dict(model=model, max_tokens=max_tokens, messages=full_messages)
         if tools:
             kwargs["tools"] = tools  # 已是 OpenAI function calling 格式，直接传
+        # night16-usage：usage 恒请求（标准 OpenAI stream_options 参数，
+        # 流末回一个 choices 为空的 usage 分片）。恒附加而非可选项：
+        # 成本与异常可见属常驻可观测面，不留 config 开关。
+        extra_body: dict = {"stream_options": {"include_usage": True}}
         if thinking_enabled:
-            # 请求侧思考开关透传（night15-cot）：只附加这一个键值——
-            # qwen3 类需要显式开启；deepseek-reasoner 恒思考，多传无害。
-            # 必须经 extra_body：openai SDK 的 create() 签名不接受未知
-            # kwarg，直接传 enable_thinking 会在客户端 TypeError
-            # （2026-09-21 服务器实测）；extra_body 是 SDK 官方的非标
-            # 参数通道，服务端 JSON 语义不变
-            kwargs["extra_body"] = {"enable_thinking": True}
+            # 请求侧思考开关透传（night15-cot）：qwen3 类需要显式开
+            # 启；deepseek-reasoner 恒思考，多传无害。必须经 extra_body：
+            # openai SDK 的 create() 签名不接受未知 kwarg，直接传
+            # enable_thinking 会在客户端 TypeError（2026-09-21 服务器
+            # 实测）；extra_body 是 SDK 官方的非标参数通道，服务端
+            # JSON 语义不变
+            extra_body["enable_thinking"] = True
+        kwargs["extra_body"] = extra_body
 
         # 请求建立阶段的瞬态重试（night11 r11-provider-retry）：重试边界
         # 止于请求建立——拿到流对象后消费中途的异常不在重试范围（流已在
@@ -122,8 +133,32 @@ class LLMProvider:
         content_parts: list[str] = []
         thinking_parts: list[str] = []  # reasoning_content 累积（night15-cot）
         pending: dict[int, dict] = {}  # tool_call index → {id, name, arguments}
+        usage: dict | None = None  # night16-usage：include_usage 终帧
+        finish_reason: str | None = None
 
         async for chunk in stream:
+            # night16-usage：usage 分片的 chunk.choices 为空——必须在
+            # `if not chunk.choices: continue` 之前取 chunk.usage（最后
+            # 一份非 None 者胜）；getattr 容错（假流 chunk 无该属性）。
+            chunk_usage = getattr(chunk, "usage", None)
+            if chunk_usage is not None:
+                if isinstance(chunk_usage, dict):
+                    usage = {
+                        "prompt_tokens": chunk_usage.get("prompt_tokens"),
+                        "completion_tokens": chunk_usage.get("completion_tokens"),
+                        "total_tokens": chunk_usage.get("total_tokens"),
+                    }
+                else:
+                    usage = {
+                        "prompt_tokens": getattr(chunk_usage, "prompt_tokens", None),
+                        "completion_tokens": getattr(chunk_usage, "completion_tokens", None),
+                        "total_tokens": getattr(chunk_usage, "total_tokens", None),
+                    }
+            if chunk.choices:
+                # finish_reason：最后非空者胜（正常=stop，截断=length）
+                fr = getattr(chunk.choices[0], "finish_reason", None)
+                if fr:
+                    finish_reason = fr
             if not chunk.choices:
                 continue
             delta = chunk.choices[0].delta
@@ -163,8 +198,20 @@ class LLMProvider:
             arguments = json.loads(slot["arguments"] or "{}")
             tool_calls.append(ToolCall(id=slot["id"], name=slot["name"], arguments=arguments))
 
+        # night16-usage：usage 采集覆盖全部调用方（主对话/compaction/
+        # consolidation 都经 provider.chat）——一行 INFO 即统一可观测面
+        if usage is not None:
+            logger.info(
+                "llm usage: model=%s finish=%s prompt=%s completion=%s total=%s",
+                model, finish_reason,
+                usage.get("prompt_tokens"), usage.get("completion_tokens"),
+                usage.get("total_tokens"),
+            )
+
         return LLMResponse(
             content="".join(content_parts) or None,
             tool_calls=tool_calls,
             thinking="".join(thinking_parts) or None,
+            finish_reason=finish_reason,
+            usage=usage,
         )
