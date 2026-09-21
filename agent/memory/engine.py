@@ -10,8 +10,9 @@
 - 出边权重按预算归一：前向 recurrent_budget，反向 reverse_temporal_ratio×recurrent_budget。
 
 Isla 简化（转记 docs/memory.md）：
-- support 集以 activity^activation_power 的 top-8 截断 + 和归一替代 entmax15
-  自适应支持集；
+- support 集对齐原版 entmax15 自适应稀疏投影（night17 移植，stdlib
+  二分实现，_integrated/_support_set 同源；activity^activation_power
+  ×log1p(活跃数) 后投影）；
 - 事件活动场 = 当前节点 1.0 + 邻居按 effective_weight 峰值归一 max 融合
   （时间边学习后构造）；时间边写路径另用上一 turn 延续先验 0.5；
 - 无扩散/召回（e2-recall-inject 引入）；
@@ -46,9 +47,6 @@ from .store import MemoryStore
 CONTINUATION_ACTIVITY = 0.5
 # 新颖度先验：Isla 无 surprise 估计，写增益恒 1.0
 SURPRISE_GAIN = 1.0
-# 支持集截断：原版用 entmax15 自适应支持集，Isla 简化为 top-8 截断
-# （偏离项，须转记 docs/memory.md）
-SUPPORT_LIMIT = 8
 # 注入预算：context block 超长截断（照搬 MemoryConfig.inject_max_chars）
 INJECT_MAX_CHARS = 12_000
 # 外部种子持久化键（metadata 表，JSON）
@@ -58,6 +56,44 @@ EXTERNAL_SEED_STATE_KEY = "external_seed_state"
 def _parse_time(value: str) -> datetime:
     text = value[:-1] + "+00:00" if value.endswith("Z") else value
     return datetime.fromisoformat(text)
+
+
+def _entmax15(values: list[float]) -> tuple[tuple[int, float], ...]:
+    """照搬 graph.py _entmax15（纯 stdlib 改写）：投影到自适应稀疏单纯形。
+
+    α=1.5、exponent=1/(α−1)=2.0；固定 80 次二分求阈值（无容差循环，
+    确定性）；终值 max(0.5·(x−upper),0)**2 后和归一；支持集 = 严格 >0
+    的项（含 ~1e-32 量级数值残差，与原实现一致，不是 bug）。空/全零
+    输入返回 ()（Isla 防御；原版 numpy 输入下全零会得到均匀分布，
+    Isla 写路径不投影空场，偏离记录 docs/memory.md #6）。
+    """
+
+    if not values or all(value == 0.0 for value in values):
+        return ()
+    alpha = 1.5
+    exponent = 1.0 / (alpha - 1.0)
+    lower = min(values) - exponent
+    upper = max(values)
+    for _ in range(80):
+        threshold = (lower + upper) / 2.0
+        total = math.fsum(
+            max((alpha - 1.0) * (value - threshold), 0.0) ** exponent
+            for value in values
+        )
+        if total > 1.0:
+            lower = threshold
+        else:
+            upper = threshold
+    projected = [
+        max((alpha - 1.0) * (value - upper), 0.0) ** exponent
+        for value in values
+    ]
+    total = math.fsum(projected)
+    return tuple(
+        (index, value / total)
+        for index, value in enumerate(projected)
+        if value > 0.0
+    )
 
 
 class MemoryEngine:
@@ -221,17 +257,19 @@ class MemoryEngine:
     def _integrated(
         self, activity: dict[int, float]
     ) -> tuple[tuple[int, float], ...]:
-        """活动场幂化后和归一（Isla 以此替代 entmax15 自适应支持集）。"""
+        """活动场幂化 ×log1p(活跃数) 后 entmax15 投影（night17 对齐原版
+        _integrated_members：自适应稀疏支持集，替代幂化+和归一）。"""
 
-        powered = [
+        ordered = [
             (node, value ** self.config.activation_power)
             for node, value in sorted(activity.items())
             if value > 0.0
         ]
-        total = math.fsum(weight for _, weight in powered)
-        if total <= 0.0:
+        if not ordered:
             return ()
-        return tuple((node, weight / total) for node, weight in powered)
+        scale = math.log1p(len(ordered))
+        projected = _entmax15([weight * scale for _, weight in ordered])
+        return tuple((ordered[index][0], weight) for index, weight in projected)
 
     def _update_temporal(
         self,
@@ -656,7 +694,7 @@ class MemoryEngine:
         return inhibited
 
     # ── 情景印迹 hub（照搬 graph.py 的 _create_hub/_adapt_exposed_hubs/
-    #    _event_activity，支持集以 top-8 截断替代 entmax15）──────────
+    #    _event_activity；支持集 night17 起用同一 entmax15 投影）──────────
 
     def _learn_episodic_hub(self, event: int, observed: set[int]) -> int | None:
         """时间边学习后：构造事件活动场 → 成员边共适应 → 支持集≥2 建 hub。
@@ -711,24 +749,10 @@ class MemoryEngine:
     def _support_set(
         self, activity: dict[int, float]
     ) -> tuple[tuple[int, float], ...]:
-        """activity^activation_power 降序取 top-8，和归一为支持集权重。
+        """hub 支持集 = 同一 entmax15 整合投影（与 _integrated 同源，
+        对齐原版 learn() 的单一整合结构）。"""
 
-        偏离记录：原版 _integrated_members 用 entmax15 自适应稀疏支持集，
-        Isla 以 top-8 截断 + 线性和归一替代（早晨转记假设清单）。
-        """
-
-        powered = sorted(
-            (
-                (node, value ** self.config.activation_power)
-                for node, value in activity.items()
-                if value > 0.0
-            ),
-            key=lambda item: (-item[1], item[0]),
-        )[:SUPPORT_LIMIT]
-        total = math.fsum(weight for _, weight in powered)
-        if total <= 0.0:
-            return ()
-        return tuple((node, weight / total) for node, weight in powered)
+        return self._integrated(activity)
 
     @staticmethod
     def _modification_threshold(activity: dict[int, float]) -> float:
@@ -820,20 +844,11 @@ class MemoryEngine:
         write_gain: float,
     ) -> int | None:
         """为当前事件写一个印迹 hub 与成员 membership 边（初始权重按
-        成员 entmax 前权重×write_gain×log1p(成员数) 尺度后预算归一）。"""
+        整合权重×write_gain 尺度后预算归一，对齐原版 _create_hub）。"""
 
         if len(support) < 2 or write_gain <= 0.0:
             return None
-        multiplicity = math.log1p(len(support))
-        raw = [
-            (
-                node,
-                (activity[node] ** self.config.activation_power)
-                * multiplicity
-                * write_gain,
-            )
-            for node, _ in support
-        ]
+        raw = [(node, weight * write_gain) for node, weight in support]
         total = math.fsum(weight for _, weight in raw)
         scale = min(1.0, self.config.recurrent_budget / total)
         hub_node = self.store.turn_count() + event
