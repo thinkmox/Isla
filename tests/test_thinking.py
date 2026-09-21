@@ -141,7 +141,9 @@ def test_provider_no_reasoning_thinking_none():
 
 
 def test_provider_thinking_enabled_request_passthrough():
-    """thinking_enabled=True 请求附加 enable_thinking=True；False 不附加。"""
+    """thinking_enabled=True 请求经 extra_body 附加 enable_thinking=True；
+    False 不附加。（直接传 kwarg 会被 openai SDK 的 create() 签名拒绝
+    ——2026-09-21 服务器实测 TypeError，故走 extra_body 通道。）"""
     provider, cap = _provider_with_stream([_delta(content="好")])
 
     async def flow(enabled):
@@ -152,8 +154,9 @@ def test_provider_thinking_enabled_request_passthrough():
 
     asyncio.run(flow(True))
     asyncio.run(flow(False))
-    assert cap.kwargs[0].get("enable_thinking") is True
-    assert "enable_thinking" not in cap.kwargs[1]
+    assert cap.kwargs[0].get("extra_body") == {"enable_thinking": True}
+    assert "enable_thinking" not in cap.kwargs[0]
+    assert "extra_body" not in cap.kwargs[1]
 
 
 # ── bus 层 ────────────────────────────────────────────────────────

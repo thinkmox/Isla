@@ -94,8 +94,12 @@ class LLMProvider:
             kwargs["tools"] = tools  # 已是 OpenAI function calling 格式，直接传
         if thinking_enabled:
             # 请求侧思考开关透传（night15-cot）：只附加这一个键值——
-            # qwen3 类需要显式开启；deepseek-reasoner 恒思考，多传无害
-            kwargs["enable_thinking"] = True
+            # qwen3 类需要显式开启；deepseek-reasoner 恒思考，多传无害。
+            # 必须经 extra_body：openai SDK 的 create() 签名不接受未知
+            # kwarg，直接传 enable_thinking 会在客户端 TypeError
+            # （2026-09-21 服务器实测）；extra_body 是 SDK 官方的非标
+            # 参数通道，服务端 JSON 语义不变
+            kwargs["extra_body"] = {"enable_thinking": True}
 
         # 请求建立阶段的瞬态重试（night11 r11-provider-retry）：重试边界
         # 止于请求建立——拿到流对象后消费中途的异常不在重试范围（流已在
