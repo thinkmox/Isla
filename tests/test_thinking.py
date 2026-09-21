@@ -316,8 +316,8 @@ class _FakeApi:
         return {}
 
 
-def test_qqbot_skips_thinking_frames():
-    """qqbot preview：thinking 帧直接跳过（不进 buffer 不发帧）。"""
+def test_qqbot_out_of_turn_thinking_ignored():
+    """回合外（无被动窗口）：thinking 帧不产生 preview 状态与帧。"""
 
     async def flow():
         bus = MessageBus()
@@ -325,8 +325,6 @@ def test_qqbot_skips_thinking_frames():
         channel = QQBotChannel(bus=bus, api=api, stream_preview=True)
         thinking = DeltaMessage(channel="qqbot", text="思考片段", kind="thinking")
         await channel._on_delta(thinking)
-        # 关态同帧（kind 缺省 content）在回合外迟到也被忽略——两次调用
-        # 均不产生任何 stream 帧
         late = DeltaMessage(channel="qqbot", text="正文片段")
         await channel._on_delta(late)
         return api.streams, channel._live
@@ -336,10 +334,11 @@ def test_qqbot_skips_thinking_frames():
     assert live is None
 
 
-def test_qqbot_stream_turn_excludes_thinking_text():
-    """开态整轮：preview 帧内容不含思考文本，终帧为纯正文全文。"""
+def test_qqbot_thinking_preview_then_clean_final():
+    """开态整轮（owner 2026-09-21 指示开启）：思考阶段预览帧带 💭 标
+    记与思考片段；终帧为纯正文全文（思考不进正式消息）。"""
     provider = _ProbeThinkProvider(
-        thinking=["这是思考", "不该出现"], content=["A" * 130, "B" * 5],
+        thinking=["需" * 130, "考" * 130], content=["A" * 130, "B" * 5],
         linger=0.3,
     )
 
@@ -369,11 +368,52 @@ def test_qqbot_stream_turn_excludes_thinking_text():
 
     api = asyncio.run(flow())
     assert api.streams, "应有 preview 帧"
-    for frame in api.streams:
-        assert "这是思考" not in frame["content"]
-        assert "不该出现" not in frame["content"]
-    assert api.streams[-1]["is_final"] is True
-    assert api.streams[-1]["content"] == "A" * 130 + "B" * 5  # 纯正文全文
+    final = api.streams[-1]
+    assert final["is_final"] is True
+    assert final["content"] == "A" * 130 + "B" * 5  # 终帧纯正文全文
+    # 思考阶段至少出现过一帧 💭 预览（260 字思考 > 120 字节流阈值）
+    think_frames = [f for f in api.streams[:-1] if f["content"].startswith("💭")]
+    assert think_frames, "思考阶段应有 💭 预览帧"
+    assert any("需" in f["content"] for f in think_frames)
+
+
+def test_qqbot_thinking_preview_truncated():
+    """思考超长：预览帧展示尾部截断（不超过 前缀+上限 的量级）。"""
+    provider = _ProbeThinkProvider(
+        thinking=["x" * 300, "y" * 300, "z" * 300], content=["A" * 130],
+        linger=0.3,
+    )
+
+    async def flow():
+        bus = MessageBus()
+        api = _FakeApi()
+        channel = QQBotChannel(bus=bus, api=api, stream_preview=True)
+        agent_loop = AgentLoop(bus=bus, provider=provider, tools=ToolRegistry(),
+                               show_thinking=True)
+        old_interval = qqbot_module._LIVE_STREAM_MIN_INTERVAL_S
+        qqbot_module._LIVE_STREAM_MIN_INTERVAL_S = 0.0
+        tasks = [
+            asyncio.create_task(agent_loop.run()),
+            asyncio.create_task(bus.dispatch_outbound()),
+            asyncio.create_task(bus.dispatch_deltas()),
+        ]
+        try:
+            await channel.handle_dispatch("C2C_MESSAGE_CREATE", {
+                "id": "MSG1", "author": {"user_openid": "O1"}, "content": "想",
+            })
+        finally:
+            qqbot_module._LIVE_STREAM_MIN_INTERVAL_S = old_interval
+            agent_loop.stop()
+            bus.stop()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        return api
+
+    api = asyncio.run(flow())
+    think_frames = [f for f in api.streams if f["content"].startswith("💭")]
+    assert think_frames
+    cap = len(qqbot_module._LIVE_THINK_PREFIX) + qqbot_module._LIVE_THINK_MAX_CHARS
+    for frame in think_frames:
+        assert len(frame["content"]) <= cap
 
 
 def test_web_delta_payload_has_kind(tmp_path):
