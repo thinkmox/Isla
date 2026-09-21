@@ -14,7 +14,8 @@ Isla 简化（转记 docs/memory.md）：
   二分实现，_integrated/_support_set 同源；activity^activation_power
   ×log1p(活跃数) 后投影）；
 - 事件活动场 = 当前节点 1.0 + 邻居按 effective_weight 峰值归一 max 融合
-  （时间边学习后构造）；时间边写路径另用上一 turn 延续先验 0.5；
+  （时间边学习后构造）；时间边写路径上一 turn 延续值由 continuation
+  belief 在线估计（night17 dense-only 移植，首 turn 回退 0.5）；
 - 无扩散/召回（e2-recall-inject 引入）；
 - 负间隔钳制为 0（常规设计 raise；Isla 单进程写路径选择钳制）；
 - 读路径零突变：全部学习只发生在 commit_turn 内。
@@ -42,8 +43,9 @@ from .model import (
 )
 from .store import MemoryStore
 
-# Isla 延续先验：上一 turn 在事件活动场中的固定活动值（常规设计由
-# context-dense 匹配计算 continuation ∈ (0,1)，Isla 固定取 0.5）
+# 首 turn 延续回退值（night17 起 CONTINUATION_ACTIVITY 退役为回退值：
+# 非首 turn 由 _continuation_belief 在线估计；与原版无 cue 回退
+# SeedEvidence((),{},0.5,0.5,1.0) 的 0.5 同语义）
 CONTINUATION_ACTIVITY = 0.5
 # 新颖度先验：Isla 无 surprise 估计，写增益恒 1.0
 SURPRISE_GAIN = 1.0
@@ -56,6 +58,72 @@ EXTERNAL_SEED_STATE_KEY = "external_seed_state"
 def _parse_time(value: str) -> datetime:
     text = value[:-1] + "+00:00" if value.endswith("Z") else value
     return datetime.fromisoformat(text)
+
+
+def _unit(vector: tuple[float, ...]) -> tuple[float, ...] | None:
+    """L2 归一；零向量返回 None（Isla 防御，对应原版 has_dense 检查）。"""
+
+    norm = math.sqrt(math.fsum(x * x for x in vector))
+    if norm == 0.0:
+        return None
+    return tuple(x / norm for x in vector)
+
+
+def _dense_scores(
+    turns: list[Turn], cue: tuple[float, ...]
+) -> list[float]:
+    """当前 cue 对全部历史 turn 的 user/assistant dense 最大点积分布
+    （照搬 features.py dense_scores 的单史映射，与 recall._dense_seeds
+    同源打分）。无向量的 turn 记 0.0（原版 mask 语义）。"""
+
+    scores: list[float] = []
+    for turn in turns:
+        available = [
+            _dot(cue, vector)
+            for vector in (turn.user_dense, turn.assistant_dense)
+            if vector is not None
+        ]
+        scores.append(max(available) if available else 0.0)
+    return scores
+
+
+def _time_prior(turns: list[Turn], gap: float | None) -> float:
+    """照搬 features.py time_prior：已提交间隔经验分布的平滑 CDF。
+
+    time_prior=(#{g≥gap}+0.5)/(n+1)，g=历史 inter_gap_seconds 序列
+    （首 turn 无间隔不计）；首 turn/无 gap/无历史间隔 → 0.5。
+    """
+
+    if gap is None:
+        return 0.5
+    observed = [
+        turn.inter_gap_seconds
+        for turn in turns
+        if turn.inter_gap_seconds is not None
+    ]
+    if not observed:
+        return 0.5
+    count = sum(1 for value in observed if value >= gap)
+    return (count + 0.5) / (len(observed) + 1.0)
+
+
+def _log_evidence(observed: float, background: list[float]) -> float:
+    """照搬 features.py _log_evidence：观测值超越历史分布的经验 p 值
+    经 (1−ln p)/2 变换为对数证据（自然对数）。"""
+
+    probability = (
+        sum(1 for value in background if value >= observed) + 1.0
+    ) / (len(background) + 1.0)
+    return math.log((1.0 - math.log(probability)) / 2.0)
+
+
+def _sigmoid(value: float) -> float:
+    """照搬 features.py _sigmoid（数值稳定形式）。"""
+
+    if value >= 0.0:
+        return 1.0 / (1.0 + math.exp(-value))
+    inverse = math.exp(value)
+    return inverse / (1.0 + inverse)
 
 
 def _entmax15(values: list[float]) -> tuple[tuple[int, float], ...]:
@@ -167,6 +235,10 @@ class MemoryEngine:
         if len(vectors) != 2:
             raise RuntimeError("embedding 返回数量与输入不一致")
 
+        # continuation（night17 dense-only 移植）：在写当前 turn 前计算
+        # （只读已提交状态）；首 turn 回退 0.5，非首 turn 用公式值
+        continuation = self._continuation_belief(turns, gap, vectors[0])
+
         node_id = previous.node_id + 1 if previous is not None else 0
         committed_at = datetime.now().astimezone().isoformat()
         turn = Turn(
@@ -183,10 +255,10 @@ class MemoryEngine:
         )
         self.store.upsert_turn(turn)
 
-        # 事件活动场：当前 1.0 + 上一 turn 延续先验 + 查询方种子融合
+        # 事件活动场：当前 1.0 + 上一 turn 延续（公式值）+ 查询方种子融合
         activity: dict[int, float] = {}
         if previous is not None:
-            activity[previous.node_id] = CONTINUATION_ACTIVITY
+            activity[previous.node_id] = continuation
         activity[node_id] = 1.0
         for seed_node, seed_value in (evidence or {}).items():
             if seed_value > 0.0:
@@ -213,7 +285,7 @@ class MemoryEngine:
             node_id,
             integrated,
             observed,
-            continuation=CONTINUATION_ACTIVITY if previous is not None else 0.0,
+            continuation=continuation if previous is not None else 0.0,
             write_gain=SURPRISE_GAIN,
         )
 
@@ -253,6 +325,37 @@ class MemoryEngine:
             EXTERNAL_SEED_STATE_KEY,
             json.dumps(sorted(self.last_external_seed_seconds.items())),
         )
+
+    def _continuation_belief(
+        self,
+        turns: list[Turn],
+        gap: float | None,
+        cue_dense: tuple[float, ...],
+    ) -> float:
+        """continuation_belief dense-only 移植（night17，features.py
+        L176-196）：time_prior（时间先验）+ dense 证据 → sigmoid。
+
+        Isla 单史映射：上下文成员 = 上一 turn 权重 1.0，context_dense
+        = unit(上一 turn user_dense)；BM25 证据项无（残余偏离记
+        docs/memory.md #11）。空历史回退 0.5（原版无 cue
+        回退同语义）。只读已提交状态（turns 不含当前 turn）。
+        """
+
+        if not turns:
+            return CONTINUATION_ACTIVITY
+        time_prior = _time_prior(turns, gap)
+        log_evidence = 0.0
+        background = _dense_scores(turns, cue_dense)
+        context_dense = (
+            _unit(turns[-1].user_dense)
+            if turns[-1].user_dense is not None
+            else None
+        )
+        if context_dense is not None and background:
+            observed = _dot(cue_dense, context_dense)
+            log_evidence = _log_evidence(observed, background)
+        odds = math.log(time_prior / (1.0 - time_prior)) + log_evidence
+        return _sigmoid(odds)
 
     def _integrated(
         self, activity: dict[int, float]
