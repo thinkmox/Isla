@@ -117,6 +117,14 @@ class MemoryPlugin(Plugin):
                     if hits
                     else None
                 ),
+                # night19-query-diffusion：pre-turn 召回的扩散回稳分布
+                # 进写路径（注入窗口内 hit.score 即 reserve 质量；召回
+                # 为空/缺省传 None=无扩散融合，既有容错面不变）
+                reserve=(
+                    {hit.node_id: hit.score for hit in hits if hit.score > 0.0}
+                    if hits
+                    else None
+                ),
             )
             self.breaker.record_success()
         except Exception as e:

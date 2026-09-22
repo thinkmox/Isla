@@ -195,7 +195,8 @@ def test_kwargs_memory_assembles_plugin_and_injects(tmp_path):
             self.commits: list[dict] = []
 
         def recall(self, text):
-            return [SimpleNamespace(node_id=1, seed=0.9, direct=True)]
+            # night19：hit 需带 score（reserve 接线读取注入窗口分数）
+            return [SimpleNamespace(node_id=1, seed=0.9, score=0.9, direct=True)]
 
         def context_block(self, hits):
             return "MEMBLOCK 直连快路径场景"

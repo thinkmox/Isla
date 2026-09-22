@@ -224,12 +224,19 @@ class MemoryEngine:
         assistant_text: str,
         started_at: str | None = None,
         evidence: dict[int, float] | None = None,
+        reserve: dict[int, float] | None = None,
     ) -> Turn:
         """提交一个回合：embed → turn 节点 → 时钟推进 → 时间边学习 → hub。
 
         evidence 为 pre-turn 召回的直接命中分（RetrievalTicket 语义的
         内存简化）：作为查询方外部种子驱动本轮学习与信用记账。
-        """
+        reserve 为 pre-turn 召回的扩散回稳分布（night19-query-diffusion，
+        原版 learn() 的 DiffusionResult.reserve 语义）：峰值归一后 max
+        融合进事件活动场与 hub 活动场（照搬 graph.py _event_activity
+        的 diffusion 段）；缺省 None 时与无 reserve 行为逐位一致
+        （零回归基线）。外部种子信用记账（evidence）语义不变；reserve
+        节点不进 observed 集（原版 observed = event ∪ seed 节点，
+        扩散到达节点走 recurrent 信用）。"""
 
         turns = self.store.load_turns()
         previous = turns[-1] if turns else None
@@ -275,6 +282,10 @@ class MemoryEngine:
                     activity.get(seed_node, 0.0), min(1.0, seed_value)
                 )
         observed = set(activity)
+        # 查询期扩散 reserve 融合（night19-query-diffusion，照搬原版
+        # _event_activity 的 diffusion 段：峰值归一后 max 融合；observed
+        # 不含 reserve-only 节点——信用走 recurrent 面）
+        self._fuse_reserve(activity, reserve)
 
         # 1. 按真实间隔推进塑性时钟
         self.clock.elapsed_seconds += gap or 0.0
@@ -299,7 +310,9 @@ class MemoryEngine:
         )
 
         # 5. 时间边学习后：事件印迹 hub（成员边共适应 + 新 hub 写入）
-        self._learn_episodic_hub(node_id, observed, write_gain=write_gain)
+        self._learn_episodic_hub(
+            node_id, observed, write_gain=write_gain, reserve=reserve
+        )
         # 6. 批量落盘本轮全部边级更新（单事务；opt9-memory-batch）
         self.store.update_edges(self._pending_edge_updates)
         self._pending_edge_updates.clear()
@@ -836,12 +849,34 @@ class MemoryEngine:
     # ── 情景印迹 hub（照搬 graph.py 的 _create_hub/_adapt_exposed_hubs/
     #    _event_activity；支持集 night17 起用同一 entmax15 投影）──────────
 
+    @staticmethod
+    def _fuse_reserve(
+        activity: dict[int, float],
+        reserve: dict[int, float] | None,
+    ) -> None:
+        """查询期扩散 reserve 融合（照搬 graph.py _event_activity 的
+        diffusion 段）：峰值归一后逐节点 max 融合，就地改写 activity。
+        空/None/全非正 reserve 为无操作（与无 reserve 逐位一致）。"""
+
+        if not reserve:
+            return
+        peak = max((value for value in reserve.values() if value > 0.0),
+                   default=0.0)
+        if peak <= 0.0:
+            return
+        for node, value in reserve.items():
+            if value > 0.0:
+                activity[node] = max(
+                    activity.get(node, 0.0), value / peak
+                )
+
     def _learn_episodic_hub(
         self,
         event: int,
         observed: set[int],
         *,
         write_gain: float,
+        reserve: dict[int, float] | None = None,
     ) -> int | None:
         """时间边学习后：构造事件活动场 → 成员边共适应 → 支持集≥2 建 hub。
 
@@ -850,7 +885,7 @@ class MemoryEngine:
         （原版 learn() 的 write_gain=evidence.surprise 语义）。
         """
 
-        activity = self._event_activity(event)
+        activity = self._event_activity(event, reserve=reserve)
         # 已暴露 hub 的成员边 Oja 共适应（先适应，再写新 hub）
         self._adapt_exposed_hubs(event, activity, observed)
         support = self._support_set(activity)
@@ -865,9 +900,15 @@ class MemoryEngine:
             write_gain=write_gain,
         )
 
-    def _event_activity(self, event: int) -> dict[int, float]:
+    def _event_activity(
+        self,
+        event: int,
+        reserve: dict[int, float] | None = None,
+    ) -> dict[int, float]:
         """当前事件活动场：当前节点 1.0，邻居按 effective_weight
-        （weight×retention）峰值归一后取 max 融合，再融合查询方种子。"""
+        （weight×retention）峰值归一后取 max 融合，再融合查询方种子与
+        查询期扩散 reserve（night19-query-diffusion；peak 归一 max 融
+        合照搬原版 diffusion 段，None 时与现行为逐位一致）。"""
 
         activity = {event: 1.0}
         masses: list[tuple[int, float]] = []
@@ -892,6 +933,7 @@ class MemoryEngine:
         for node, value in self.current_external.items():
             if value > 0.0:
                 activity[node] = max(activity.get(node, 0.0), min(1.0, value))
+        self._fuse_reserve(activity, reserve)
         return activity
 
     def _support_set(
