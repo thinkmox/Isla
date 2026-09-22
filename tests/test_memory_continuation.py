@@ -149,14 +149,17 @@ def test_high_similarity_beats_orthogonal(tmp_path):
 
 def test_temporal_forward_weight_equals_continuation(tmp_path):
     """端到端：单历史节点时前向边初始权重恰等于 continuation 公式值
-    （forward = continuation·write_gain·w/total，w==total）。两正交
-    turn：time_prior=0.5（无历史间隔）、背景全零 p=1 → sigmoid(−log2)
-    = 1/3（手算）。"""
+    （forward = continuation·write_gain·w/total，w==total）。night19
+    sanction：burst 上下文默认开启后 continuation 补 BM25 证据项
+    （时间先验 0.5、dense 证据 log(1/2)、BM25 证据 log(1/2) →
+    sigmoid(−2ln2) = 0.2，手算；night17 dense-only 值为 1/3，burst
+    关（burst_context_enabled=False）时回 1/3——见
+    tests/test_memory_burst_context.py）。"""
 
     engine = _make_engine(tmp_path)
     engine.commit_turn("cli", "甲一", "旁白", started_at=T0)
     engine.commit_turn("cli", "乙二", "旁白", started_at=T1)
-    expected = 1.0 / 3.0
+    expected = 0.2
     edge = next(
         edge
         for edge in engine._edges.values()

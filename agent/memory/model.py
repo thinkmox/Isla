@@ -35,7 +35,14 @@ class MemoryConfig:
     原版动力学）：0.0 关（种子 = dense 原始余弦，night18 行为逐位）；
     >0 开（种子 = tail_surprisal(dense) + sparse_weight·tail_surprisal
     (bm25)，原版 readout 双通道相加语义，sparse_weight 为 Isla 追加的
-    通道配比系数）。默认值使 v1 golden 全绿。"""
+    通道配比系数）。默认值使 v1 golden 全绿。
+
+    burst_context_enabled 为 night19 追加（continuation 上下文的 burst
+    成员加权融合 + BM25 双通道证据，非原版动力学）：False 关（单史映
+    射 context=unit(上一 turn user_dense) + dense-only 证据，night17/18
+    行为逐位）；True 开（burst 成员融合 build_context 语义 + 补
+    bm25_document_score 证据项，照原版 features L176-196）。默认值使
+    v1 golden 全绿。"""
 
     restart: float = 0.25
     tolerance: float = 1e-7
@@ -46,6 +53,7 @@ class MemoryConfig:
     forgetting_enabled: bool = True
     dynamics_rank_weight: float = 0.9
     sparse_weight: float = 1.0
+    burst_context_enabled: bool = True
     memory_db_path: str = MEMORY_DB_PATH
 
     def validate(self) -> None:

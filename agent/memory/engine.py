@@ -55,6 +55,11 @@ SURPRISE_GAIN = 1.0
 INJECT_MAX_CHARS = 12_000
 # 外部种子持久化键（metadata 表，JSON）
 EXTERNAL_SEED_STATE_KEY = "external_seed_state"
+# burst 边界阈值（night19-burst-context，Isla 规则）：相邻 turn 对的
+# dense-only continuation 低于此值即截断 burst 成员向前扩展
+# （原版 burst 推理含 context_dependence 全套，Isla 只取连续区间截断
+# ——完整推理留 night20 评估，偏离记 docs/memory.md #11）
+BURST_CONTINUATION_THRESHOLD = 0.5
 # hub 序号空间墙（night19-hub-id）：turn 节点 id 连续递增自 [0,1e6)，
 # hub 一律分配在 [1e6,∞) 且按 max(现有 hub)+1 单调续接——新分配的 hub
 # id 与存量/后续 turn id 结构性无撞（常规设计 turn_count+event + 增长时
@@ -132,6 +137,30 @@ def _sigmoid(value: float) -> float:
         return 1.0 / (1.0 + math.exp(-value))
     inverse = math.exp(value)
     return inverse / (1.0 + inverse)
+
+
+def _dense_only_continuation(
+    turns: list[Turn],
+    gap: float | None,
+    cue_dense: tuple[float, ...],
+) -> float:
+    """night17 dense-only continuation 公式（time_prior + dense 证据
+    → sigmoid）。burst 边界判定与 burst_context_enabled=False 分支共
+    用（单史映射 context=unit(上一 turn user_dense)，原文语义面）。"""
+
+    if not turns:
+        return CONTINUATION_ACTIVITY
+    prior = _time_prior(turns, gap)
+    evidence = 0.0
+    background = _dense_scores(turns, cue_dense)
+    last = turns[-1]
+    context = (
+        _unit(last.user_dense) if last.user_dense is not None else None
+    )
+    if context is not None and background:
+        observed = _dot(cue_dense, context)
+        evidence = _log_evidence(observed, background)
+    return _sigmoid(math.log(prior / (1.0 - prior)) + evidence)
 
 
 def _entmax15(values: list[float]) -> tuple[tuple[int, float], ...]:
@@ -250,9 +279,19 @@ class MemoryEngine:
         if len(vectors) != 2:
             raise RuntimeError("embedding 返回数量与输入不一致")
 
-        # continuation/surprise（night17 dense-only 移植）：在写当前
-        # turn 前计算（只读已提交状态）；首 turn 回退 0.5 / 1.0
-        continuation = self._continuation_belief(turns, gap, vectors[0])
+        # continuation/surprise（night17 移植）：在写当前 turn 前计算
+        # （只读已提交状态）；首 turn 回退 0.5 / 1.0。night19：burst
+        # 开（默认）时 continuation 携带查询词项（BM25 证据项）
+        continuation = self._continuation_belief(
+            turns,
+            gap,
+            vectors[0],
+            cue_terms=(
+                sparse.tokenize(user_text)
+                if self.config.burst_context_enabled
+                else None
+            ),
+        )
         write_gain = self._query_surprise(turns, vectors[0])
 
         node_id = previous.node_id + 1 if previous is not None else 0
@@ -353,31 +392,106 @@ class MemoryEngine:
         turns: list[Turn],
         gap: float | None,
         cue_dense: tuple[float, ...],
+        cue_terms: dict[str, int] | None = None,
     ) -> float:
-        """continuation_belief dense-only 移植（night17，features.py
-        L176-196）：time_prior（时间先验）+ dense 证据 → sigmoid。
+        """continuation_belief 移植（features.py L176-196）。
 
-        Isla 单史映射：上下文成员 = 上一 turn 权重 1.0，context_dense
-        = unit(上一 turn user_dense)；BM25 证据项无（残余偏离记
-        docs/memory.md #11）。空历史回退 0.5（原版无 cue
-        回退同语义）。只读已提交状态（turns 不含当前 turn）。
-        """
+        burst_context_enabled=False（关）：night17 dense-only 单史映射
+        原样——context=unit(上一 turn user_dense)，无 BM25 证据项
+        （与 night17/18 逐位一致）。True（开，默认）：上下文升级为
+        burst 成员加权融合（dense=unit(Σwᵢ·user_denseᵢ)、词项面
+        Σwᵢ·termsᵢ，照原版 build_context；边界与权重规则为 Isla 决
+        定，偏离记 docs/memory.md #11），log_evidence 在
+        dense 项外补 bm25_document_score(query_terms, context_terms)
+        项（照原版 L193，背景分布 = 全库 per-turn bm25_scores）。
+        空历史回退 0.5（原版无 cue 回退同语义）。只读已提交状态。"""
 
         if not turns:
             return CONTINUATION_ACTIVITY
+        if not self.config.burst_context_enabled:
+            return _dense_only_continuation(turns, gap, cue_dense)
         time_prior = _time_prior(turns, gap)
         log_evidence = 0.0
         background = _dense_scores(turns, cue_dense)
-        context_dense = (
-            _unit(turns[-1].user_dense)
-            if turns[-1].user_dense is not None
-            else None
-        )
+        context_dense, context_terms = self._burst_context(turns)
         if context_dense is not None and background:
             observed = _dot(cue_dense, context_dense)
             log_evidence = _log_evidence(observed, background)
+        if cue_terms and context_terms:
+            documents = [
+                sparse.turn_terms(turn.user_text, turn.assistant_text)
+                for turn in turns
+            ]
+            bm25_background = sparse.bm25_scores(documents, cue_terms)
+            observed = sparse.bm25_document_score(
+                documents, cue_terms, context_terms
+            )
+            log_evidence += _log_evidence(observed, bm25_background)
         odds = math.log(time_prior / (1.0 - time_prior)) + log_evidence
         return _sigmoid(odds)
+
+    def _burst_members(self, turns: list[Turn]) -> list[int]:
+        """burst 成员边界（Isla 规则，偏离记 #11）：自末 turn 起向前
+        连续扩展；相邻 turn 对（i 对 i-1）的 dense-only continuation
+        （时间先验 + dense 证据，原 night17 公式）低于
+        BURST_CONTINUATION_THRESHOLD 即截断。确定性、只读已提交状态、
+        与查询 cue 无关（上下文侧边界）。"""
+
+        if not turns:
+            return []
+        members = [len(turns) - 1]
+        index = len(turns) - 1
+        while index > 0:
+            if (
+                turns[index].user_dense is None
+                or turns[index - 1].user_dense is None
+            ):
+                break  # 无 dense 面不可判延续——保守截断
+            belief = _dense_only_continuation(
+                turns[:index],
+                turns[index].inter_gap_seconds,
+                turns[index].user_dense,
+            )
+            if belief < BURST_CONTINUATION_THRESHOLD:
+                break
+            members.append(index - 1)
+            index -= 1
+        return members
+
+    def _burst_context(
+        self, turns: list[Turn]
+    ) -> tuple[tuple[float, ...] | None, dict[str, float]]:
+        """burst 成员加权融合上下文（照搬 features.build_context 语义）：
+        成员等权（wᵢ=1/k 后 Σ=1 归一）、dense=unit(Σwᵢ·user_denseᵢ)、
+        词项面=Σwᵢ·normalized_termsᵢ。无成员/无 dense 回退 (None, {})。
+        """
+
+        members = self._burst_members(turns)
+        if not members:
+            return None, {}
+        weight = 1.0 / float(len(members))
+        dense: list[float] = []
+        has_dense = False
+        lexical: dict[str, float] = {}
+        for member in sorted(members):
+            turn = turns[member]
+            if turn.user_dense is not None:
+                if not has_dense:
+                    dense = [weight * x for x in turn.user_dense]
+                    has_dense = True
+                else:
+                    dense = [
+                        acc + weight * x
+                        for acc, x in zip(dense, turn.user_dense)
+                    ]
+            for term, value in sparse.normalize_terms(
+                sparse.turn_terms(turn.user_text, turn.assistant_text)
+            ).items():
+                lexical[term] = lexical.get(term, 0.0) + weight * value
+        context_terms = {
+            term: value for term, value in lexical.items() if value > 0.0
+        }
+        return (_unit(tuple(dense)) if has_dense else None), context_terms
 
     def _query_surprise(
         self, turns: list[Turn], cue_dense: tuple[float, ...]

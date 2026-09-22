@@ -90,6 +90,44 @@ def bm25_scores(
     return scores
 
 
+def normalize_terms(terms: dict[str, int] | dict[str, float]) -> dict[str, float]:
+    """词频归一 Σ=1（照搬 features._normalize_pairs 语义；全零返回空）。
+    burst 上下文的 per-turn 词项面与查询面共用。"""
+
+    return _normalize_pairs(dict(terms))
+
+
+def bm25_document_score(
+    documents: list[dict[str, int]],
+    query_terms: dict[str, float] | dict[str, int],
+    document_terms: dict[str, float],
+) -> float:
+    """context_terms 作为一份文档对 query_terms 的 BM25 分（照搬
+    features.bm25_document_score L197-220：idf 用全库 df、饱和长度用
+    context 文档总长；common 词项按字典序累加保确定性）。"""
+
+    total_docs = len(documents)
+    normalized = _normalize_pairs(dict(query_terms))
+    if not normalized or total_docs == 0:
+        return 0.0
+    lengths = [math.fsum(float(v) for v in doc.values()) for doc in documents]
+    average_length = math.fsum(lengths) / total_docs
+    length = math.fsum(float(value) for value in document_terms.values())
+    parts: list[float] = []
+    for term in sorted(normalized.keys() & set(document_terms)):
+        df = sum(1 for doc in documents if term in doc)
+        if df == 0:
+            continue
+        idf = math.log1p((total_docs - df + 0.5) / (df + 0.5))
+        tf = float(document_terms[term])
+        saturation = (
+            tf * 2.2
+            / (tf + 1.2 * (0.25 + 0.75 * length / average_length))
+        )
+        parts.append(normalized[term] * idf * saturation)
+    return math.fsum(parts)
+
+
 def tail_surprisal(scores: list[float]) -> list[float]:
     """排名对比面（照搬 features._tail_surprisal）：每元素
     −ln(#严格更大/N)；空/全零输入返回全零。"""
