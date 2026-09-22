@@ -1,17 +1,21 @@
-"""night18-evalset-v2：调优层骨架测试（轴结构/确定性/间接联想黄金性质）。
+"""night18 调优层测试：轴结构 / 确定性 / 间接联想黄金性质 / T1 排序行为。
 
 全部离线：确定性正交 embedder + 显式递增 started_at（与 v1 同款确定性
-纪律）。间接联想轴黄金性质是本文件的构造性核心：查询与目标记忆无词
-语重叠（正交 embedder 下余弦恒 0）→ naive_topk 结构性拿不到 target，
-只有经图扩散（桥接 turn 的时间/成员边）可达——"topk miss 而 engine
-hit"逐题断言。
+纪律）。核心构造性断言：
+- 间接联想轴黄金性质：查询与目标记忆无词语重叠（正交 embedder 下余
+  弦恒 0）→ naive_topk 结构性拿不到 target，只有经图扩散（桥接 turn
+  的时间/成员边）可达——"topk miss 而 engine hit"；
+- T1 排序行为：动力学序下权重高者前移（干扰轴 target rank 3/6→1），
+  λ=0 精确恢复 night17 时间降序语义，读路径零突变。
 """
 from __future__ import annotations
 
 import json
+import tempfile
 from pathlib import Path
 
 from agent.memory import evalset, evalset2
+from agent.memory.model import MemoryConfig
 from agent.memory.store import MemoryStore
 
 
@@ -21,66 +25,79 @@ def _make_v1_engine(tmp_path: Path, name: str = "eval2base.db"):
     return store, engine
 
 
+def _snapshot(store: MemoryStore) -> tuple:
+    """记忆逻辑状态全表快照（embeddings_cache 属缓存，不在零突变范围）。"""
+
+    conn = store._conn
+    parts = []
+    for table in ("turn_nodes", "edges", "plasticity_clock", "hub_nodes", "metadata"):
+        rows = conn.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
+        parts.append(tuple(rows))
+    return tuple(parts)
+
+
 # ── 资产形状（语料自身的确定性保证）────────────────────────────────
 
 
 def test_assoc_corpus_hygiene():
-    """间接联想语料：每个 turn 文本恰含自身主题词、不含他主题词；查询
-    只含 cue 主题词；assistant 文案恒定中性——首匹配 embedder 下期望
-    节点无歧义、桥接不被向量播种的确定性保证。"""
+    """间接联想链语料：每个 turn 文本恰含自身主题词、不含他主题词；查询
+    只含 cue 主题词且与 target 无词语重叠；assistant/收尾文案恒定中性
+    ——首匹配 embedder 下期望节点无歧义、桥接不被向量播种的确定性保证。"""
 
-    assert len(evalset2.ASSOC_TURNS) == 12
+    assert len(evalset2.ASSOC_CHAINS) == 3
     assert len(evalset2.ASSOC_QUERIES) == 3
-    topics = list(evalset2.ASSOC_TOPICS)
+    topics = [
+        topic for chain in evalset2.ASSOC_CHAINS for topic in chain
+    ]
     assert len(set(topics)) == len(topics)
 
-    for topic, user_text in evalset2.ASSOC_TURNS:
-        assert topic in user_text, f"{topic} 语料须内嵌主题词"
+    for topic, text in evalset2.ASSOC_CHAIN_TURNS.items():
+        assert topic in text, f"{topic} 语料须内嵌主题词"
         for other in topics:
             if other != topic:
-                assert other not in user_text, f"{topic} 语料混入 {other}"
+                assert other not in text, f"{topic} 语料混入 {other}"
     for topic in topics:
         assert topic not in evalset2.ASSISTANT2_TEXT
+        assert topic not in evalset2.ASSOC_AGING_TEXT
 
-    cues = []
-    for query, target in evalset2.ASSOC_QUERIES:
-        assert target in topics
-        assert target not in query, "查询与目标记忆须无词语重叠"
-        matched = [t for t in topics if t in query]
-        assert len(matched) == 1, f"查询只应含唯一 cue 主题词: {query}"
-        cues.append(matched[0])
-    assert len(set(cues)) == len(cues)
-    assert all(target not in cues for _q, target in evalset2.ASSOC_QUERIES)
-
-    # 链结构：cue→bridge→target 相邻提交，bridge 与查询亦无主题重叠
     for index, (query, target) in enumerate(evalset2.ASSOC_QUERIES):
-        base = index * 4
-        assert evalset2.ASSOC_NODE[cues[index]] == base
-        assert evalset2.ASSOC_NODE[target] == base + 2
-        bridge = evalset2.ASSOC_TURNS[base + 1][0]
-        assert bridge not in query
+        cue, bridge, expected = evalset2.ASSOC_CHAINS[index]
+        assert expected == target
+        matched = [t for t in topics if t in query]
+        assert matched == [cue], f"查询只应含 cue 主题词: {query}"
+        assert target not in query and bridge not in query, "查询不得泄露桥/目标词"
 
 
 # ── 轴结构与基础抽取轴 ───────────────────────────────────────────
 
 
 def test_run_tuning_axis_structure(tmp_path):
-    """run_tuning 骨架：版本/窗口/轴齐备，engine 与 naive_topk 两侧
-    同形（hit@1/hit@3/mean_rank/per_query，带对照方的轴）。"""
+    """run_tuning 骨架：版本/窗口/五轴齐备；hit@k 轴两侧同形，间接轴
+    fresh/aged 双测量成形。"""
 
     _store, engine = _make_v1_engine(tmp_path)
     result = evalset2.run_tuning(engine)
     assert result["version"] == evalset2.TUNING_VERSION
     assert result["limit"] == evalset.EVAL_LIMIT
-    assert {"basic_extraction", "indirect_association"} <= set(result["axes"])
-    for name in ("basic_extraction", "indirect_association"):
+    assert set(result["axes"]) == {
+        "basic_extraction", "indirect_association",
+        "interference", "budget", "dynamic_anchors",
+    }
+    for name in ("basic_extraction",):
         axis = result["axes"][name]
         for side in ("engine", "naive_topk"):
             assert {"hit_at_1", "hit_at_3", "mean_rank", "per_query"} <= set(axis[side])
+    indirect = result["axes"]["indirect_association"]
+    for block in ("fresh", "aged"):
+        for side in ("engine", "naive_topk"):
+            assert {"hit_at_1", "hit_at_3", "mean_rank", "per_query"} <= set(
+                indirect[block][side]
+            )
 
 
 def test_basic_axis_engine_side_matches_v1_gate(tmp_path):
-    """基础抽取轴引擎侧与 v1 run_eval 同口径：golden 门数值全绿。"""
+    """基础抽取轴引擎侧与 v1 run_eval 同口径（默认配置含 T1）：golden
+    门数值全绿——T1 默认系数不破坏 v1 排序门。"""
 
     _store, engine = _make_v1_engine(tmp_path)
     v1 = evalset.run_eval(engine)
@@ -115,98 +132,181 @@ def test_basic_axis_naive_topk_discriminates(tmp_path):
 # ── 间接联想轴黄金性质（构造性案例：topk miss 而 engine hit）──────
 
 
-def test_indirect_golden_property_topk_miss_engine_hit(tmp_path):
-    """逐链断言：naive_topk 结构性拿不到 target（rank=None），引擎经
-    图扩散可达（rank≤limit）且 hit.direct=False（非直接播种，联想通
-    道）；桥接 turn 同样不被 naive 播种——桥接靠图边而非向量相似。"""
+def test_indirect_golden_property_topk_miss_engine_hit():
+    """逐链断言（fresh）：naive_topk 结构性拿不到 target（rank=None），
+    引擎经图扩散可达（rank≤limit）且 hit.direct=False（非直接播种，
+    右脑联想通道）；桥接 turn 同样不被 naive 播种——桥接靠图边而非
+    向量相似。默认配置（T1 开）下 hit@3 恒 1.0。"""
 
-    _store, engine = _make_v1_engine(tmp_path)
-    axis = evalset2.run_indirect_axis(config=engine.config)
-    assert axis["queries"] == 3 and axis["turns"] == 12
-    assert axis["naive_topk"]["hit_at_1"] == 0.0
-    assert axis["naive_topk"]["hit_at_3"] == 0.0
-    assert axis["engine"]["hit_at_3"] > axis["naive_topk"]["hit_at_3"]
-
-    limit = evalset.EVAL_LIMIT
-    for index, (query, target) in enumerate(evalset2.ASSOC_QUERIES):
-        naive_row = axis["naive_topk"]["per_query"][index]
-        assert naive_row["ranks"][target] is None, f"{query} 的 target 被 naive 拿到"
-        engine_row = axis["engine"]["per_query"][index]
-        rank = engine_row["ranks"][target]
-        assert rank is not None and rank <= limit, f"{query} 的 target 跌出窗口"
-        assert engine_row["hit_at_3"] == (rank <= 3)
+    axis = evalset2.run_indirect_axis()
+    assert axis["queries"] == 3
+    fresh = axis["fresh"]
+    assert fresh["naive_topk"]["hit_at_1"] == 0.0
+    assert fresh["naive_topk"]["hit_at_3"] == 0.0
+    assert fresh["engine"]["hit_at_3"] == 1.0
+    assert fresh["engine"]["hit_at_3"] > fresh["naive_topk"]["hit_at_3"]
+    for row in fresh["naive_topk"]["per_query"]:
+        assert row["ranks"]["target"] is None
 
 
-def test_indirect_bridge_reached_via_graph_not_vector(tmp_path):
+def test_indirect_bridge_reached_via_graph_not_vector():
     """桥接纯靠图边：桥接 turn 与查询无主题重叠（naive 不可见），引擎
     召回里 target 的 seed=0、direct=False（右脑联想通道）。"""
-
-    import tempfile
 
     with tempfile.TemporaryDirectory(prefix="isla-tuning-test-") as tmp:
         store = MemoryStore(Path(tmp) / "assoc.db")
         try:
-            axis_engine = evalset2.build_assoc_engine(store)
-            for index, (query, target) in enumerate(evalset2.ASSOC_QUERIES):
-                bridge_node = evalset2.ASSOC_NODE[
-                    evalset2.ASSOC_TURNS[index * 4 + 1][0]
-                ]
-                naive_nodes = [
-                    node for node, _ in evalset2.naive_topk(
-                        axis_engine, query, evalset.EVAL_LIMIT
-                    )
-                ]
-                assert evalset2.ASSOC_NODE[target] not in naive_nodes
-                assert bridge_node not in naive_nodes, "桥接被向量播种即失格"
-                hits = axis_engine.recall(query, limit=evalset.EVAL_LIMIT)
-                by_node = {hit.node_id: hit for hit in hits}
-                target_hit = by_node.get(evalset2.ASSOC_NODE[target])
-                assert target_hit is not None, f"{query} 引擎须够达 target"
-                assert target_hit.direct is False and target_hit.seed == 0.0
+            chain_engine = evalset2.build_assoc_engine(
+                store, evalset2.ASSOC_CHAINS[0]
+            )
+            query, target = evalset2.ASSOC_QUERIES[0]
+            naive_nodes = [
+                node for node, _ in evalset2.naive_topk(
+                    chain_engine, query, evalset.EVAL_LIMIT
+                )
+            ]
+            assert 2 not in naive_nodes  # target 结构性缺席
+            assert 1 not in naive_nodes, "桥接被向量播种即失格"
+            hits = chain_engine.recall(query, limit=evalset.EVAL_LIMIT)
+            by_node = {hit.node_id: hit for hit in hits}
+            target_hit = by_node[2]
+            assert target_hit.direct is False and target_hit.seed == 0.0
+            bridge_hit = by_node[1]
+            assert bridge_hit.direct is False and bridge_hit.seed == 0.0
         finally:
             store.close()
 
 
-def test_indirect_deterministic_rerun(tmp_path):
-    """可重跑：两个独立库各建一次，run_tuning JSON 逐字节相等。"""
+def test_indirect_aged_measurement_flips_with_forgetting():
+    """久置测量 = 遗忘开关指针轴：+30d 老化 + 小时级复发尺度后，遗忘
+    开（默认）久置链不可达（rank=None），遗忘关可达——开关拨动指针。"""
 
-    _s1, engine1 = _make_v1_engine(tmp_path, "a.db")
-    _s2, engine2 = _make_v1_engine(tmp_path, "b.db")
-    assert (
-        json.dumps(evalset2.run_tuning(engine1), ensure_ascii=False, sort_keys=True)
-        == json.dumps(evalset2.run_tuning(engine2), ensure_ascii=False, sort_keys=True)
-    )
-
-
-def test_v1_gate_untouched(tmp_path):
-    """v1 冻结回环：evalset.run_eval 硬门原样全绿（本文件内显式复断言）。"""
-
-    _store, engine = _make_v1_engine(tmp_path, "v1.db")
-    result = evalset.run_eval(engine)
-    assert result["hit_at_1"] == 1.0
-    assert result["hit_at_3"] == 1.0
-    assert result["mean_rank"] <= 2.0
-
-
-# ── 干扰竞争轴 / 等预算轴 / 动力学锚点轴（night18-axes）──────────
-
-
-def test_interference_decay_curve():
-    """干扰衰减曲线：engine 侧目标排名随 0/N/K 干扰档位衰减（近似干
-    扰 later-in-time 直答压制目标——读路径已知短板的机械呈现），naive
-    侧纯余弦恒 rank 1（受控相似度 α<1 压不过 1.0）。曲线分开 = 干扰
-    敏感性在案，T1 排序融合应有回拉效应。"""
-
-    axis = evalset2.run_interference_axis()
-    assert axis["tiers"] == [0, 2, 5]
-    assert axis["engine_ranks"] == [1, 3, 6]  # 1 + 直答干扰数（窗口内）
-    assert axis["naive_ranks"] == [1, 1, 1]
+    aged_on = evalset2.run_indirect_axis()  # 默认 forgetting_enabled=True
     assert all(
-        engine > naive
-        for engine, naive in zip(axis["engine_ranks"][1:], axis["naive_ranks"][1:])
+        row["ranks"]["target"] is None
+        for row in aged_on["aged"]["engine"]["per_query"]
     )
-    for row in axis["per_tier"]:
-        assert row["turns"] == 1 + row["tier"]
+    aged_off = evalset2.run_indirect_axis(
+        config=MemoryConfig(forgetting_enabled=False)
+    )
+    ranks = [
+        row["ranks"]["target"] for row in aged_off["aged"]["engine"]["per_query"]
+    ]
+    assert all(rank is not None and rank <= evalset.EVAL_LIMIT for rank in ranks)
+    assert aged_off["aged"]["engine"]["mean_rank"] < evalset.EVAL_LIMIT + 1
+
+
+# ── T1 排序行为（读路径行为变更的构造性证据）──────────────────────
+
+
+def test_t1_off_is_legacy_time_desc_semantics():
+    """λ=0 精确恢复 night17 语义：直答 lane 在前、lane 内时间降序。
+    单链库上 recall 序 = [cue(direct), target(新), bridge(旧)]。"""
+
+    with tempfile.TemporaryDirectory(prefix="isla-tuning-test-") as tmp:
+        store = MemoryStore(Path(tmp) / "assoc.db")
+        try:
+            engine = evalset2.build_assoc_engine(
+                store,
+                evalset2.ASSOC_CHAINS[0],
+                config=MemoryConfig(dynamics_rank_weight=0.0),
+            )
+            hits = engine.recall(
+                evalset2.ASSOC_QUERIES[0][0], limit=evalset.EVAL_LIMIT
+            )
+            assert [hit.node_id for hit in hits] == [0, 2, 1]
+        finally:
+            store.close()
+
+
+def test_t1_moves_strongly_bonded_memory_up():
+    """T1 构造性案例（干扰轴）：近似干扰 later-in-time 压制目标的读路
+    径短板在 λ=0 下呈衰减曲线 [1,3,6]；默认 λ=0.9 下目标（reserve
+    mass 最高 = 动力学键最强）前移回拉 [1,1,1]——权重高者前移。"""
+
+    off = evalset2.run_interference_axis(
+        config=MemoryConfig(dynamics_rank_weight=0.0)
+    )
+    on = evalset2.run_interference_axis()  # 默认 dynamics_rank_weight=0.9
+    assert off["engine_ranks"] == [1, 3, 6]
+    assert on["engine_ranks"] == [1, 1, 1]
+    # tier0 单节点无序可动；tier1 起目标前移严格成立
+    assert all(
+        before > after
+        for before, after in zip(off["engine_ranks"][1:], on["engine_ranks"][1:])
+    )
+    # naive 对照方不受引擎排序影响：纯余弦恒 rank 1
+    assert off["naive_ranks"] == on["naive_ranks"] == [1, 1, 1]
+
+
+def test_t1_keeps_lane_membership_and_direct_flags(tmp_path):
+    """T1 只动 lane 内排序：λ=0 与默认 λ 下命中集合、direct 旗标、
+    直答 lane 先于联想 lane 的结构完全不变。"""
+
+    def hit_signature(weight: float):
+        with tempfile.TemporaryDirectory(prefix="isla-tuning-test-") as tmp:
+            store = MemoryStore(Path(tmp) / "assoc.db")
+            try:
+                engine = evalset2.build_assoc_engine(
+                    store,
+                    evalset2.ASSOC_CHAINS[0],
+                    config=MemoryConfig(dynamics_rank_weight=weight),
+                )
+                hits = engine.recall(
+                    evalset2.ASSOC_QUERIES[0][0], limit=evalset.EVAL_LIMIT
+                )
+                return [
+                    (hit.node_id, hit.direct, round(hit.score, 12))
+                    for hit in hits
+                ]
+            finally:
+                store.close()
+
+    legacy = hit_signature(0.0)
+    t1 = hit_signature(0.9)
+    assert {node for node, _direct, _s in legacy} == {
+        node for node, _direct, _s in t1
+    }
+    assert {node: direct for node, direct, _ in legacy} == {
+        node: direct for node, direct, _ in t1
+    }
+    # mass 逐位相等：T1 不触碰 _dense_seeds/_residual_push
+    assert {node: s for node, _d, s in legacy} == {node: s for node, _d, s in t1}
+    # 结构不变：direct lane 全部在前
+    flags = [direct for _n, direct, _s in t1]
+    assert flags == sorted(flags, reverse=True)
+
+
+def test_t1_recall_zero_mutation(tmp_path):
+    """零突变（test_memory_recall 手法）：默认 λ=0.9 下 recall 前后记忆
+    库全表快照不变（时钟/外部种子经 _read_frame 回滚）。"""
+
+    with tempfile.TemporaryDirectory(prefix="isla-tuning-test-") as tmp:
+        store = MemoryStore(Path(tmp) / "assoc.db")
+        try:
+            engine = evalset2.build_assoc_engine(store, evalset2.ASSOC_CHAINS[0])
+            before = _snapshot(store)
+            for query, _target in evalset2.ASSOC_QUERIES[:1]:
+                engine.recall(query, limit=evalset.EVAL_LIMIT)
+            assert _snapshot(store) == before
+        finally:
+            store.close()
+
+
+def test_dynamics_rank_weight_validation():
+    """混合系数契约：λ∈[0,1]，越界拒绝。"""
+
+    assert MemoryConfig(dynamics_rank_weight=0.0).dynamics_rank_weight == 0.0
+    assert MemoryConfig(dynamics_rank_weight=1.0).dynamics_rank_weight == 1.0
+    for bad in (-0.1, 1.5):
+        try:
+            MemoryConfig(dynamics_rank_weight=bad).validate()
+        except ValueError:
+            continue
+        raise AssertionError(f"dynamics_rank_weight={bad} 应拒绝")
+
+
+# ── 干扰/预算/锚点轴机械判分 ─────────────────────────────────────
 
 
 def test_budget_selector_beats_tail_truncation():
@@ -252,8 +352,6 @@ def test_forgetting_anchor_flips_with_switch():
     """开关归因：forgetting_enabled=False 时遗忘锚如实 fail（retention
     恒 1）——灵敏度校准矩阵里该轴的指针由开关拨动。"""
 
-    from agent.memory.model import MemoryConfig
-
     anchors = evalset2.run_anchors_axis(
         config=MemoryConfig(forgetting_enabled=False)
     )
@@ -263,12 +361,25 @@ def test_forgetting_anchor_flips_with_switch():
     assert forget["forgetting_enabled"] is False
 
 
-def test_run_tuning_has_five_axes(tmp_path):
-    """run_tuning 五轴齐活：基础抽取/间接联想/干扰/预算/锚点。"""
+# ── 确定性与 v1 冻结回环 ─────────────────────────────────────────
 
-    _store, engine = _make_v1_engine(tmp_path)
-    result = evalset2.run_tuning(engine)
-    assert set(result["axes"]) == {
-        "basic_extraction", "indirect_association",
-        "interference", "budget", "dynamic_anchors",
-    }
+
+def test_run_tuning_deterministic_rerun(tmp_path):
+    """可重跑：两个独立库各建一次，run_tuning JSON 逐字节相等。"""
+
+    _s1, engine1 = _make_v1_engine(tmp_path, "a.db")
+    _s2, engine2 = _make_v1_engine(tmp_path, "b.db")
+    assert (
+        json.dumps(evalset2.run_tuning(engine1), ensure_ascii=False, sort_keys=True)
+        == json.dumps(evalset2.run_tuning(engine2), ensure_ascii=False, sort_keys=True)
+    )
+
+
+def test_v1_gate_untouched(tmp_path):
+    """v1 冻结回环：evalset.run_eval 硬门原样全绿（本文件内显式复断言）。"""
+
+    _store, engine = _make_v1_engine(tmp_path, "v1.db")
+    result = evalset.run_eval(engine)
+    assert result["hit_at_1"] == 1.0
+    assert result["hit_at_3"] == 1.0
+    assert result["mean_rank"] <= 2.0

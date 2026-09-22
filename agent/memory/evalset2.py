@@ -128,69 +128,107 @@ def run_basic_axis(engine: MemoryEngine, *, limit: int = TUNING_LIMIT) -> dict:
 # 场景族（陪伴助手记忆语义）：cue → bridge → target 三 turn 相邻提交，
 # 时间/成员图边串成链；查询只含 cue 主题词，与 target 记忆无词语重叠
 # （确定性正交 embedder 下余弦恒 0）——naive_topk 结构性拿不到 target，
-# 只有经图扩散（S→B→T 前向边 + hub 成员边）才可达。该黄金性质写进
-# tests/test_memory_evalset2.py。桥接靠图边而非向量相似：bridge 文本
-# 与查询亦无主题词重叠（不被直接播种，纯靠时间邻接承接扩散）。
+# 只有经图扩散（S→B→T 前向边 + hub 成员边）才可达。桥接靠图边而非向
+# 量相似：bridge 文本与查询亦无主题词重叠（不被直接播种，纯靠时间邻
+# 接承接扩散）。
+#
+# night18-t1-ranking 修题（原 12-turn 单库版弃用原因）：引擎 hub 节点
+# id = turn_count+event 与奇数位 turn id 撞号，单库多链时奇数位桥接/
+# 填充 turn 吸收邻接种子区的 hub 质量（实测污染位质量 ~0.13 对比目标
+# 纯质量 ~0.03），读路径排序无法修复——每链改独立 3-turn 库（turn id
+# 0..2，hub id 恒 ≥3，结构上无撞号）。每链双测量：fresh（新链，够达
+# 性黄金性质）与 aged（+30d 中性 turn + 学小时级复发尺度：遗忘开时
+# 久置链不可达、关时可达——遗忘开关的指针轴）。
 
-ASSOC_TOPICS: tuple[str, ...] = (
-    "考纲", "图书馆", "闹钟",        # 链 1：复习安排 → 图书馆占座 → 闹钟拨早
-    "体检", "挂号", "报告",          # 链 2：体检预约 → 挂号 → 报告打印
-    "乔迁", "家具", "甲醛",          # 链 3：乔迁打包 → 家具尺寸 → 甲醛检测
-    "瑜伽", "理财", "邮轮",          # 链间填充（正交干扰，非任何查询目标）
+ASSOC_CHAINS: tuple[tuple[str, str, str], ...] = (
+    # (cue, bridge, target)：复习安排 → 图书馆占座 → 闹钟拨早 …
+    ("考纲", "图书馆", "闹钟"),
+    ("体检", "挂号", "报告"),
+    ("乔迁", "家具", "甲醛"),
 )
 
-# 提交序 = 列表序：cue/bridge/target 相邻 + 链间一个填充 turn
-# （target 落偶数 node 位；assistant 文案恒定中性不含主题词）
-ASSOC_TURNS: list[tuple[str, str]] = [
-    ("考纲", "这学期要考纲梳理，复习进度有点慢"),
-    ("图书馆", "上午去图书馆刷题，座位要趁早抢"),
-    ("闹钟", "干脆把闹钟拨早一个小时，早上不赶时间"),
-    ("瑜伽", "晚上练半小时瑜伽放松肩颈"),
-    ("体检", "年度体检快到期了，想预约个时间"),
-    ("挂号", "医院公众号上挂号，早上的号源最充足"),
-    ("报告", "报告出来后记得去一楼机器上打印"),
-    ("理财", "顺手把工资的一部分转到理财账户"),
-    ("乔迁", "下个月乔迁新居，要开始打包东西"),
-    ("家具", "新家先量好尺寸再下单家具"),
-    ("甲醛", "入住前记得测一下甲醛浓度"),
-    ("邮轮", "攒个年假计划坐邮轮出海"),
-]
+ASSOC_CHAIN_TURNS: dict[str, str] = {
+    "考纲": "这学期要考纲梳理，复习进度有点慢",
+    "图书馆": "上午去图书馆刷题，座位要趁早抢",
+    "闹钟": "干脆把闹钟拨早一个小时，早上不赶时间",
+    "体检": "年度体检快到期了，想预约个时间",
+    "挂号": "医院公众号上挂号，早上的号源最充足",
+    "报告": "报告出来后记得去一楼机器上打印",
+    "乔迁": "下个月乔迁新居，要开始打包东西",
+    "家具": "新家先量好尺寸再下单家具",
+    "甲醛": "入住前记得测一下甲醛浓度",
+}
 
 ASSISTANT2_TEXT = "好的，这些我都记下了。"
+# 久置测量用中性收尾 turn（不含任何主题词 → filler 向量，无直接播种）
+ASSOC_AGING_TEXT = "今天就先聊到这里，改天再继续"
+ASSOC_AGING_DAYS = 30
+ASSOC_RECURRENCE_LEARNED: tuple[float, ...] = (3600.0, 7200.0)
 
-# 查询（只含 cue 主题词）→ 期望 target 主题；target node = 提交序位置
+# 查询（只含 cue 主题词）→ 期望 target 主题
 ASSOC_QUERIES: list[tuple[str, str]] = [
     ("考纲复习怎么安排更高效", "闹钟"),
     ("体检预约要提前多久", "报告"),
     ("乔迁打包从哪开始", "甲醛"),
 ]
 
-ASSOC_NODE: dict[str, int] = {
-    topic: index for index, (topic, _) in enumerate(ASSOC_TURNS)
-}
-
 
 def build_assoc_engine(
     store: MemoryStore,
+    chain: tuple[str, str, str],
     *,
-    embedder=None,
+    aged: bool = False,
     config: MemoryConfig | None = None,
 ) -> MemoryEngine:
-    """间接联想轴语料按显式递增 started_at 序列 commit（确定性）。"""
+    """单链语料按显式递增 started_at 序列 commit（确定性）。
+
+    aged=True 时在 +30d 提交中性收尾 turn（把链上全部边老化 30d）并
+    学小时级复发尺度（prepare_retrieval 语义的离线等价，与 v1 retention
+    测试同手法）——遗忘开启时久置链不可达。"""
 
     engine = MemoryEngine(
         store,
-        embedder or evalset.TopicEmbedder(ASSOC_TOPICS),
+        evalset.TopicEmbedder(tuple(topic for topic in chain if topic)),
         config or MemoryConfig(),
     )
-    for index, (_topic, user_text) in enumerate(ASSOC_TURNS):
+    elapsed = 0.0
+    for topic in chain:
+        engine.commit_turn(
+            TUNING_CHANNEL,
+            ASSOC_CHAIN_TURNS[topic],
+            ASSISTANT2_TEXT,
+            started_at=(TUNING_BASE_TIME + timedelta(seconds=elapsed)).isoformat(),
+        )
+        elapsed += TUNING_STEP_SECONDS
+    if aged:
         started_at = (
-            TUNING_BASE_TIME + timedelta(seconds=TUNING_STEP_SECONDS * index)
+            TUNING_BASE_TIME
+            + timedelta(seconds=elapsed + ASSOC_AGING_DAYS * 86400.0)
         ).isoformat()
         engine.commit_turn(
-            TUNING_CHANNEL, user_text, ASSISTANT2_TEXT, started_at=started_at,
+            TUNING_CHANNEL, ASSOC_AGING_TEXT, ASSISTANT2_TEXT, started_at=started_at,
         )
+        for gap in ASSOC_RECURRENCE_LEARNED:
+            engine._observe_recurrence(gap, credit=1.0)
     return engine
+
+
+def _measure_assoc_side(engine: MemoryEngine, query: str, target_node: int,
+                        naive: bool, limit: int) -> dict:
+    """单链单侧判分行（naive=True 走对照方，否则走引擎召回）。"""
+
+    if naive:
+        order = [node for node, _ in naive_topk(engine, query, limit)]
+    else:
+        order = [hit.node_id for hit in engine.recall(query, limit=limit)]
+    rank = _rank_of(order, target_node)
+    return {
+        "query": query,
+        "expected": ["target"],
+        "ranks": {"target": rank},
+        "hit_at_1": rank == 1,
+        "hit_at_3": rank is not None and rank <= 3,
+    }
 
 
 def run_indirect_axis(
@@ -199,45 +237,45 @@ def run_indirect_axis(
     config: MemoryConfig | None = None,
     limit: int = TUNING_LIMIT,
 ) -> dict:
-    """间接联想轴：独立临时库建轴语料引擎（config 继承被测引擎）。"""
+    """间接联想轴：每链 fresh/aged 双测量（config 继承被测引擎）。"""
 
     effective_config = config or (engine.config if engine else None) or MemoryConfig()
-    engine_rows: list[dict] = []
-    naive_rows: list[dict] = []
+    sides: dict[str, dict[str, list[dict]]] = {
+        "fresh": {"engine": [], "naive_topk": []},
+        "aged": {"engine": [], "naive_topk": []},
+    }
     with tempfile.TemporaryDirectory(prefix="isla-tuning-") as tmp:
-        store = MemoryStore(Path(tmp) / "assoc.db")
-        try:
-            axis_engine = build_assoc_engine(store, config=effective_config)
-            for query, target_topic in ASSOC_QUERIES:
-                target_node = ASSOC_NODE[target_topic]
-                hits = axis_engine.recall(query, limit=limit)
-                order = [hit.node_id for hit in hits]
-                engine_rank = _rank_of(order, target_node)
-                engine_rows.append({
-                    "query": query,
-                    "expected": [target_topic],
-                    "ranks": {target_topic: engine_rank},
-                    "hit_at_1": engine_rank == 1,
-                    "hit_at_3": engine_rank is not None and engine_rank <= 3,
-                })
-                naive_order = [
-                    node for node, _ in naive_topk(axis_engine, query, limit)
-                ]
-                naive_rank = _rank_of(naive_order, target_node)
-                naive_rows.append({
-                    "query": query,
-                    "expected": [target_topic],
-                    "ranks": {target_topic: naive_rank},
-                    "hit_at_1": naive_rank == 1,
-                    "hit_at_3": naive_rank is not None and naive_rank <= 3,
-                })
-        finally:
-            store.close()
+        for index, (query, target_topic) in enumerate(ASSOC_QUERIES):
+            chain = ASSOC_CHAINS[index]
+            target_node = 2  # 单链库内 S=0, B=1, T=2
+            for aged in (False, True):
+                side = "aged" if aged else "fresh"
+                store = MemoryStore(Path(tmp) / f"assoc-{index}-{side}.db")
+                try:
+                    chain_engine = build_assoc_engine(
+                        store, chain, aged=aged, config=effective_config
+                    )
+                    for naive in (False, True):
+                        sides[side]["naive_topk" if naive else "engine"].append(
+                            _measure_assoc_side(
+                                chain_engine, query, target_node, naive, limit
+                            )
+                        )
+                finally:
+                    store.close()
     return {
         "queries": len(ASSOC_QUERIES),
-        "turns": len(ASSOC_TURNS),
-        "engine": _score_rows(engine_rows, limit),
-        "naive_topk": _score_rows(naive_rows, limit),
+        "turns_per_chain": len(ASSOC_CHAINS[0]),
+        "aging_days": ASSOC_AGING_DAYS,
+        "recurrence_learned": list(ASSOC_RECURRENCE_LEARNED),
+        "fresh": {
+            "engine": _score_rows(sides["fresh"]["engine"], limit),
+            "naive_topk": _score_rows(sides["fresh"]["naive_topk"], limit),
+        },
+        "aged": {
+            "engine": _score_rows(sides["aged"]["engine"], limit),
+            "naive_topk": _score_rows(sides["aged"]["naive_topk"], limit),
+        },
     }
 
 

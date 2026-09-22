@@ -1121,11 +1121,25 @@ class MemoryEngine:
         """召回：dense 种子 → residual_push 扩散 → 单通道取 limit 条。
 
         只读不写库（可回滚帧内运行）；直接命中（seed>0）进左脑精确
-        通道，仅靠图扩散到达的进右脑联想通道，各自按 started_at 降序。
+        通道，仅靠图扩散到达的进右脑联想通道。night18 T1：lane 内排
+        序融合动力学（dynamics_rank_weight>0 时按排序分 (1−λ)·时间秩 +
+        λ·动力学秩排列，动力学秩由 D = reserve mass × 有效权重峰值派
+        生），lane 归属与 direct 语义不变。
         """
 
         with self._read_frame():
             return self._recall_inner(query_text, limit)
+
+    def _peak_effective_weight(self, node_id: int) -> float:
+        """节点最强键有效权重（T1 排序信号）：全部邻接边
+        effective_weight（weight×retention）峰值，无边记 0。只读。"""
+
+        peak = 0.0
+        for edge_id in self._adjacency.get(node_id, []):
+            weight = self.effective_weight(self._edges[edge_id])
+            if weight > peak:
+                peak = weight
+        return peak
 
     def _recall_inner(self, query_text: str, limit: int) -> list[RecallHit]:
         text = query_text.strip()
@@ -1157,12 +1171,50 @@ class MemoryEngine:
         candidates.sort(key=lambda hit: (-hit.score, hit.node_id))
         picked = candidates[:limit]
         by_time = lambda hit: _parse_time(hit.started_at)  # noqa: E731
-        direct_lane = sorted(
-            (hit for hit in picked if hit.direct), key=by_time, reverse=True
+        dynamics_weight = self.config.dynamics_rank_weight
+        if dynamics_weight <= 0.0:
+            # T1 关（λ=0）：night17 语义原样——双 lane 各按时间降序
+            direct_lane = sorted(
+                (hit for hit in picked if hit.direct), key=by_time, reverse=True
+            )
+            graph_lane = sorted(
+                (hit for hit in picked if not hit.direct), key=by_time, reverse=True
+            )
+            return direct_lane + graph_lane
+        # night18 T1：lane 内排序融合动力学权重。排序分 = (1−λ)·时间秩
+        # + λ·动力学秩（秩小者优先，同分回落时间降序）；动力学秩按
+        # D = (reserve mass, 有效权重峰值) 词典序派生——mass 是扩散回
+        # 稳质量（转移质量本身由 weight×retention 组成），有效权重峰
+        # 值作 mass 持平时的次级键。lane 归属与 direct 语义不变，读路
+        # 径零突变（_read_frame 照旧回滚）。
+        dynamics_order = sorted(
+            picked,
+            key=lambda hit: (
+                -hit.score,
+                -self._peak_effective_weight(hit.node_id),
+                hit.node_id,
+            ),
         )
-        graph_lane = sorted(
-            (hit for hit in picked if not hit.direct), key=by_time, reverse=True
+        dynamics_rank = {
+            hit.node_id: position
+            for position, hit in enumerate(dynamics_order, start=1)
+        }
+        time_rank = {
+            hit.node_id: position
+            for position, hit in enumerate(
+                sorted(picked, key=by_time, reverse=True), start=1
+            )
+        }
+        picked.sort(
+            key=lambda hit: (
+                (1.0 - dynamics_weight) * time_rank[hit.node_id]
+                + dynamics_weight * dynamics_rank[hit.node_id],
+                -by_time(hit).timestamp(),
+                hit.node_id,
+            )
         )
+        direct_lane = [hit for hit in picked if hit.direct]
+        graph_lane = [hit for hit in picked if not hit.direct]
         return direct_lane + graph_lane
 
     def _dense_seeds(self, query: tuple[float, ...]) -> dict[int, float]:
