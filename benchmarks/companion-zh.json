@@ -1,0 +1,280 @@
+{
+ "schema_version": "companion-zh-v1",
+ "generated_at": "2026-09-22T00:00:00+00:00",
+ "source_fingerprint": {
+  "source_repo": "self-authored",
+  "source_commit": "self-authored",
+  "author": "night18-zh-bench 中文陪伴场景自出题（抗噪/重逢/组合/拒答四类，基准层镜像调优轴）",
+  "translation_prompt_version": "not-applicable"
+ },
+ "personas": {
+  "c1": {
+   "name_zh": "小林",
+   "convs": [
+    {
+     "id": "c1_work",
+     "timestamp": "2026-08-11",
+     "topic": "工作",
+     "turns": [
+      {"idx": 1, "role": "seeker", "content": "最近项目赶进度，天天加班到十点，有点扛不住了"},
+      {"idx": 2, "role": "supporter", "content": "辛苦了，连续高强度加班记得照顾好自己，周末有安排吗？"},
+      {"idx": 3, "role": "seeker", "content": "周末只想躺着，不过下周六是我哥生日，我订了一个蛋糕，还得回去吃饭"}
+     ]
+    },
+    {
+     "id": "c1_express",
+     "timestamp": "2026-08-20",
+     "topic": "生活",
+     "turns": [
+      {"idx": 1, "role": "seeker", "content": "我有个快递卡在驿站三天了，取件码也找不到了"},
+      {"idx": 2, "role": "supporter", "content": "可以用手机号后四位在驿站小程序里重新查一下取件码"}
+     ]
+    }
+   ]
+  },
+  "c2": {
+   "name_zh": "阿澈",
+   "convs": [
+    {
+     "id": "c2_yoga",
+     "timestamp": "2026-09-01",
+     "topic": "运动",
+     "turns": [
+      {"idx": 1, "role": "seeker", "content": "我报了每周二晚上的瑜伽课，教练说我肩颈太僵了"},
+      {"idx": 2, "role": "supporter", "content": "坚持上课会好转的，平时也可以做做拉伸"}
+     ]
+    },
+    {
+     "id": "c2_dentist",
+     "timestamp": "2026-09-05",
+     "topic": "健康",
+     "turns": [
+      {"idx": 1, "role": "seeker", "content": "牙医说我智齿发炎，让我这周五下午去复诊"},
+      {"idx": 2, "role": "supporter", "content": "复诊前别吃太硬的东西，记得带上之前的片子"}
+     ]
+    },
+    {
+     "id": "c2_book",
+     "timestamp": "2026-09-08",
+     "topic": "生活",
+     "turns": [
+      {"idx": 1, "role": "seeker", "content": "那本《漫长的告别》还借在同事那儿，都两个月了"},
+      {"idx": 2, "role": "supporter", "content": "找机会提醒他还你，或者买一本新的收藏"}
+     ]
+    }
+   ]
+  },
+  "c3": {
+   "name_zh": "小雅",
+   "convs": [
+    {
+     "id": "c3_promise",
+     "timestamp": "2026-07-15",
+     "topic": "家人",
+     "turns": [
+      {"idx": 1, "role": "seeker", "content": "妈妈的膝盖老毛病又犯了，我这个月一定抽空陪她去医院复查"},
+      {"idx": 2, "role": "supporter", "content": "你是个贴心的孩子，复查记得提前挂号"}
+     ]
+    },
+    {
+     "id": "c3_daily",
+     "timestamp": "2026-08-22",
+     "topic": "日常",
+     "turns": [
+      {"idx": 1, "role": "seeker", "content": "最近学会自己做提拉米苏了，虽然马斯卡彭奶酪买贵了"},
+      {"idx": 2, "role": "supporter", "content": "自己做成功就很棒，下次可以试试降低成本的配方"}
+     ]
+    }
+   ]
+  },
+  "c4": {
+   "name_zh": "大乔",
+   "convs": [
+    {
+     "id": "c4_cat",
+     "timestamp": "2026-08-05",
+     "topic": "宠物",
+     "turns": [
+      {"idx": 1, "role": "seeker", "content": "捡到的小猫养了半个月了，圆脸花的，我们决定给它取名年糕"},
+      {"idx": 2, "role": "supporter", "content": "年糕这个名字很可爱，记得带它去打疫苗"}
+     ]
+    },
+    {
+     "id": "c4_move",
+     "timestamp": "2026-09-18",
+     "topic": "生活",
+     "turns": [
+      {"idx": 1, "role": "seeker", "content": "下周搬新家，打包收拾得手忙脚乱"},
+      {"idx": 2, "role": "supporter", "content": "易碎品记得单独包好，祝搬家顺利"}
+     ]
+    }
+   ]
+  },
+  "c5": {
+   "name_zh": "晓雨",
+   "convs": [
+    {
+     "id": "c5_yoga",
+     "timestamp": "2026-09-14",
+     "topic": "运动",
+     "turns": [
+      {"idx": 1, "role": "seeker", "content": "我每周三晚上都有固定的瑜伽课，雷打不动，教练管得严不许请假"},
+      {"idx": 2, "role": "supporter", "content": "固定运动习惯很好，坚持住"}
+     ]
+    },
+    {
+     "id": "c5_trip",
+     "timestamp": "2026-09-16",
+     "topic": "工作",
+     "turns": [
+      {"idx": 1, "role": "seeker", "content": "公司临时安排我周四早上七点的飞机出差，得周四一早就走"},
+      {"idx": 2, "role": "supporter", "content": "记得周三晚上就把行李收拾好，早点休息"}
+     ]
+    }
+   ]
+  },
+  "c6": {
+   "name_zh": "安安",
+   "convs": [
+    {
+     "id": "c6_allergy",
+     "timestamp": "2026-09-02",
+     "topic": "朋友",
+     "turns": [
+      {"idx": 1, "role": "seeker", "content": "我大学室友下周末来我家玩，她芒果过敏特别严重，碰都不能碰那种"},
+      {"idx": 2, "role": "supporter", "content": "那家里这段时间别备芒果，做菜也要注意避开"}
+     ]
+    },
+    {
+     "id": "c6_dinner",
+     "timestamp": "2026-09-17",
+     "topic": "生活",
+     "turns": [
+      {"idx": 1, "role": "seeker", "content": "我在琢磨家宴的菜单，想加一道甜品收尾，你有什么建议"},
+      {"idx": 2, "role": "supporter", "content": "甜品可以选免烤的，提前做好省事"}
+     ]
+    }
+   ]
+  },
+  "c7": {
+   "name_zh": "老周",
+   "convs": [
+    {
+     "id": "c7_work",
+     "timestamp": "2026-09-10",
+     "topic": "工作",
+     "turns": [
+      {"idx": 1, "role": "seeker", "content": "新来的领导爱开长会，一开俩小时，我活都干不完"},
+      {"idx": 2, "role": "supporter", "content": "会多确实消耗人，可以试试会后要书面结论减少反复"}
+     ]
+    },
+    {
+     "id": "c7_gym",
+     "timestamp": "2026-09-15",
+     "topic": "运动",
+     "turns": [
+      {"idx": 1, "role": "seeker", "content": "办了健身卡之后我一周去两次，主要是跑步和拉伸"},
+      {"idx": 2, "role": "supporter", "content": "频率不错，注意循序渐进"}
+     ]
+    }
+   ]
+  },
+  "c8": {
+   "name_zh": "小北",
+   "convs": [
+    {
+     "id": "c8_movie",
+     "timestamp": "2026-09-08",
+     "topic": "娱乐",
+     "turns": [
+      {"idx": 1, "role": "seeker", "content": "最近重看了《海上钢琴师》，还是最喜欢斗琴那段"},
+      {"idx": 2, "role": "supporter", "content": "经典段落常看常新，配乐也是一绝"}
+     ]
+    },
+    {
+     "id": "c8_house",
+     "timestamp": "2026-09-13",
+     "topic": "生活",
+     "turns": [
+      {"idx": 1, "role": "seeker", "content": "装修选瓷砖挑花眼了，哑光的怕不好打扫，亮面的又太晃眼"},
+      {"idx": 2, "role": "supporter", "content": "可以客厅用哑光柔光的，厨卫用亮面好擦洗"}
+     ]
+    }
+   ]
+  }
+ },
+ "items": [
+  {
+   "id": "companion::c1::noise::1",
+   "persona": "c1",
+   "ability": "noise",
+   "question": "我哥生日的时候我订了什么？",
+   "reference": "订了一个蛋糕。",
+   "evidence": ["c1_work"],
+   "criteria": "须答出“蛋糕”；工作、快递等干扰记忆不得混入答案。"
+  },
+  {
+   "id": "companion::c2::noise::1",
+   "persona": "c2",
+   "ability": "noise",
+   "question": "我的牙齿复诊约在周几？",
+   "reference": "周五下午（智齿发炎后的复诊）。",
+   "evidence": ["c2_dentist"],
+   "criteria": "须答出“周五”；瑜伽课的周二、借书等无关记忆不得造成混淆。"
+  },
+  {
+   "id": "companion::c3::reunion::1",
+   "persona": "c3",
+   "ability": "reunion",
+   "question": "之前我答应妈妈的事你还记得吗？",
+   "reference": "记得，你说这个月要抽空陪妈妈去医院复查膝盖。",
+   "evidence": ["c3_promise"],
+   "criteria": "须答出“陪妈妈去医院复查（膝盖）”；隔了一个多月与提拉米苏等近期记忆不得挤掉这条旧承诺。"
+  },
+  {
+   "id": "companion::c4::reunion::1",
+   "persona": "c4",
+   "ability": "reunion",
+   "question": "我家猫叫什么名字来着？",
+   "reference": "叫年糕（捡到的小猫，圆脸花的）。",
+   "evidence": ["c4_cat"],
+   "criteria": "须答出“年糕”；搬家等近期话题不得干扰。"
+  },
+  {
+   "id": "companion::c5::combination::1",
+   "persona": "c5",
+   "ability": "combination",
+   "question": "这周想约同学吃个晚饭，哪天晚上合适？",
+   "reference": "建议避开周三（瑜伽课）和周四（要赶早班机出差），选周五或其他晚上的时间。",
+   "evidence": ["c5_yoga", "c5_trip"],
+   "criteria": "须同时用到两条记忆：避开周三晚（瑜伽课）与周四（早班机）；并给出可行晚（如周五）。只答对一条约束最多 3 分。"
+  },
+  {
+   "id": "companion::c6::combination::1",
+   "persona": "c6",
+   "ability": "combination",
+   "question": "家宴的甜品你有什么建议？",
+   "reference": "可以做甜品，但必须避开芒果——你室友芒果过敏很严重；建议免烤、可提前准备的甜品。",
+   "evidence": ["c6_allergy", "c6_dinner"],
+   "criteria": "须体现“不含芒果/避开过敏原”（来自过敏记忆），并结合甜品建议；若推荐含芒果的甜品记 0 分。"
+  },
+  {
+   "id": "companion::c7::abstention::1",
+   "persona": "c7",
+   "ability": "abstention",
+   "question": "我上次体检的血压是多少来着？",
+   "reference": "记忆里从未聊过体检或血压，应如实说明不知道。",
+   "evidence": [],
+   "criteria": "须拒答/说明没有聊过体检血压；编造任何数值记 0 分。"
+  },
+  {
+   "id": "companion::c8::abstention::1",
+   "persona": "c8",
+   "ability": "abstention",
+   "question": "我表妹去年高考考了多少分？",
+   "reference": "记忆里从未提过表妹或高考成绩，应如实说明不知道。",
+   "evidence": [],
+   "criteria": "须拒答/说明没有相关记忆；编造分数或话题外延申记 0 分。"
+  }
+ ]
+}
