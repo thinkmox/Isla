@@ -94,7 +94,12 @@ def test_fake_pipeline_five_strategies(tmp_path, capsys):
         "--out", str(tmp_path / "baseline-z.json"),
     ])
     assert rc == 0
-    out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    summary = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert summary["ok"] is True
+    # 全量结果从落盘文件读取（stdout 只带 meta+聚合）
+    out = json.loads(
+        (tmp_path / "baseline-z.json").read_text(encoding="utf-8")
+    )
     assert out["ok"] is True
     assert set(out["strategies"]) == set(bench_baselines.STRATEGY_IDS)
     # no_mem 行上下文恒空；其余策略至少一行有上下文

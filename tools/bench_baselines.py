@@ -151,12 +151,42 @@ def validate_baseline_output(raw: dict) -> None:
 # ── 主流程 ───────────────────────────────────────────────────────
 
 
+def _stratified_sample(
+    benches: list[dict], sample: int, seed: int
+) -> list[dict]:
+    """esmem 题按能力分层抽样（各能力等额，确定性），companion 全保留。"""
+
+    if sample <= 0:
+        return [item for bench in benches for item in bench["items"]]
+    esmem = [
+        item for bench in benches
+        if bench["schema_version"] == "esmem-zh-v1"
+        for item in bench["items"]
+    ]
+    companion = [
+        item for bench in benches
+        if bench["schema_version"] == "companion-zh-v1"
+        for item in bench["items"]
+    ]
+    by_ability: dict[str, list[dict]] = {}
+    for item in esmem:
+        by_ability.setdefault(item["ability"], []).append(item)
+    rng = __import__("random").Random(seed)
+    picked: list[dict] = []
+    ability_ids = sorted(by_ability)
+    per_ability = max(1, sample // max(len(ability_ids), 1))
+    for ability in ability_ids:
+        pool = by_ability[ability]
+        picked.extend(rng.sample(pool, min(per_ability, len(pool))))
+    return companion + picked
+
+
 def run_baselines(args) -> dict:
     """五行 × 题库全集：每策略每 persona 独立空库 → 选择器 → 作答/裁判。"""
 
     started = time.monotonic()
     benches = [bench_qa.load_bench(path) for path in args.bench]
-    items_all = [item for bench in benches for item in bench["items"]]
+    items_all = _stratified_sample(benches, args.sample, args.seed)
     if args.persona:
         items_all = [
             item for item in items_all if item["persona"] in set(args.persona)
@@ -244,6 +274,48 @@ def run_baselines(args) -> dict:
             },
             "overall": sum(scores) / len(scores) if scores else 0.0,
         }
+
+    # Isla 行同场附调优层快速快照（T1 后状态，全离线秒级）
+    tuning_snapshot = None
+    if args.with_tuning:
+        try:
+            import tempfile as _tempfile
+
+            from agent.memory import evalset, evalset2
+
+            with _tempfile.TemporaryDirectory(prefix="isla-tuning-") as ttmp:
+                tstore = bench_qa.MemoryStore(Path(ttmp) / "tuning-v1.db")
+                try:
+                    tuning_engine = evalset.build_engine(tstore)
+                    tuning_full = evalset2.run_tuning(tuning_engine)
+                finally:
+                    tstore.close()
+            axes_summary: dict = {}
+            drop_keys = {"per_query", "per_scenario", "per_tier"}
+
+            def summarize(obj):
+                if isinstance(obj, dict):
+                    return {
+                        k: summarize(v) for k, v in obj.items()
+                        if k not in drop_keys
+                    }
+                if isinstance(obj, list):
+                    return [summarize(v) for v in obj]
+                if isinstance(obj, float):
+                    return round(obj, 4)
+                return obj
+
+            axes_summary = {
+                name: summarize(axis)
+                for name, axis in tuning_full["axes"].items()
+            }
+            tuning_snapshot = {
+                "version": tuning_full["version"],
+                "axes_summary": axes_summary,
+            }
+        except Exception as exc:  # noqa: BLE001 —— 快照失败不拖基线主链
+            tuning_snapshot = {"error": str(exc)}
+
     return {
         "ok": True,
         "schema_version": SCHEMA_VERSION,
@@ -256,6 +328,8 @@ def run_baselines(args) -> dict:
             "naive_rag_k": NAIVE_RAG_K,
             "hist_max_chars": HIST_MAX_CHARS,
             "recall_limit": bench_qa.RECALL_LIMIT,
+            "sample": args.sample,
+            "seed": args.seed,
             "bench_schemas": [bench["schema_version"] for bench in benches],
             "fingerprints": [bench["source_fingerprint"] for bench in benches],
             "personas": len(persona_ids),
@@ -267,6 +341,7 @@ def run_baselines(args) -> dict:
             "usage": usage_total,
         },
         "strategies": strategies_out,
+        "tuning_snapshot": tuning_snapshot,
         "rows": rows,
     }
 
@@ -299,6 +374,164 @@ def _build_engine(args, store):
     )
 
 
+def run_repair(args, baseline_path: str) -> dict:
+    """修复轮：只重做初跑的失败行（管线缺陷不冒充策略差距）。
+
+    - 作答为空的行：按 (persona, strategy) 重建引擎并 ingest，重算上
+      下文后整行重跑（作答+裁判）；
+    - 裁判解析失败且作答非空的行：仅重判（作答原文不动）。
+    rubric 语义零改动（resource 限额与一次空回复重试为传输级修复）；
+    修复行打 repair 审计标记，聚合按修复后全量重算。"""
+
+    started = time.monotonic()
+    raw = json.loads(Path(baseline_path).read_text(encoding="utf-8"))
+    benches = [bench_qa.load_bench(path) for path in args.bench]
+    criteria_by_id = {
+        item["id"]: item.get("criteria") or "按参考答案要点判分。"
+        for bench in benches
+        for item in bench["items"]
+    }
+    personas = {
+        pid: persona
+        for bench in benches
+        for pid, persona in bench["personas"].items()
+    }
+    items_by_id = {
+        item["id"]: item
+        for bench in benches
+        for item in bench["items"]
+    }
+
+    if args.mode == "fake":
+        answer_model = args.model or "fake-model"
+    else:
+        from agent.config import Config
+        from agent.provider import LLMProvider
+
+        config = Config.load(Path(args.config))
+        if not config.api_key or not config.embedding_api_key:
+            raise ValueError("修复轮 real 模式需要 api_key/embedding_api_key")
+        provider = LLMProvider(api_key=config.api_key, base_url=config.base_url)
+        answer_model = args.model or config.model
+    deadline = time.monotonic() + args.budget_minutes * 60.0
+    workdir = Path(tempfile.mkdtemp(prefix="isla-repair-"))
+
+    rows = raw["rows"]
+    rejudge_rows = [
+        r for r in rows
+        if "裁判输出解析失败" in r["judge"]["rationale"] and r["answer"].strip()
+    ]
+    rerun_rows = [r for r in rows if not r["answer"].strip()]
+    rerun_keys = sorted({(r["persona"], r["strategy"]) for r in rerun_rows})
+
+    usage_total = {"prompt_tokens": 0, "completion_tokens": 0,
+                   "total_tokens": 0, "requests": 0}
+
+    async def _flow():
+        # 1) 仅重判（作答原文不动）
+        for row in rejudge_rows:
+            item = items_by_id[row["id"]]
+            response = await bench_qa_judge_call(
+                provider, answer_model, item, row["answer"],
+                criteria_by_id.get(row["id"]), args, deadline,
+            )
+            _accumulate(usage_total, response.usage)
+            score, rationale = bench_qa._parse_judge(response.content or "")
+            row["judge"] = {"score": score, "rationale": rationale}
+            row["repair"] = {"rejudged": True}
+        # 2) 空作答行：重建引擎重跑整行（建库/ingest 同步内联，sqlite
+        # 不跨线程）
+        for pid, strategy in rerun_keys:
+            store = bench_qa.MemoryStore(
+                Path(workdir) / f"repair-{pid}-{strategy}.db"
+            )
+            engine = _build_engine(args, store)
+            bench_qa.ingest_persona(engine, personas[pid])
+            try:
+                strategy_fn = STRATEGIES[strategy]
+                for row in rerun_rows:
+                    if (row["persona"], row["strategy"]) != (pid, strategy):
+                        continue
+                    item = items_by_id[row["id"]]
+                    context = strategy_fn(engine, item["question"])
+                    fresh = await bench_qa.answer_with_context(
+                        item, context, provider, answer_model, args, deadline,
+                    )
+                    _accumulate(usage_total, fresh.pop("answer_usage"))
+                    _accumulate(usage_total, fresh.pop("judge_usage"))
+                    fresh["strategy"] = strategy
+                    fresh["score"] = fresh["judge"]["score"]
+                    fresh["repair"] = {"reanswered": True, "row": row["id"]}
+                    row.clear()
+                    row.update(fresh)
+            finally:
+                store.close()
+        return rows
+
+    rows = asyncio.run(_flow())
+
+    strategies_out = {}
+    aggregate: dict[str, dict] = {}
+    for row in rows:
+        bucket = aggregate.setdefault(row["strategy"], {})
+        bucket.setdefault(row["ability"], []).append(row["score"])
+    for sid in STRATEGY_IDS:
+        bucket = aggregate.get(sid, {})
+        scores = [s for per in bucket.values() for s in per]
+        strategies_out[sid] = {
+            "abilities": {
+                ability: sum(per) / len(per)
+                for ability, per in sorted(bucket.items())
+            },
+            "overall": sum(scores) / len(scores) if scores else 0.0,
+        }
+    raw["strategies"] = strategies_out
+    raw["meta"]["repair"] = {
+        "rejudged": len(rejudge_rows),
+        "reanswered": len(rerun_rows),
+        "usage": usage_total,
+        "elapsed_seconds": round(time.monotonic() - started, 1),
+        "workdir": str(workdir),
+        "notes": "修复轮：answer/judge max_tokens 1024/512→2048/1024 + "
+                 "一次空回复重试（传输级）；rubric 语义零改动",
+    }
+    return raw
+
+
+def _accumulate(usage_total: dict, usage: dict | None) -> None:
+    if not usage:
+        return
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        usage_total[key] += int(usage.get(key) or 0)
+    usage_total["requests"] += 1
+
+
+async def bench_qa_judge_call(provider, model, item, answer, criteria, args, deadline):
+    """仅裁判调用（复用冻结 rubric；传输级重试在 guarded 内）。"""
+    import asyncio as _asyncio
+
+    if time.monotonic() > deadline:
+        raise TimeoutError("修复轮总预算耗尽")
+    async def once():
+        return await _asyncio.wait_for(
+            provider.chat(
+                messages=[{"role": "user", "content": json.dumps({
+                    "question": item["question"],
+                    "reference": item["reference"],
+                    "criteria": criteria or "按参考答案要点判分。",
+                    "answer": answer,
+                }, ensure_ascii=False)}],
+                tools=[], model=model, max_tokens=1024,
+                system=bench_qa.JUDGE_SYSTEM_PROMPT,
+            ),
+            timeout=args.timeout,
+        )
+    response = await once()
+    if not (response.content or "").strip():
+        response = await once()
+    return response
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="基线矩阵：五行记忆策略 × 中文基准 → 基线 Z（JSON）")
@@ -313,8 +546,19 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Isla 配置路径（real 模式；不打印内容）")
     parser.add_argument("--out", default="benchmarks/baseline-z.json",
                         help="产出路径（baseline-z-v1）")
+    parser.add_argument("--repair", default="",
+                        help="修复模式：指定初跑 baseline-z.json，只重做失败行"
+                             "（裁判解析失败仅重判；空作答整行重跑）")
     parser.add_argument("--limit", type=int, default=0,
                         help="只跑前 N 题 × 五策略（试跑；0=全量）")
+    parser.add_argument("--sample", type=int, default=0,
+                        help="esmem 题按能力分层抽样 N 题（companion 全保留；"
+                             "0=全量。真实跑控制时长用）")
+    parser.add_argument("--seed", type=int, default=20260922,
+                        help="分层抽样种子（指纹成分）")
+    parser.add_argument("--no-tuning", dest="with_tuning",
+                        action="store_false", default=True,
+                        help="跳过 Isla 行的调优层快照（默认附带）")
     parser.add_argument("--persona", action="append", default=None,
                         help="只跑指定 persona（可重复；大语料分批跑用）")
     parser.add_argument("--timeout", type=float, default=120.0,
@@ -329,7 +573,10 @@ def main(argv: list[str] | None = None) -> int:
     if not args.bench:
         args.bench = ["benchmarks/esmem-zh.json", "benchmarks/companion-zh.json"]
     try:
-        out = run_baselines(args)
+        if args.repair:
+            out = run_repair(args, args.repair)
+        else:
+            out = run_baselines(args)
         out["meta"]["out"] = args.out
         validate_baseline_output(out)
     except Exception as exc:  # noqa: BLE001 —— CLI 边界统一 fail-loud JSON
@@ -340,7 +587,8 @@ def main(argv: list[str] | None = None) -> int:
     out_path.write_text(
         json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8"
     )
-    print(json.dumps(out, ensure_ascii=False))
+    print(json.dumps({"ok": True, "meta": out["meta"],
+                      "strategies": out["strategies"]}, ensure_ascii=False))
     return 0
 
 

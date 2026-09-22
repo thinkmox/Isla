@@ -388,19 +388,27 @@ async def answer_with_context(
     criteria = item.get("criteria") or "按参考答案要点判分。"
 
     async def guarded(system: str, user: str, max_tokens: int):
-        return await asyncio.wait_for(
-            provider.chat(
-                messages=[{"role": "user", "content": user}],
-                tools=[], model=answer_model, max_tokens=max_tokens,
-                system=system,
-            ),
-            timeout=args.timeout,
-        )
+        async def once():
+            return await asyncio.wait_for(
+                provider.chat(
+                    messages=[{"role": "user", "content": user}],
+                    tools=[], model=answer_model, max_tokens=max_tokens,
+                    system=system,
+                ),
+                timeout=args.timeout,
+            )
+
+        # 传输级空回复重试（一次）：内容为空多半是生成预算被推理吃尽
+        # 或流异常，重试一次以区分管线缺陷与真实作答
+        response = await once()
+        if not (response.content or "").strip():
+            response = await once()
+        return response
 
     answer_resp = await guarded(
         ANSWER_SYSTEM_PROMPT,
         f"【记忆】\n{context or '（无可用记忆）'}\n\n【用户问题】\n{item['question']}",
-        max_tokens=1024,
+        max_tokens=2048,
     )
     answer = (answer_resp.content or "").strip()
     judge_resp = await guarded(
@@ -411,7 +419,7 @@ async def answer_with_context(
             "criteria": criteria,
             "answer": answer,
         }, ensure_ascii=False),
-        max_tokens=512,
+        max_tokens=1024,
     )
     score, rationale = _parse_judge(judge_resp.content or "")
     return {
