@@ -55,6 +55,12 @@ SURPRISE_GAIN = 1.0
 INJECT_MAX_CHARS = 12_000
 # 外部种子持久化键（metadata 表，JSON）
 EXTERNAL_SEED_STATE_KEY = "external_seed_state"
+# hub 序号空间墙（night19-hub-id）：turn 节点 id 连续递增自 [0,1e6)，
+# hub 一律分配在 [1e6,∞) 且按 max(现有 hub)+1 单调续接——新分配的 hub
+# id 与存量/后续 turn id 结构性无撞（常规设计 turn_count+event + 增长时
+# 重映射 hub id；Isla 持久库不重映射，改用 id 空间分段）。存量老 hub
+# id 原样保留不迁移（迁移工具留 night20 评估）。
+HUB_NODE_BASE = 1_000_000
 
 
 def _parse_time(value: str) -> datetime:
@@ -995,7 +1001,12 @@ class MemoryEngine:
         raw = [(node, weight * write_gain) for node, weight in support]
         total = math.fsum(weight for _, weight in raw)
         scale = min(1.0, self.config.recurrent_budget / total)
-        hub_node = self.store.turn_count() + event
+        # night19-hub-id：hub id 从 [HUB_NODE_BASE,∞) 按 max(现有 hub)+1
+        # 单调续接（确定性、重启续接：只依赖 store 内已存 hub 集合），
+        # 与 turn id 空间 [0,HUB_NODE_BASE) 结构性无撞；原式
+        # turn_count+event 会把 hub id 落进后续 turn 的连续 id 轨道
+        # （night18 调优层实测奇数位撞号污染种子扩散区）
+        hub_node = max(max(self.hubs, default=-1) + 1, HUB_NODE_BASE)
         support_by_node = dict(support)
         external_total = math.fsum(
             self.current_external.get(node, 0.0) for node, _ in raw

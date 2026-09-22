@@ -69,7 +69,8 @@ def test_hubs_and_membership_emerge_after_three_commits(tmp_path):
     assert len(hubs) >= 2  # 第 2、3 次 commit 各产出一个 hub
     memberships = _membership_edges(store)
     assert len(memberships) >= 2 * len(hubs)
-    # hub 命名空间：node_id = turn_count + event，与 turn 节点不冲突
+    # hub 命名空间：night19 起 hub id 从 [HUB_NODE_BASE,∞) 单调分配，
+    # 与 turn 节点不冲突（原 turn_count+event 式已退役）
     for hub in hubs:
         assert hub.node_id >= store.turn_count()
         members = engine.hub_members(hub.node_id)
