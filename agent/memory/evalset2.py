@@ -21,13 +21,14 @@ embedding 纯 top-k 余弦、同窗口、不经图扩散）对比——图结构
 """
 from __future__ import annotations
 
+import math
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import evalset
 from .engine import MemoryEngine, _dot
-from .model import MemoryConfig
+from .model import TEMPORAL_FORWARD, MemoryConfig
 from .store import MemoryStore
 
 TUNING_VERSION = "v2.0"
@@ -240,11 +241,441 @@ def run_indirect_axis(
     }
 
 
+# ── 轴 3 · 干扰竞争轴（同域近似干扰，0/N/K 档位排名衰减曲线）──────
+# 场景族：目标记忆在前，K 条同域近似干扰在后；干扰向量 = α·e_target +
+# β·e_i（受控相似度，确定性）——干扰与查询同域但指向不同内容。机械
+# 判分：目标排名随干扰档位的衰减曲线（engine vs naive 同列）。
+
+INTERFERE_TARGET_TOPIC = "项目验收"
+INTERFERE_DISTRACTOR_TOPICS: tuple[str, ...] = (
+    "项目章程", "项目预算", "项目复盘", "项目排期", "项目风险",
+)
+INTERFERE_TIERS: tuple[int, ...] = (0, 2, 5)
+INTERFERE_QUERY = "上次项目验收的结论是什么"
+INTERFERE_TARGET_TEXT = "项目验收通过了，客户当场签了字"
+INTERFERE_ASSISTANT = "嗯，这条也记下了。"
+
+
+class InterfereEmbedder:
+    """干扰轴确定性 embedder：干扰向量与查询共享受控相似度 α。
+
+    语料/查询文本 → 正交基或受控混合向量：目标词 → e_0；干扰词 i →
+    α·e_0 + β·e_i（α²+β²=1 已单位化，L2 下即余弦）；未匹配 → filler。"""
+
+    ALPHA = 0.8
+    BETA = 0.6
+
+    def __init__(self, distractors: tuple[str, ...]) -> None:
+        self._distractors = tuple(distractors)
+        self.dim = 2 + len(self._distractors)
+
+    def _unit(self, index: int) -> tuple[float, ...]:
+        vec = [0.0] * self.dim
+        vec[index] = 1.0
+        return tuple(vec)
+
+    def embed(self, text: str) -> tuple[float, ...]:
+        return self.embed_batch([text])[0]
+
+    def embed_batch(self, texts: list[str]) -> list[tuple[float, ...]]:
+        alpha, beta = self.ALPHA, self.BETA
+        norm = math.sqrt(alpha * alpha + beta * beta)
+        out: list[tuple[float, ...]] = []
+        for text in texts:
+            index = next(
+                (i for i, d in enumerate(self._distractors) if d in text), None
+            )
+            if index is not None:
+                vec = [0.0] * self.dim
+                vec[0] = alpha / norm
+                vec[2 + index] = beta / norm
+                out.append(tuple(vec))
+            elif INTERFERE_TARGET_TOPIC in text:
+                out.append(self._unit(0))
+            else:
+                out.append(self._unit(1))
+        return out
+
+
+def build_interfere_engine(
+    store: MemoryStore,
+    distractor_count: int,
+    *,
+    config: MemoryConfig | None = None,
+) -> MemoryEngine:
+    """干扰轴语料：目标记忆在前 + N 条同域近似干扰在后（确定性 commit）。"""
+
+    distractors = INTERFERE_DISTRACTOR_TOPICS[:distractor_count]
+    engine = MemoryEngine(store, InterfereEmbedder(distractors), config or MemoryConfig())
+    turns = [(INTERFERE_TARGET_TOPIC, INTERFERE_TARGET_TEXT)] + [
+        (topic, f"{topic}的文档我先归档到共享盘了") for topic in distractors
+    ]
+    for index, (_topic, user_text) in enumerate(turns):
+        started_at = (
+            TUNING_BASE_TIME + timedelta(seconds=TUNING_STEP_SECONDS * index)
+        ).isoformat()
+        engine.commit_turn(
+            TUNING_CHANNEL, user_text, INTERFERE_ASSISTANT, started_at=started_at,
+        )
+    return engine
+
+
+def run_interference_axis(
+    engine: MemoryEngine | None = None,
+    *,
+    config: MemoryConfig | None = None,
+    limit: int = TUNING_LIMIT,
+) -> dict:
+    """干扰竞争轴：0/N/K 干扰档位下目标排名衰减曲线（engine vs naive）。"""
+
+    effective_config = config or (engine.config if engine else None) or MemoryConfig()
+    per_tier: list[dict] = []
+    with tempfile.TemporaryDirectory(prefix="isla-tuning-") as tmp:
+        for tier in INTERFERE_TIERS:
+            store = MemoryStore(Path(tmp) / f"interfere-{tier}.db")
+            try:
+                tier_engine = build_interfere_engine(
+                    store, tier, config=effective_config
+                )
+                hits = tier_engine.recall(INTERFERE_QUERY, limit=limit)
+                engine_rank = _rank_of(
+                    [hit.node_id for hit in hits], 0
+                )
+                naive_order = [
+                    node for node, _ in naive_topk(tier_engine, INTERFERE_QUERY, limit)
+                ]
+                naive_rank = _rank_of(naive_order, 0)
+                per_tier.append({
+                    "tier": tier,
+                    "turns": 1 + tier,
+                    "engine_rank": engine_rank,
+                    "naive_rank": naive_rank,
+                })
+            finally:
+                store.close()
+    return {
+        "query": INTERFERE_QUERY,
+        "target_topic": INTERFERE_TARGET_TOPIC,
+        "tiers": list(INTERFERE_TIERS),
+        "alpha": InterfereEmbedder.ALPHA,
+        "engine_ranks": [row["engine_rank"] for row in per_tier],
+        "naive_ranks": [row["naive_rank"] for row in per_tier],
+        "per_tier": per_tier,
+    }
+
+
+# ── 轴 4 · 等预算轴（给定字符预算的上下文选择命中率）─────────────
+# 场景族：相关目标记忆在前（旧），无关近期填充在后（新、长）。机械判
+# 分：同一字符预算下，引擎序选择器（直答/权重优先，即 context_block
+# 注入序）vs 尾部截断（最近优先）的目标命中率。
+
+BUDGET_TARGET_TOPIC = "复查"
+BUDGET_TARGET_TEXT = "复查约在下周三上午，记得空腹去抽血"
+BUDGET_FILLER_TOPICS: tuple[str, ...] = (
+    "聚会", "理发", "快递", "充电", "菜单", "路由",
+)
+BUDGET_FILLER_TEXTS: dict[str, str] = {
+    "聚会": "周末聚会定在朋友新家，大家商量着每人带一道菜，饭后还有桌游环节，估计要玩到半夜才散场",
+    "理发": "理发店办卡后每次都要提前两天预约，周六上午人多最好避开，常去的老师只在一三五值班",
+    "快递": "快递柜放满了会转到代收点，取件码别删，大件包裹直接放前台签收，晚上回去顺手带上楼",
+    "充电": "充电宝在客厅抽屉第二个格子里，阅读器的线在书房架子上，出行前一夜记得全部充满电",
+    "菜单": "菜单定了六菜一汤，冷菜提前两小时备好，硬菜最后出锅，记得给不吃香菜的人单独留一份",
+    "路由": "路由器重启后要等三分钟再连，访客网络的密码是门牌号后四位，信号差就把信道换到十一",
+}
+BUDGET_QUERY = "复查要做什么准备"
+BUDGET_ASSISTANT = "好，这条记下了。"
+BUDGET_FILLER_TIERS: tuple[int, ...] = (2, 4, 6)
+
+
+def _turn_cost(user_text: str, assistant_text: str) -> int:
+    """等预算口径：一条 turn 的上下文字符成本（user + assistant 全文）。"""
+    return len(user_text) + len(assistant_text)
+
+
+def build_budget_engine(
+    store: MemoryStore,
+    filler_count: int,
+    *,
+    config: MemoryConfig | None = None,
+) -> MemoryEngine:
+    """等预算轴语料：目标在前（旧）+ filler_count 条近期长填充在后。"""
+
+    topics = (BUDGET_TARGET_TOPIC,) + BUDGET_FILLER_TOPICS[:filler_count]
+    engine = MemoryEngine(
+        store, evalset.TopicEmbedder(topics), config or MemoryConfig()
+    )
+    turns = [(BUDGET_TARGET_TOPIC, BUDGET_TARGET_TEXT)] + [
+        (topic, BUDGET_FILLER_TEXTS[topic])
+        for topic in BUDGET_FILLER_TOPICS[:filler_count]
+    ]
+    for index, (_topic, user_text) in enumerate(turns):
+        started_at = (
+            TUNING_BASE_TIME + timedelta(seconds=TUNING_STEP_SECONDS * index)
+        ).isoformat()
+        engine.commit_turn(
+            TUNING_CHANNEL, user_text, BUDGET_ASSISTANT, started_at=started_at,
+        )
+    return engine
+
+
+def _select_under_budget(
+    ordered_texts: list[tuple[int, str, str]], budget: int
+) -> list[int]:
+    """按给定顺序装入预算（整体超预算的条目跳过，不截断单条）。"""
+
+    used = 0
+    selected: list[int] = []
+    for node_id, user_text, assistant_text in ordered_texts:
+        cost = _turn_cost(user_text, assistant_text)
+        if used + cost <= budget:
+            selected.append(node_id)
+            used += cost
+    return selected
+
+
+def run_budget_axis(
+    engine: MemoryEngine | None = None,
+    *,
+    config: MemoryConfig | None = None,
+    limit: int = TUNING_LIMIT,
+) -> dict:
+    """等预算轴：预算内引擎序选择器 vs 尾部截断的目标命中率。"""
+
+    effective_config = config or (engine.config if engine else None) or MemoryConfig()
+    per_scenario: list[dict] = []
+    with tempfile.TemporaryDirectory(prefix="isla-tuning-") as tmp:
+        for filler_count in BUDGET_FILLER_TIERS:
+            store = MemoryStore(Path(tmp) / f"budget-{filler_count}.db")
+            try:
+                scen_engine = build_budget_engine(
+                    store, filler_count, config=effective_config
+                )
+                turns = {
+                    turn.node_id: turn for turn in scen_engine.store.load_turns()
+                }
+                filler_costs = [
+                    _turn_cost(
+                        turns[node].user_text, turns[node].assistant_text
+                    )
+                    for node in range(1, filler_count + 1)
+                ]
+                budget = sum(filler_costs)  # 预算=全部近期填充成本之和
+                hits = scen_engine.recall(BUDGET_QUERY, limit=limit)
+                engine_order = [
+                    (hit.node_id, turns[hit.node_id].user_text,
+                     turns[hit.node_id].assistant_text)
+                    for hit in hits
+                ]
+                tail_order = [
+                    (node, turns[node].user_text, turns[node].assistant_text)
+                    for node in sorted(turns, key=lambda n: turns[n].started_at,
+                                       reverse=True)
+                ]
+                engine_selected = _select_under_budget(engine_order, budget)
+                tail_selected = _select_under_budget(tail_order, budget)
+                engine_included = 0 in engine_selected
+                tail_included = 0 in tail_selected
+                per_scenario.append({
+                    "fillers": filler_count,
+                    "budget_chars": budget,
+                    "engine_included": engine_included,
+                    "tail_included": tail_included,
+                })
+            finally:
+                store.close()
+    total = len(per_scenario)
+    return {
+        "query": BUDGET_QUERY,
+        "target_topic": BUDGET_TARGET_TOPIC,
+        "filler_tiers": list(BUDGET_FILLER_TIERS),
+        "engine_included_rate": (
+            sum(1 for row in per_scenario if row["engine_included"]) / total
+        ),
+        "tail_truncation_included_rate": (
+            sum(1 for row in per_scenario if row["tail_included"]) / total
+        ),
+        "per_scenario": per_scenario,
+    }
+
+
+# ── 轴 5 · 动力学锚点轴（行为断言指标化：pass/fail + 数值）────────
+# 三个锚点直测写路径动力学（读路径之外的调优前提）：
+# - 遗忘锚：retention 生存函数对 age 单调不增；久置边可及性 < 1
+#   （forgetting_enabled=False 时恒 1，锚点如实记 fail——开关归因）。
+# - 复固锚：重逢（新 turn 携带两端外部种子）后边权重回升、
+#   last_support 推进（renewal 部分再固化）。
+# - 门控锚：被历史完全预测的 cue（surprise 残差 0 → write_gain<=0）
+#   不写新印迹（无新时间边/无新 hub），既有边只适应。
+
+ANCHOR_FORGETTING_TOPICS: tuple[str, ...] = ("晨跑", "拉伸")
+ANCHOR_RECONS_TOPICS: tuple[str, ...] = ("健身", "饮食")
+ANCHOR_GATING_TOPICS: tuple[str, ...] = ("橘子", "香蕉")
+ANCHOR_ASSISTANT = "嗯嗯，先记着。"
+
+
+def _commit_series(
+    engine: MemoryEngine, texts: list[str], gaps_seconds: list[float]
+) -> None:
+    """按给定间隔序列 commit 文本列表（显式 started_at，确定性）。"""
+
+    elapsed = 0.0
+    for index, text in enumerate(texts):
+        if index > 0:
+            elapsed += gaps_seconds[index - 1]
+        started_at = (
+            TUNING_BASE_TIME + timedelta(seconds=elapsed)
+        ).isoformat()
+        engine.commit_turn(TUNING_CHANNEL, text, ANCHOR_ASSISTANT, started_at=started_at)
+
+
+def _forward_edge(engine: MemoryEngine, source: int, target: int):
+    edge_id = engine._lookup.get((TEMPORAL_FORWARD, source, target))
+    return engine._edges[edge_id] if edge_id is not None else None
+
+
+def _run_forgetting_anchor(config: MemoryConfig) -> dict:
+    ages = (0.0, 86400.0, 7 * 86400.0, 30 * 86400.0, 180 * 86400.0)
+    with tempfile.TemporaryDirectory(prefix="isla-tuning-") as tmp:
+        store = MemoryStore(Path(tmp) / "anchor-forget.db")
+        try:
+            engine = MemoryEngine(
+                store,
+                evalset.TopicEmbedder(ANCHOR_FORGETTING_TOPICS),
+                config,
+            )
+            _commit_series(
+                engine,
+                ["晨跑五公里的配速怎么提", "拉伸要在运动后做还是运动前做", "换季衣物收纳有什么窍门"],
+                [6 * 3600.0, 30 * 86400.0],
+            )
+            # 学到小时级复发尺度（prepare_retrieval 语义的离线等价）
+            engine._observe_recurrence(3600.0, credit=1.0)
+            engine._observe_recurrence(7200.0, credit=1.0)
+            survivals = [engine.recurrence_survival(age) for age in ages]
+            monotone = all(
+                before >= after for before, after in zip(survivals, survivals[1:])
+            )
+            edge = _forward_edge(engine, 0, 1)
+            retention = engine.retention_factor(edge) if edge else None
+            return {
+                "pass": bool(monotone and retention is not None and retention < 1.0),
+                "survival_ages_seconds": list(ages),
+                "survival_values": survivals,
+                "monotone_nonincreasing": monotone,
+                "old_edge_retention": retention,
+                "forgetting_enabled": config.forgetting_enabled,
+            }
+        finally:
+            store.close()
+
+
+def _run_reconsolidation_anchor(config: MemoryConfig) -> dict:
+    with tempfile.TemporaryDirectory(prefix="isla-tuning-") as tmp:
+        store = MemoryStore(Path(tmp) / "anchor-recons.db")
+        try:
+            engine = MemoryEngine(
+                store,
+                evalset.TopicEmbedder(ANCHOR_RECONS_TOPICS),
+                config,
+            )
+            _commit_series(
+                engine,
+                ["健身后补充蛋白质的效果最好", "饮食里碳水比例怎么安排合理", "今晚想早点休息"],
+                [6 * 3600.0, 6 * 3600.0],
+            )
+            edge = _forward_edge(engine, 0, 1)
+            weight_before = edge.weight
+            support_before = edge.last_support_seconds
+            # 重逢：新 turn 的 pre-turn 召回同时命中两端（外部种子语义）
+            gap = 86400.0
+            started_at = (
+                TUNING_BASE_TIME + timedelta(seconds=12 * 3600.0 + gap)
+            ).isoformat()
+            engine.commit_turn(
+                TUNING_CHANNEL,
+                "今晚想早点休息",
+                ANCHOR_ASSISTANT,
+                started_at=started_at,
+                evidence={0: 1.0, 1: 1.0},
+            )
+            return {
+                "pass": bool(
+                    edge.weight > weight_before
+                    and edge.last_support_seconds > support_before
+                ),
+                "weight_before": weight_before,
+                "weight_after": edge.weight,
+                "last_support_before": support_before,
+                "last_support_after": edge.last_support_seconds,
+            }
+        finally:
+            store.close()
+
+
+def _run_gating_anchor(config: MemoryConfig) -> dict:
+    with tempfile.TemporaryDirectory(prefix="isla-tuning-") as tmp:
+        store = MemoryStore(Path(tmp) / "anchor-gate.db")
+        try:
+            engine = MemoryEngine(
+                store,
+                evalset.TopicEmbedder(ANCHOR_GATING_TOPICS),
+                config,
+            )
+            repeat_text = "橘子买多了放冰箱能存多久"
+            _commit_series(
+                engine,
+                [repeat_text, "香蕉皮放黑了还能不能吃", repeat_text],
+                [6 * 3600.0, 6 * 3600.0],
+            )
+            cue = engine.embedder.embed(repeat_text)
+            write_gain = engine._query_surprise(
+                engine.store.load_turns()[:2], cue
+            )
+            new_engram_edges = sum(
+                1 for edge in engine._edges.values() if edge.created_event == 2
+            )
+            prior_engram_edges = sum(
+                1 for edge in engine._edges.values() if edge.created_event == 1
+            )
+            gated_hubs = sum(
+                1 for hub in engine.hubs.values() if hub.created_event == 2
+            )
+            return {
+                "pass": bool(
+                    write_gain == 0.0
+                    and new_engram_edges == 0
+                    and gated_hubs == 0
+                    and prior_engram_edges > 0
+                ),
+                "write_gain": write_gain,
+                "new_engram_edges": new_engram_edges,
+                "gated_hubs": gated_hubs,
+                "prior_engram_edges": prior_engram_edges,
+            }
+        finally:
+            store.close()
+
+
+def run_anchors_axis(
+    engine: MemoryEngine | None = None,
+    *,
+    config: MemoryConfig | None = None,
+) -> dict:
+    """动力学锚点轴：遗忘/复固/门控三锚的行为断言指标化。"""
+
+    effective_config = config or (engine.config if engine else None) or MemoryConfig()
+    return {
+        "forgetting": _run_forgetting_anchor(effective_config),
+        "reconsolidation": _run_reconsolidation_anchor(effective_config),
+        "gating": _run_gating_anchor(effective_config),
+    }
+
+
 # ── 统一入口 ─────────────────────────────────────────────────────
 
 
 def run_tuning(engine: MemoryEngine, *, limit: int = TUNING_LIMIT) -> dict:
-    """调优层统一入口：各轴 hit@k / mean_rank / per_query + 对照方对比。
+    """调优层统一入口：五轴 hit@k / mean_rank / per_query + 对照方对比。
 
     engine 为 v1 语料构建的引擎（基础抽取轴被测对象）；其余轴的辅助
     引擎继承 engine.config（灵敏度校准四配置经此传导到全部轴）。"""
@@ -257,5 +688,10 @@ def run_tuning(engine: MemoryEngine, *, limit: int = TUNING_LIMIT) -> dict:
             "indirect_association": run_indirect_axis(
                 config=engine.config, limit=limit
             ),
+            "interference": run_interference_axis(
+                config=engine.config, limit=limit
+            ),
+            "budget": run_budget_axis(config=engine.config, limit=limit),
+            "dynamic_anchors": run_anchors_axis(config=engine.config),
         },
     }

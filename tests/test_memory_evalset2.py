@@ -65,15 +65,16 @@ def test_assoc_corpus_hygiene():
 
 
 def test_run_tuning_axis_structure(tmp_path):
-    """run_tuning 骨架：版本/窗口/两轴齐备，engine 与 naive_topk 两侧
-    同形（hit@1/hit@3/mean_rank/per_query）。"""
+    """run_tuning 骨架：版本/窗口/轴齐备，engine 与 naive_topk 两侧
+    同形（hit@1/hit@3/mean_rank/per_query，带对照方的轴）。"""
 
     _store, engine = _make_v1_engine(tmp_path)
     result = evalset2.run_tuning(engine)
     assert result["version"] == evalset2.TUNING_VERSION
     assert result["limit"] == evalset.EVAL_LIMIT
-    assert set(result["axes"]) == {"basic_extraction", "indirect_association"}
-    for axis in result["axes"].values():
+    assert {"basic_extraction", "indirect_association"} <= set(result["axes"])
+    for name in ("basic_extraction", "indirect_association"):
+        axis = result["axes"][name]
         for side in ("engine", "naive_topk"):
             assert {"hit_at_1", "hit_at_3", "mean_rank", "per_query"} <= set(axis[side])
 
@@ -185,3 +186,89 @@ def test_v1_gate_untouched(tmp_path):
     assert result["hit_at_1"] == 1.0
     assert result["hit_at_3"] == 1.0
     assert result["mean_rank"] <= 2.0
+
+
+# ── 干扰竞争轴 / 等预算轴 / 动力学锚点轴（night18-axes）──────────
+
+
+def test_interference_decay_curve():
+    """干扰衰减曲线：engine 侧目标排名随 0/N/K 干扰档位衰减（近似干
+    扰 later-in-time 直答压制目标——读路径已知短板的机械呈现），naive
+    侧纯余弦恒 rank 1（受控相似度 α<1 压不过 1.0）。曲线分开 = 干扰
+    敏感性在案，T1 排序融合应有回拉效应。"""
+
+    axis = evalset2.run_interference_axis()
+    assert axis["tiers"] == [0, 2, 5]
+    assert axis["engine_ranks"] == [1, 3, 6]  # 1 + 直答干扰数（窗口内）
+    assert axis["naive_ranks"] == [1, 1, 1]
+    assert all(
+        engine > naive
+        for engine, naive in zip(axis["engine_ranks"][1:], axis["naive_ranks"][1:])
+    )
+    for row in axis["per_tier"]:
+        assert row["turns"] == 1 + row["tier"]
+
+
+def test_budget_selector_beats_tail_truncation():
+    """等预算轴：预算=全部近期填充成本之和的构造下，引擎序选择器
+    （直答/权重优先）命中目标，尾部截断（最近优先）被填充耗尽预算
+    漏掉目标——三档全分开，机械判分 1.0 vs 0.0。"""
+
+    axis = evalset2.run_budget_axis()
+    assert axis["filler_tiers"] == [2, 4, 6]
+    assert axis["engine_included_rate"] == 1.0
+    assert axis["tail_truncation_included_rate"] == 0.0
+    budgets = [row["budget_chars"] for row in axis["per_scenario"]]
+    assert budgets == sorted(budgets) and all(b > 0 for b in budgets)
+    for row in axis["per_scenario"]:
+        assert row["engine_included"] and not row["tail_included"]
+
+
+def test_dynamic_anchors_all_pass():
+    """动力学锚点（默认配置）：遗忘锚（生存单调 + 久置可及性下降）、
+    复固锚（权重回升 + last_support 推进）、门控锚（完全预测 cue
+    write_gain=0 不写新印迹、既有印迹仍在）全部 pass 并带数值。"""
+
+    anchors = evalset2.run_anchors_axis()
+    forget = anchors["forgetting"]
+    assert forget["pass"] and forget["monotone_nonincreasing"]
+    values = forget["survival_values"]
+    assert all(a >= b for a, b in zip(values, values[1:]))
+    assert 0.0 < forget["old_edge_retention"] < 1.0
+
+    recons = anchors["reconsolidation"]
+    assert recons["pass"]
+    assert recons["weight_after"] > recons["weight_before"]
+    assert recons["last_support_after"] > recons["last_support_before"]
+
+    gating = anchors["gating"]
+    assert gating["pass"]
+    assert gating["write_gain"] == 0.0
+    assert gating["new_engram_edges"] == 0 and gating["gated_hubs"] == 0
+    assert gating["prior_engram_edges"] > 0
+
+
+def test_forgetting_anchor_flips_with_switch():
+    """开关归因：forgetting_enabled=False 时遗忘锚如实 fail（retention
+    恒 1）——灵敏度校准矩阵里该轴的指针由开关拨动。"""
+
+    from agent.memory.model import MemoryConfig
+
+    anchors = evalset2.run_anchors_axis(
+        config=MemoryConfig(forgetting_enabled=False)
+    )
+    forget = anchors["forgetting"]
+    assert not forget["pass"]
+    assert forget["old_edge_retention"] == 1.0
+    assert forget["forgetting_enabled"] is False
+
+
+def test_run_tuning_has_five_axes(tmp_path):
+    """run_tuning 五轴齐活：基础抽取/间接联想/干扰/预算/锚点。"""
+
+    _store, engine = _make_v1_engine(tmp_path)
+    result = evalset2.run_tuning(engine)
+    assert set(result["axes"]) == {
+        "basic_extraction", "indirect_association",
+        "interference", "budget", "dynamic_anchors",
+    }
