@@ -222,12 +222,18 @@ def test_t1_off_is_legacy_time_desc_semantics():
 def test_t1_moves_strongly_bonded_memory_up():
     """T1 构造性案例（干扰轴）：近似干扰 later-in-time 压制目标的读路
     径短板在 λ=0 下呈衰减曲线 [1,3,6]；默认 λ=0.9 下目标（reserve
-    mass 最高 = 动力学键最强）前移回拉 [1,1,1]——权重高者前移。"""
+    mass 最高 = 动力学键最强）前移回拉 [1,1,1]——权重高者前移。
+    night19 sanction：双侧显式 sparse_weight=0.0（本测试归因 T1 开关；
+    sparse 默认开启后融合面只播对比峰值节点，λ=0 曲线被词项通道拉平
+    为 [1,1,1]——sparse 开行为由 test_memory_sparse 锚定并记校准矩
+    阵）。"""
 
     off = evalset2.run_interference_axis(
-        config=MemoryConfig(dynamics_rank_weight=0.0)
+        config=MemoryConfig(dynamics_rank_weight=0.0, sparse_weight=0.0)
     )
-    on = evalset2.run_interference_axis()  # 默认 dynamics_rank_weight=0.9
+    on = evalset2.run_interference_axis(
+        config=MemoryConfig(dynamics_rank_weight=0.9, sparse_weight=0.0)
+    )
     assert off["engine_ranks"] == [1, 3, 6]
     assert on["engine_ranks"] == [1, 1, 1]
     # tier0 单节点无序可动；tier1 起目标前移严格成立

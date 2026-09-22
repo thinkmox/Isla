@@ -29,7 +29,13 @@ class MemoryConfig:
     dynamics_rank_weight 为 night18 T1 追加（读路径排序融合系数，非
     原版动力学）：λ=0.0 关（lane 排序保持 night17 语义：时间降序）；
     λ∈(0,1] 开（lane 排序分 = (1−λ)·时间秩 + λ·动力学秩，动力学秩由
-    D = reserve mass × 有效权重峰值 派生）。默认值使 v1 golden 全绿。"""
+    D = reserve mass × 有效权重峰值 派生）。默认值使 v1 golden 全绿。
+
+    sparse_weight 为 night19 追加（读路径种子构造的词项通道配比，非
+    原版动力学）：0.0 关（种子 = dense 原始余弦，night18 行为逐位）；
+    >0 开（种子 = tail_surprisal(dense) + sparse_weight·tail_surprisal
+    (bm25)，原版 readout 双通道相加语义，sparse_weight 为 Isla 追加的
+    通道配比系数）。默认值使 v1 golden 全绿。"""
 
     restart: float = 0.25
     tolerance: float = 1e-7
@@ -39,6 +45,7 @@ class MemoryConfig:
     reverse_temporal_ratio: float = 0.25
     forgetting_enabled: bool = True
     dynamics_rank_weight: float = 0.9
+    sparse_weight: float = 1.0
     memory_db_path: str = MEMORY_DB_PATH
 
     def validate(self) -> None:
@@ -58,6 +65,8 @@ class MemoryConfig:
             raise ValueError("reverse_temporal_ratio must be in (0, 1)")
         if not 0.0 <= self.dynamics_rank_weight <= 1.0:
             raise ValueError("dynamics_rank_weight must be in [0, 1]")
+        if self.sparse_weight < 0.0:
+            raise ValueError("sparse_weight must be >= 0")
         if not self.memory_db_path:
             raise ValueError("memory_db_path cannot be empty")
 

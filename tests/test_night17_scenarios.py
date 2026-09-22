@@ -98,7 +98,10 @@ def test_a_golden_eval_green_under_new_dynamics(tmp_path):
     assert result["hit_at_1"] == 1.0
     assert result["hit_at_3"] == 1.0
     assert result["mean_rank"] <= 2.0
-    # 组合查询的双节点结构（direct + 图扩散）不变
+    # 组合查询的双节点结构：night19 sparse 通道默认开启后两节点均经
+    # 种子直达（dense 或 BM25 词项命中，direct=True）——原「次节点图
+    # 扩散 direct=False」语义被词项通道取代（sanction 记
+    # NOTES/plugin-assumptions night19）；golden 阈值原样未动
     combined = [
         row for row in result["per_query"] if len(row["expected"]) == 2
     ]
@@ -106,7 +109,7 @@ def test_a_golden_eval_green_under_new_dynamics(tmp_path):
     for row in combined:
         assert all(rank <= 3 for rank in row["ranks"].values())
         assert row["direct"][row["expected"][0]] is True
-        assert row["direct"][row["expected"][1]] is False
+        assert row["direct"][row["expected"][1]] is True
 
 
 # ── (b) 三机制已知值抽样复断言 ───────────────────────────────────

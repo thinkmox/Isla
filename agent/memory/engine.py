@@ -41,6 +41,7 @@ from .model import (
     RecallHit,
     Turn,
 )
+from . import sparse
 from .store import MemoryStore
 
 # 首 turn 延续回退值（night17 起 CONTINUATION_ACTIVITY 退役为回退值：
@@ -1118,14 +1119,16 @@ class MemoryEngine:
             self.last_external_seed_seconds = seeds_snapshot
 
     def recall(self, query_text: str, limit: int = 8) -> list[RecallHit]:
-        """召回：dense 种子 → residual_push 扩散 → 单通道取 limit 条。
+        """召回：种子（dense+词项融合）→ residual_push 扩散 → 单通道取
+        limit 条。
 
         只读不写库（可回滚帧内运行）；直接命中（seed>0）进左脑精确
         通道，仅靠图扩散到达的进右脑联想通道。night18 T1：lane 内排
         序融合动力学（dynamics_rank_weight>0 时按排序分 (1−λ)·时间秩 +
         λ·动力学秩排列，动力学秩由 D = reserve mass × 有效权重峰值派
-        生），lane 归属与 direct 语义不变。
-        """
+        生），lane 归属与 direct 语义不变。night19：种子构造升级为
+        dense+BM25 双通道融合面（sparse_weight，0 时与 night18 逐位
+        一致）。"""
 
         with self._read_frame():
             return self._recall_inner(query_text, limit)
@@ -1146,7 +1149,7 @@ class MemoryEngine:
         if not text or limit <= 0:
             return []
         query = self.embedder.embed(text)
-        seeds = self._dense_seeds(query)
+        seeds = self._recall_seeds(text, query)
         reserve = self._residual_push(seeds)
         turns = {turn.node_id: turn for turn in self.store.load_turns()}
         candidates: list[RecallHit] = []
@@ -1230,6 +1233,46 @@ class MemoryEngine:
             if scores and max(scores) > 0.0:
                 seeds[turn.node_id] = max(scores)
         return seeds
+
+    def _recall_seeds(
+        self, query_text: str, query: tuple[float, ...]
+    ) -> dict[int, float]:
+        """种子构造（night19-sparse-bm25，本轮唯一读路径改动面）：
+        dense 通道 + 词项通道的融合面。
+
+        sparse_weight=0（关）：seed = _dense_seeds 原始余弦，与 night18
+        逐位一致（零回归基线）。sparse_weight>0（开，默认）：seed =
+        tail_surprisal(dense) + sparse_weight·tail_surprisal(bm25)——
+        原版 readout._evidence_fields 的 current = current_dense +
+        current_bm25 双通道相加语义（tail_surprisal 校准面），通道配比
+        sparse_weight 为 Isla 追加系数（原版恒 1:1）。Isla 追加回退
+        （偏离记 docs/memory.md #7）：融合面全零（单文档
+        无对比/全语料同分的退化均匀语料，tail_surprisal 恒零）时回退
+        _dense_seeds——原版种子空缺由 basin/completion 结构兜底，Isla
+        种子是唯一检索驱动，不允许退化语料空召回。direct 语义
+        （seed>0）不变；T1 排序/_read_frame/_residual_push/
+        _dense_seeds 数值面零突变。"""
+
+        if self.config.sparse_weight <= 0.0:
+            return self._dense_seeds(query)
+        turns = self.store.load_turns()
+        documents = [
+            sparse.turn_terms(turn.user_text, turn.assistant_text)
+            for turn in turns
+        ]
+        dense = sparse.tail_surprisal(_dense_scores(turns, query))
+        lexical = sparse.tail_surprisal(
+            sparse.bm25_scores(documents, sparse.tokenize(query_text))
+        )
+        weight = self.config.sparse_weight
+        seeds: dict[int, float] = {}
+        for index, turn in enumerate(turns):
+            value = dense[index] + weight * lexical[index]
+            if value > 0.0:
+                seeds[turn.node_id] = value
+        if seeds:
+            return seeds
+        return self._dense_seeds(query)
 
     def _transitions(
         self, node_id: int

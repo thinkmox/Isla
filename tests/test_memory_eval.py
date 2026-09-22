@@ -102,8 +102,11 @@ def test_direct_queries_expected_node_precise_at_rank1(tmp_path):
 
 
 def test_combined_queries_both_nodes_in_top3(tmp_path):
-    """组合查询：两期望节点均进 top-3；首个直答 direct、次个图扩散
-    （direct=False）——右脑联想通道语义可观测。"""
+    """组合查询：两期望节点均进 top-3；night19 sparse 通道默认开启后
+    两节点均经种子直达（dense 或 BM25 词项命中，direct=True）——原
+    「次节点靠图扩散 direct=False」语义被词项通道取代（sanction 记
+    NOTES/plugin-assumptions night19）；golden 门阈值与组合题顺序断
+    言原样未动。"""
 
     _store, engine = _make_engine(tmp_path)
     result = evalset.run_eval(engine)
@@ -116,9 +119,9 @@ def test_combined_queries_both_nodes_in_top3(tmp_path):
         assert 1 <= row["ranks"][first] <= 3
         assert 1 <= row["ranks"][second] <= 3
         assert row["direct"][first] is True
-        assert row["direct"][second] is False
+        assert row["direct"][second] is True
         assert row["hit_at_3"]
-    # 语料把组合主题放尾部相邻位：扩散节点在 lane 时间降序中靠前
+    # 语料把组合主题放尾部相邻位：组合题顺序断言原样（night19 门）
     photo_garden = next(
         row for row in combined_rows if row["expected"] == ["摄影", "种花"]
     )
