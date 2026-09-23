@@ -174,14 +174,19 @@ def test_settle_every_advances_non_every_disables(tmp_path):
     assert settled["enabled"] == 1
     assert settled["next_fire"] > BASE + 5  # 对齐未来的下一间隔
 
-    once = store.add_job(
-        name="once", trigger="daily_at", anchor_time="09:00",
+    # night15 现场修复（sanctioned 语义变更）：daily_at 是逐日任务，
+    # settle 推进到锚点下一次而非停用（原实现把它当一次性，"每天"
+    # 任务只响一次即死——生产现场 16:00/16:20 早报播完即停的根因）
+    daily = store.add_job(
+        name="daily", trigger="daily_at", anchor_time="09:00",
         payload="早报", channel="qqbot", chat_id="c2c:owner",
         now=_local_epoch(0, 8))
-    store.settle(once["id"], ok=True, now=_local_epoch(0, 9))
-    done = store.get_job(once["id"])
-    assert done["enabled"] == 0  # 一次性触发过即 disabled
-    assert done["run_count"] == 1
+    store.settle(daily["id"], ok=True, now=_local_epoch(0, 9))
+    rolled = store.get_job(daily["id"])
+    assert rolled["enabled"] == 1
+    assert rolled["last_status"] == "done"
+    assert rolled["run_count"] == 1
+    assert rolled["next_fire"] == _local_epoch(1, 9)  # 明日同一锚点
 
     # 不存在的 job：静默无副作用
     store.settle("job_不存在", ok=True, now=BASE)

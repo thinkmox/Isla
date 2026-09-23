@@ -79,16 +79,16 @@ class ScheduleTool(Tool):
 
     name = "schedule"
     description = (
-        "创建一个定时任务，到点主动推送给用户。trigger=at：在 at_time"
-        "（ISO 时刻，如 2026-09-22T09:00:00）触发一次；trigger=every："
-        "每 interval_seconds 秒重复；trigger=daily_at：每天 anchor_time"
-        "（\"HH:MM\"）触发。mode=instant 到点直投 payload 文本；"
-        "mode=soft 到点由 AI 结合记忆就 payload 主题生成播报。"
-        "用户要早报/晚报/内容汇报（想汇报积累的 RSS 等内容源）时，"
-        "mode=soft 且 payload 以 digest: 开头（如 digest:早报）——到点"
-        "自动取出未读内容清单交 AI 挑选汇报；不带该前缀则是纯记忆播"
-        "报。修改已有任务没有编辑接口：取消后重建，重建前先用 "
-        "list_schedules 查看原 payload 并原样保留（尤其 digest: 前缀）。"
+        "创建或修改一个定时任务，到点主动推送给用户。trigger=at：在 "
+        "at_time（ISO 时刻，如 2026-09-22T09:00:00）触发一次；"
+        "trigger=every：每 interval_seconds 秒重复；trigger=daily_at："
+        "每天 anchor_time（\"HH:MM\"）触发。mode=instant 到点直投 "
+        "payload 文本；mode=soft 到点由 AI 结合记忆就 payload 主题生成"
+        "播报。用户要早报/晚报/内容汇报（想汇报积累的 RSS 等内容源）"
+        "时，mode=soft 且 payload 以 digest: 开头（如 digest:早报）——"
+        "到点自动取出未读内容清单交 AI 挑选汇报；不带该前缀则是纯记忆"
+        "播报。修改已有任务：传 job_id 即原地编辑，未给出的字段保留原"
+        "值（改时间/改 payload 都不必取消重建）；id 见 list_schedules。"
         "目标缺省取白名单唯一项。"
     )
     parameters = {
@@ -135,13 +135,22 @@ class ScheduleTool(Tool):
                 "description": "任务名（取消/列举用），缺省取 payload 前 16 字",
             },
         },
-        "required": ["trigger", "payload"],
-    }
+            "job_id": {
+                "type": "string",
+                "description": "传入即修改该任务：未给出的字段保留原值并"
+                    "重新启用（改时间/改 payload 不必取消重建）；id 见 "
+                    "list_schedules。缺省=新建任务",
+            },
+            "required": ["trigger", "payload"],
+        }
 
     def __init__(self, plugin: "SchedulerPlugin") -> None:
         self._plugin = plugin
 
     async def execute(self, **kwargs) -> str:
+        job_id = str(kwargs.get("job_id") or "").strip()
+        if job_id:
+            return await self._modify(kwargs, job_id)
         trigger = str(kwargs.get("trigger") or "")
         payload = str(kwargs.get("payload") or "").strip()
         mode = str(kwargs.get("mode") or "instant")
@@ -169,14 +178,47 @@ class ScheduleTool(Tool):
             f"mode={mode} → {channel}:{chat_id}"
         )
 
+    async def _modify(self, kwargs: dict, job_id: str) -> str:
+        """修改分支（night15 现场补丁）：只更新显式给出的字段，其余原
+        样保留——改时间不丢 payload；治理门（白名单）落在合并后的目
+        标上。"""
+        channel = kwargs.get("channel")
+        chat_id = kwargs.get("chat_id")
+        if bool(channel) != bool(chat_id):
+            return "错误：修改投递目标需同时给出 channel 与 chat_id"
+        updates: dict = {"job_id": job_id}
+        if channel is not None and chat_id is not None:
+            updates["channel"] = channel
+            updates["chat_id"] = chat_id
+        for key in ("name", "payload", "trigger", "mode", "at_time",
+                    "anchor_time"):
+            value = kwargs.get(key)
+            if value is not None and str(value).strip():
+                updates[key] = value
+        if kwargs.get("interval_seconds"):
+            updates["interval_seconds"] = int(kwargs["interval_seconds"])
+        try:
+            job = self._plugin.modify_job(**updates)
+        except ValueError as e:
+            return f"错误：{e}"
+        kept = ("payload 已更新" if "payload" in updates
+                else "payload 保留原值")
+        return (
+            f"已修改任务「{job['name']}」（id={job['id']}）："
+            f"trigger={job['trigger']}，下次触发 {_iso(job['next_fire'])}，"
+            f"mode={job['mode']} → {job['channel']}:{job['chat_id']}"
+            f"（{kept}）"
+        )
+
 
 class ListSchedulesTool(Tool):
     """列出当前定时任务。"""
 
     name = "list_schedules"
     description = (
-        "列出当前全部定时任务（id、名称、触发方式、下次触发时间、启用"
-        "状态、payload 预览——取消重建前先看它，别弄丢 digest: 前缀）。"
+        "列出当前全部定时任务（id、名称、触发方式与 daily_at 锚点、下"
+        "次触发时间、启用状态、上次结果（deferred=被全局冷却延后/"
+        "missed=错过宽限）、payload 预览）。"
     )
     parameters = {"type": "object", "properties": {}}
 
@@ -192,11 +234,16 @@ class ListSchedulesTool(Tool):
             nf = _iso(j["next_fire"]) if j["next_fire"] is not None else "-"
             payload = str(j.get("payload") or "")
             preview = (payload[:24] + "…") if len(payload) > 24 else payload
+            anchor = (f"（锚点 {j['anchor_time']}）"
+                      if j["trigger"] == "daily_at" and j.get("anchor_time")
+                      else "")
+            status = str(j.get("last_status") or "")
             lines.append(
-                f"{i}. {j['name']}（id={j['id']}）| {j['trigger']} | "
+                f"{i}. {j['name']}（id={j['id']}）| {j['trigger']}{anchor} | "
                 f"下次 {nf} | {'启用' if j['enabled'] else '已停'} | "
-                f"{j['mode']} → {j['channel']}:{j['chat_id']} | "
-                f"payload={preview}")
+                f"{j['mode']} → {j['channel']}:{j['chat_id']}"
+                + (f" | 上次 {status}" if status else "")
+                + f" | payload={preview}")
         return "\n".join(lines)
 
 
@@ -351,6 +398,35 @@ class SchedulerPlugin(Plugin):
 
     def cancel_job(self, id_or_name: str) -> int:
         return self.store.cancel_job(id_or_name)
+
+    def modify_job(self, job_id: str, *, name: str | None = None,
+                   payload: str | None = None, trigger: str | None = None,
+                   at_time=None, interval_seconds=None, anchor_time=None,
+                   mode: str | None = None, channel: str | None = None,
+                   chat_id: str | None = None,
+                   now: float | None = None) -> dict:
+        """编辑现有任务（night15 现场补丁）：治理门落在合并后的目标上
+        （白名单外拒绝，错误串同创建）；字段合并与 next_fire 重算在
+        store.update_job——改时间不再取消重建，payload 原样保留。"""
+        existing = self.store.get_job(job_id)
+        if existing is None:
+            raise ValueError(f"任务不存在: {job_id}")
+        target_channel = (channel if channel is not None
+                          else existing["channel"])
+        target_chat = (chat_id if chat_id is not None
+                       else existing["chat_id"])
+        if not self._target_allowed(target_channel, target_chat):
+            raise ValueError(
+                f"目标 {target_channel}:{target_chat} 未配置或不在 "
+                f"schedule_targets 白名单，已拒绝修改（主动消息白名单为 "
+                f"{self._targets or '空'}）")
+        if now is None:
+            now = self._now()
+        return self.store.update_job(
+            job_id, now=now, name=name, payload=payload, trigger=trigger,
+            at_time=at_time, interval_seconds=interval_seconds,
+            anchor_time=anchor_time, mode=mode, channel=channel,
+            chat_id=chat_id)
 
     def contribute_tools(self) -> list:
         """模型工具面（night13 sched13-tools）：建/列/取消三工具，实现

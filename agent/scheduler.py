@@ -173,6 +173,58 @@ class ScheduleStore:
         self._conn.commit()
         return self.get_job(job_id)
 
+    def update_job(self, job_id: str, *, now: float, name: str | None = None,
+                   payload: str | None = None, trigger: str | None = None,
+                   at_time: str | None = None,
+                   interval_seconds: int | None = None,
+                   anchor_time: str | None = None, mode: str | None = None,
+                   channel: str | None = None,
+                   chat_id: str | None = None) -> dict:
+        """编辑现有任务（night15 现场补丁）：只覆盖显式传入的字段，其余
+        原样保留——"改时间"从此不必取消重建，payload 不会被冲掉；编辑
+        即重新启用并重算 next_fire（时钟经 now 注入；trigger/mode/参数
+        校验同 add_job，非法值 ValueError 且不落库）。job_id 不存在 →
+        ValueError。"""
+        job = self.get_job(job_id)
+        if job is None:
+            raise ValueError(f"任务不存在: {job_id}")
+        merged = {
+            "name": job["name"] if name is None else name,
+            "payload": job["payload"] if payload is None else payload,
+            "trigger": job["trigger"] if trigger is None else trigger,
+            "mode": job["mode"] if mode is None else mode,
+            "channel": job["channel"] if channel is None else channel,
+            "chat_id": job["chat_id"] if chat_id is None else chat_id,
+            "at_time": job["at_time"] if at_time is None else at_time,
+            "interval_seconds": (job["interval_seconds"]
+                                 if interval_seconds is None
+                                 else interval_seconds),
+            "anchor_time": (job["anchor_time"] if anchor_time is None
+                            else anchor_time),
+        }
+        if merged["trigger"] not in TRIGGERS:
+            raise ValueError(f"trigger 必须是 {'/'.join(TRIGGERS)} 之一")
+        if merged["mode"] not in MODES:
+            raise ValueError(f"mode 必须是 {'/'.join(MODES)} 之一")
+        if not merged["payload"] or not str(merged["payload"]).strip():
+            raise ValueError("payload 不能为空")
+        next_fire = compute_next_fire(
+            merged["trigger"], at_time=merged["at_time"],
+            interval_seconds=merged["interval_seconds"],
+            anchor_time=merged["anchor_time"], now=now)
+        self._conn.execute(
+            "UPDATE jobs SET name = ?, payload = ?, trigger = ?, at_time = ?,"
+            " interval_seconds = ?, anchor_time = ?, mode = ?, channel = ?,"
+            " chat_id = ?, enabled = 1, next_fire = ?, last_status = '',"
+            " updated_at = ? WHERE id = ?",
+            (merged["name"], merged["payload"], merged["trigger"],
+             merged["at_time"], merged["interval_seconds"],
+             merged["anchor_time"], merged["mode"], merged["channel"],
+             merged["chat_id"], next_fire, _iso(now), job_id),
+        )
+        self._conn.commit()
+        return self.get_job(job_id)
+
     def cancel_job(self, id_or_name: str) -> int:
         """按 id 精确/前缀或 name 精确匹配取消（enabled=0），返回取消数。"""
         cur = self._conn.execute(
@@ -205,12 +257,24 @@ class ScheduleStore:
                  "done" if ok else "failed", _iso(now), job_id),
             )
         else:
-            # at / daily_at 一次性任务：触发过即完成，置 disabled
-            self._conn.execute(
-                "UPDATE jobs SET run_count = ?, enabled = 0,"
-                " last_status = ?, updated_at = ? WHERE id = ?",
-                (run_count, "done" if ok else "failed", _iso(now), job_id),
-            )
+            # at 一次性：触发过即完成置 disabled。daily_at 是逐日任务：
+            # 推进到锚点下一次（原实现把 daily_at 当一次性，"每天"任务
+            # 只响一次即停——night15 现场修复）
+            if job["trigger"] == "daily_at":
+                next_fire = compute_next_fire(
+                    "daily_at", anchor_time=job["anchor_time"], now=now)
+                self._conn.execute(
+                    "UPDATE jobs SET run_count = ?, next_fire = ?,"
+                    " last_status = ?, updated_at = ? WHERE id = ?",
+                    (run_count, next_fire,
+                     "done" if ok else "failed", _iso(now), job_id),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE jobs SET run_count = ?, enabled = 0,"
+                    " last_status = ?, updated_at = ? WHERE id = ?",
+                    (run_count, "done" if ok else "failed", _iso(now), job_id),
+                )
         self._conn.commit()
 
     # ── 查询 ─────────────────────────────────────────────────────
@@ -257,6 +321,15 @@ class ScheduleStore:
                     " updated_at = ? WHERE id = ?",
                     (next_fire, _iso(now), job["id"]),
                 )
+            elif job["trigger"] == "daily_at":
+                # daily_at 逐日：错过也推进到锚点下一次（不丢任务）
+                next_fire = compute_next_fire(
+                    "daily_at", anchor_time=job["anchor_time"], now=now)
+                self._conn.execute(
+                    "UPDATE jobs SET next_fire = ?, last_status = 'missed',"
+                    " updated_at = ? WHERE id = ?",
+                    (next_fire, _iso(now), job["id"]),
+                )
             else:
                 self._conn.execute(
                     "UPDATE jobs SET enabled = 0, last_status = 'missed',"
@@ -277,6 +350,14 @@ class ScheduleStore:
             next_fire = compute_next_fire(
                 "every", interval_seconds=job["interval_seconds"],
                 anchor_time=job["anchor_time"], now=now)
+            self._conn.execute(
+                "UPDATE jobs SET next_fire = ?, last_status = 'missed',"
+                " updated_at = ? WHERE id = ?",
+                (next_fire, _iso(now), job_id),
+            )
+        elif job["trigger"] == "daily_at":
+            next_fire = compute_next_fire(
+                "daily_at", anchor_time=job["anchor_time"], now=now)
             self._conn.execute(
                 "UPDATE jobs SET next_fire = ?, last_status = 'missed',"
                 " updated_at = ? WHERE id = ?",
