@@ -43,6 +43,11 @@ class Config:
     # workspace_dir}——enabled 默认 False 不装配（零回归，enable_shell_tool
     # 先例：显式开启才生效）；strict 校验见 agent.skills.skills_config_from_dict
     skills: dict = field(default_factory=dict)
+    # MCP 服务器小节（night23-mcp-client）：{servers: [{name, command,
+    # env?, timeout?, allowed_tools?}]}——空/缺省不装配（零回归同 skills）；
+    # strict 校验见 agent.mcp.config.mcp_config_from_dict；config 声明的
+    # 命令即信任边界（owner 显式启用），allowed_tools 可再收窄工具面
+    mcp: dict = field(default_factory=dict)
     # shell 工具开关（night10 安全轮 sec10-shell-gate）：默认关——演练
     # 证明模型可被聊天内容诱导执行任意命令（NOTES/
     # security-exercise-20260919.md 第一幕），shell 仅在显式开启时注册；
@@ -195,6 +200,7 @@ class Config:
             embedding_api_key=_resolve(data.get("embedding_api_key", "")),
             memory=dict(data.get("memory", {})),
             skills=dict(data.get("skills", {})),
+            mcp=dict(data.get("mcp", {})),
             enable_shell_tool=data.get("enable_shell_tool", False),
             enable_push_tool=data.get("enable_push_tool", False),
             alarm_channel=data.get("alarm_channel", ""),
@@ -349,6 +355,10 @@ def _validate(data: dict) -> None:
     if "skills" in data and not isinstance(data["skills"], dict):
         errors.append(
             f"config.skills 期望 dict，实际 {type(data['skills']).__name__}")
+
+    if "mcp" in data and not isinstance(data["mcp"], dict):
+        errors.append(
+            f"config.mcp 期望 dict，实际 {type(data['mcp']).__name__}")
 
     if errors:
         raise ValueError(

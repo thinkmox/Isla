@@ -17,6 +17,7 @@ from agent.config import Config
 from agent.consolidation import ProfileStore
 from agent.eventmail import EventMailStore
 from agent.loop import AgentLoop
+from agent.mcp.config import mcp_config_from_dict
 from agent.memory.config import memory_config_from_dict
 from agent.memory.embedder import (
     CachedEmbedder,
@@ -42,6 +43,7 @@ from agent.prompting import (
 from agent.provider import LLMProvider
 from agent.session_store import SessionStore
 from agent.skills import SkillsLoader, skills_config_from_dict
+from agent.plugins.builtin.mcp_plugin import McpPlugin
 from agent.plugins.builtin.skills_plugin import SkillsPlugin
 from agent.tools.inbox import InboxTool
 from agent.tools.message_push import PushTool
@@ -231,6 +233,14 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
                     if skills_cfg.workspace_dir else WORKSPACE / "skills"
                 ),
             )))
+
+    # MCP 服务器（night23-mcp-client）：config.mcp.servers 非空才装配
+    # （零回归同 skills 小节）；registry 传入供插件 start 时注册包装工具
+    # （连接前无从得知工具面，contribute_tools 不用）。
+    if config.mcp:
+        mcp_cfg = mcp_config_from_dict(config.mcp)
+        if mcp_cfg.servers:
+            loop.register_plugin(McpPlugin(mcp_cfg.servers, tools))
 
     # 外部目录插件（night12 plug12-external-e2e）：plugins_dir 非空时加载
     # 目录内单文件插件（目录不存在=静默零加载；外部插件恒注册在内置
