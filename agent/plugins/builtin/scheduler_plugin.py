@@ -83,8 +83,11 @@ class ScheduleTool(Tool):
         "（ISO 时刻，如 2026-09-22T09:00:00）触发一次；trigger=every："
         "每 interval_seconds 秒重复；trigger=daily_at：每天 anchor_time"
         "（\"HH:MM\"）触发。mode=instant 到点直投 payload 文本；"
-        "mode=soft 到点由 AI 结合记忆就 payload 主题生成播报。目标缺省"
-        "取白名单唯一项。"
+        "mode=soft 到点由 AI 结合记忆就 payload 主题生成播报。"
+        "用户要早报/晚报/内容汇报（想汇报积累的 RSS 等内容源）时，"
+        "mode=soft 且 payload 以 digest: 开头（如 digest:早报）——到点"
+        "自动取出未读内容清单交 AI 挑选汇报；不带该前缀则是纯记忆播"
+        "报。目标缺省取白名单唯一项。"
     )
     parameters = {
         "type": "object",
@@ -96,7 +99,8 @@ class ScheduleTool(Tool):
             },
             "payload": {
                 "type": "string",
-                "description": "要投递的文本内容（instant）或播报主题（soft）",
+                "description": "要投递的文本内容（instant）或播报主题"
+                    "（soft；digest: 前缀=汇报积累的未读内容源）",
             },
             "at_time": {
                 "type": "string",
