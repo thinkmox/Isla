@@ -1361,18 +1361,21 @@ class MemoryEngine:
             self.current_external = external_snapshot
             self.last_external_seed_seconds = seeds_snapshot
 
-    def recall(self, query_text: str, limit: int = 8) -> list[RecallHit]:
+    def recall(self, query_text: str, limit: int | None = None) -> list[RecallHit]:
         """召回：种子（dense+词项融合）→ residual_push 扩散 → 单通道取
         limit 条。
 
-        只读不写库（可回滚帧内运行）；直接命中（seed>0）进左脑精确
-        通道，仅靠图扩散到达的进右脑联想通道。night18 T1：lane 内排
-        序融合动力学（dynamics_rank_weight>0 时按排序分 (1−λ)·时间秩 +
-        λ·动力学秩排列，动力学秩由 D = reserve mass × 有效权重峰值派
-        生），lane 归属与 direct 语义不变。night19：种子构造升级为
-        dense+BM25 双通道融合面（sparse_weight，0 时与 night18 逐位
-        一致）。"""
+        limit 缺省 None 时取 config.recall_limit（night22-window-config：
+        召回预算配置化；显式传参优先，既有显式调用零变）。只读不写库
+        （可回滚帧内运行）；直接命中（seed>0）进左脑精确通道，仅靠图
+        扩散到达的进右脑联想通道。night18 T1：lane 内排序融合动力学
+        （dynamics_rank_weight>0 时按排序分 (1−λ)·时间秩 + λ·动力学秩
+        排列，动力学秩由 D = reserve mass × 有效权重峰值派生），lane
+        归属与 direct 语义不变。night19：种子构造升级为 dense+BM25 双
+        通道融合面（sparse_weight，0 时与 night18 逐位一致）。"""
 
+        if limit is None:
+            limit = self.config.recall_limit
         with self._read_frame():
             return self._recall_inner(query_text, limit)
 

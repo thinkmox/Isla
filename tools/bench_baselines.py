@@ -38,6 +38,10 @@ SCHEMA_VERSION = "baseline-z-v1"
 STRATEGY_IDS = ("no_mem", "truncated", "naive_rag", "full_hist", "isla")
 TRUNCATED_TURNS = 8          # truncated 策略的最近回合数
 NAIVE_RAG_K = bench_qa.RECALL_LIMIT
+# night22-window-config：--recall-limit 覆盖后的运行时生效窗口（isla
+# 行经 MemoryConfig 覆盖 + naive_rag_k 同值联动——公平对照协议：两通
+# 道同预算）。未覆盖时与 NAIVE_RAG_K 同值（night18/19/20 行为逐位）。
+_naive_rag_k = NAIVE_RAG_K
 HIST_MAX_CHARS = 12_000      # full_hist 尾部截断（与 INJECT_MAX_CHARS 同款口径）
 
 
@@ -95,7 +99,7 @@ def context_naive_rag(engine, question: str) -> str:
             scored.append((value, turn))
     scored.sort(key=lambda pair: (-pair[0], pair[1].node_id))
     lines = []
-    for _score, turn in scored[:NAIVE_RAG_K]:
+    for _score, turn in scored[:_naive_rag_k]:
         if turn.user_text:
             lines.append(f"user: {turn.user_text}")
         if turn.assistant_text:
@@ -108,7 +112,9 @@ def context_full_hist(engine, question: str) -> str:
 
 
 def context_isla(engine, question: str) -> str:
-    hits = engine.recall(question, limit=bench_qa.RECALL_LIMIT)
+    # 窗口走 engine config（--recall-limit 覆盖经 MemoryConfig 传入；
+    # 未覆盖即默认 8——与显式 limit=8 逐位一致，公平协议与 naive 同值）
+    hits = engine.recall(question)
     return engine.context_block(hits)
 
 
@@ -181,10 +187,25 @@ def _stratified_sample(
     return companion + picked
 
 
+def _apply_recall_limit(args) -> int:
+    """--recall-limit 覆盖 → 运行时生效窗口（0=引擎默认不覆盖）。
+
+    返回生效值并同步模块级 _naive_rag_k（naive 行与 isla 行同值联动，
+    公平对照协议）；每次运行都重设（默认跑重置回 NAIVE_RAG_K）。"""
+
+    global _naive_rag_k
+    _naive_rag_k = (
+        args.recall_limit if getattr(args, "recall_limit", 0) > 0
+        else NAIVE_RAG_K
+    )
+    return _naive_rag_k
+
+
 def run_baselines(args) -> dict:
     """五行 × 题库全集：每策略每 persona 独立空库 → 选择器 → 作答/裁判。"""
 
     started = time.monotonic()
+    effective_limit = _apply_recall_limit(args)
     benches = [bench_qa.load_bench(path) for path in args.bench]
     items_all = _stratified_sample(benches, args.sample, args.seed)
     if args.persona:
@@ -325,9 +346,9 @@ def run_baselines(args) -> dict:
             "judge_prompt_version": bench_qa.JUDGE_PROMPT_VERSION,
             "answer_system_version": "bench-qa-answer-v1",
             "truncated_turns": TRUNCATED_TURNS,
-            "naive_rag_k": NAIVE_RAG_K,
+            "naive_rag_k": effective_limit,
             "hist_max_chars": HIST_MAX_CHARS,
-            "recall_limit": bench_qa.RECALL_LIMIT,
+            "recall_limit": effective_limit,
             "sample": args.sample,
             "seed": args.seed,
             "bench_schemas": [bench["schema_version"] for bench in benches],
@@ -347,13 +368,22 @@ def run_baselines(args) -> dict:
 
 
 def _build_engine(args, store):
-    """fake/real 两种模式下的引擎构造（ingest 由调用方执行）。"""
+    """fake/real 两种模式下的引擎构造（ingest 由调用方执行）。
+
+    --recall-limit 覆盖（>0）经 MemoryConfig.recall_limit 传入引擎——
+    isla 行 recall 不传显式 limit 即走此值（与 naive_rag_k 同值联动）。"""
 
     from agent.memory.engine import MemoryEngine
     from agent.memory.model import MemoryConfig
 
+    memory_config = MemoryConfig(
+        recall_limit=args.recall_limit
+        if getattr(args, "recall_limit", 0) > 0 else 8
+    )
     if args.mode == "fake":
-        return MemoryEngine(store, bench_qa.FakeBenchEmbedder(), MemoryConfig())
+        return MemoryEngine(
+            store, bench_qa.FakeBenchEmbedder(), memory_config
+        )
     from agent.config import Config
     from agent.memory.embedder import (
         CachedEmbedder, EmbeddingClient, bind_embedding_space,
@@ -370,7 +400,7 @@ def _build_engine(args, store):
     return MemoryEngine(
         store,
         CachedEmbedder(client, store, model=config.embedding_model),
-        MemoryConfig(),
+        memory_config,
     )
 
 
@@ -384,6 +414,7 @@ def run_repair(args, baseline_path: str) -> dict:
     修复行打 repair 审计标记，聚合按修复后全量重算。"""
 
     started = time.monotonic()
+    _apply_recall_limit(args)  # 修复行与初跑同窗口（公平对照协议）
     raw = json.loads(Path(baseline_path).read_text(encoding="utf-8"))
     benches = [bench_qa.load_bench(path) for path in args.bench]
     criteria_by_id = {
@@ -565,6 +596,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="单次 LLM 请求超时秒数（护栏）")
     parser.add_argument("--budget-minutes", type=float, default=300.0,
                         help="总预算分钟数（护栏，默认 300）")
+    parser.add_argument("--recall-limit", type=int, default=0,
+                        help="召回窗口覆盖（night22；0=引擎默认不覆盖）。"
+                             "isla 行经 MemoryConfig 覆盖 + naive_rag_k "
+                             "同值联动（公平对照协议）")
     return parser
 
 

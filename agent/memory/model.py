@@ -50,7 +50,12 @@ class MemoryConfig:
     （<mem:N> 引用的记忆节点 own-hub 成员边 potentiate）。citation_boost
     照搬原版 remember_boost 域 [1,3]、marker 出现时的默认 3.0；
     boost<=1.0 时公式层 no-op（gain=1）。默认值使全套既有测试零改动
-    通过。"""
+    通过。
+
+    recall_limit 为 night22 追加（召回窗口预算配置化）：engine.recall
+    未显式传 limit 时取本值。域 [1,40] 照搬原版 context_recall_limit
+    （默认 40）；Isla 默认 8 = e2-recall-inject 起的既有工程默认
+    （night20 行为逐位零回归），胜出档由 R@k 大窗预演证据决定。"""
 
     restart: float = 0.25
     tolerance: float = 1e-7
@@ -64,6 +69,7 @@ class MemoryConfig:
     burst_context_enabled: bool = True
     citation_reinforce_enabled: bool = True
     citation_boost: float = 3.0
+    recall_limit: int = 8
     memory_db_path: str = MEMORY_DB_PATH
 
     def validate(self) -> None:
@@ -87,6 +93,8 @@ class MemoryConfig:
             raise ValueError("sparse_weight must be >= 0")
         if not 1.0 <= self.citation_boost <= 3.0:
             raise ValueError("citation_boost must be in [1, 3]")
+        if not 1 <= self.recall_limit <= 40:
+            raise ValueError("recall_limit must be in [1, 40]")
         if not self.memory_db_path:
             raise ValueError("memory_db_path cannot be empty")
 
