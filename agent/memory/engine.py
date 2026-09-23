@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import heapq
 import json
+import logging
 import math
 from contextlib import contextmanager
 from dataclasses import replace
@@ -66,6 +67,8 @@ BURST_CONTINUATION_THRESHOLD = 0.5
 # 重映射 hub id；Isla 持久库不重映射，改用 id 空间分段）。存量老 hub
 # id 原样保留不迁移（迁移工具留 night20 评估）。
 HUB_NODE_BASE = 1_000_000
+
+logger = logging.getLogger(__name__)
 
 
 def _parse_time(value: str) -> datetime:
@@ -1268,6 +1271,79 @@ class MemoryEngine:
             for edge_id in hub.member_edge_ids
             if edge_id in self._edges
         )
+
+    def reinforce_citations(
+        self,
+        node_ids: list[int],
+        boost: float | None = None,
+    ) -> None:
+        """T2 引用强化（night20-citation-loop，照搬 graph.py
+        reinforce_feedback_nodes L342-383）：强化被引用记忆在其 own
+        episode（hub.created_event == 节点自己的印迹）中的成员隶属。
+
+        boost 缺省取 config.citation_boost（原版 marker 默认 3.0）；
+        开关关或 boost<=1.0（gain=1）整体 no-op。逐项对齐原版公式：
+        gain=boost**learning_rate、credit=log(gain)、成员边
+        weight=min(1, w·gain) + last_updated=当前事件 +
+        _support_edge(credit, credit)（renewal 推进 last_support），
+        随后受影响 hub 与成员源预算重归一。Isla 偏离：无
+        _transition_cache（#16 挂账）无需失效；own hub 内成员边数
+        ≠1 时跳过该节点（原版 raise RuntimeError；引用路径容错不
+        拖回合）。边更新批量落盘（update_edges 单事务）。"""
+
+        if not self.config.citation_reinforce_enabled:
+            return
+        if boost is None:
+            boost = self.config.citation_boost
+        if boost <= 1.0:
+            return
+        own_hubs = {
+            hub.created_event: hub
+            for hub in self.hubs.values()
+            if hub.created_event in node_ids
+        }
+        if not own_hubs:
+            return
+        gain = boost ** self.config.learning_rate
+        credit = math.log(gain)
+        affected_hubs: set[int] = set()
+        affected_sources: set[int] = set()
+        stamp = self.current_event
+        if stamp is None:
+            turns = self.store.load_turns()
+            stamp = turns[-1].node_id if turns else 0
+        for node_id in sorted(node_ids):
+            own_hub = own_hubs.get(node_id)
+            if own_hub is None:
+                continue
+            target_edges = [
+                self._edges[edge_id]
+                for edge_id in own_hub.member_edge_ids
+                if edge_id in self._edges
+                and self._edges[edge_id].source == node_id
+            ]
+            if len(target_edges) != 1:
+                logger.warning(
+                    f"cited 节点 {node_id} 的 own hub 成员边数异常"
+                    f"（{len(target_edges)}），跳过强化"
+                )
+                continue
+            edge = target_edges[0]
+            edge.weight = min(1.0, edge.weight * gain)
+            edge.last_updated = stamp
+            self._support_edge(edge, credit, credit)
+            affected_hubs.add(edge.target)
+            affected_sources.add(node_id)
+            self._queue_edge_update(edge)
+        for hub_node in sorted(affected_hubs):
+            self._normalize_hub(hub_node)
+        for source in sorted(affected_sources):
+            self._normalize_membership_source(source)
+        # 引用强化独立于 commit 回合（插件在 after_turn 调用），就地
+        # 批量落盘本轮全部边级更新（复用 commit_turn 的批量语义）
+        if self._pending_edge_updates:
+            self.store.update_edges(self._pending_edge_updates)
+            self._pending_edge_updates.clear()
 
     # ── 召回（residual_push 扩散 + retention 遗忘）与注入 ─────────
 

@@ -103,9 +103,10 @@ class MemoryPlugin(Plugin):
 
     async def after_turn(self, turn: TurnHandle) -> None:
         hits = turn.scratch.pop(_SCRATCH_HITS_KEY, None)  # 消费后即清
-        self._record_cited(turn)
+        cited_nodes = self._record_cited(turn)
         if not self.breaker.allow():
             logger.debug("记忆熔断冷却期内，本轮跳过 commit")
+            self._reinforce_cited(turn, cited_nodes)
             return
         try:
             self._engine.commit_turn(
@@ -131,13 +132,33 @@ class MemoryPlugin(Plugin):
             # 记忆故障不拖垮对话回合（参考事件解耦的容错语义）
             self.breaker.record_failure()
             logger.error(f"记忆 commit 失败: {e}", exc_info=True)
+        # T2 引用强化（night20-citation-loop）：commit 之后触发（照搬
+        # 原版 learn → reinforce 次序，last_updated 盖当前事件戳）；
+        # 纯本地边运算不依赖 embedding，熔断开门时照常执行
+        self._reinforce_cited(turn, cited_nodes)
 
-    def _record_cited(self, turn: TurnHandle) -> None:
+    def _reinforce_cited(self, turn: TurnHandle, cited_nodes: list[int]) -> None:
+        """把解析出的已知引用节点交给引擎强化（night20-citation-loop）。
+
+        duck-typed 引擎无 reinforce_citations 方法时静默跳过（既有
+        FakeEngine 面零改动）；异常只 warning 不拖回合——与 usage 审计
+        同一容错面。"""
+        if not cited_nodes:
+            return
+        reinforce = getattr(self._engine, "reinforce_citations", None)
+        if not callable(reinforce):
+            return
+        try:
+            reinforce(cited_nodes)
+        except Exception as e:
+            logger.warning(f"引用强化失败（不影响回合）: {e}")
+
+    def _record_cited(self, turn: TurnHandle) -> list[int]:
         """解析回复中的 <mem:N> 标注并逐个记 cited 事件（night15-citation）。
 
         去重保持出现序；未知节点（未 commit 过的 N）与解析/记录失败一律
-        忽略 + debug/warning，绝不拖垮回合。
-        """
+        忽略 + debug/warning，绝不拖垮回合。返回已知节点的出现序列表
+        （night20 起供引用强化复用）。"""
         try:
             reply = turn.reply or ""
             seen: list[int] = []
@@ -146,16 +167,20 @@ class MemoryPlugin(Plugin):
                 if node_id not in seen:
                     seen.append(node_id)
             if not seen:
-                return
+                return []
             known = {
                 turn_row.node_id for turn_row in self._engine.store.load_turns()
             }
+            confirmed: list[int] = []
             for node_id in seen:
                 if node_id not in known:
                     logger.debug(f"cited 引用未知记忆节点 {node_id}，忽略")
                     continue
+                confirmed.append(node_id)
                 self._engine.store.record_usage(
                     "cited", node_id, channel=turn.channel,
                 )
+            return confirmed
         except Exception as e:
             logger.warning(f"cited usage 记录失败（不影响回合）: {e}")
+            return []

@@ -42,7 +42,15 @@ class MemoryConfig:
     射 context=unit(上一 turn user_dense) + dense-only 证据，night17/18
     行为逐位）；True 开（burst 成员融合 build_context 语义 + 补
     bm25_document_score 证据项，照原版 features L176-196）。默认值使
-    v1 golden 全绿。"""
+    v1 golden 全绿。
+
+    citation_reinforce_enabled / citation_boost 为 night20 追加（T2 引
+    用强化闭环，语义照搬 graph.py reinforce_feedback_nodes）：False 关
+    （engine.reinforce_citations no-op，night19 行为逐位）；True 开
+    （<mem:N> 引用的记忆节点 own-hub 成员边 potentiate）。citation_boost
+    照搬原版 remember_boost 域 [1,3]、marker 出现时的默认 3.0；
+    boost<=1.0 时公式层 no-op（gain=1）。默认值使全套既有测试零改动
+    通过。"""
 
     restart: float = 0.25
     tolerance: float = 1e-7
@@ -54,6 +62,8 @@ class MemoryConfig:
     dynamics_rank_weight: float = 0.9
     sparse_weight: float = 1.0
     burst_context_enabled: bool = True
+    citation_reinforce_enabled: bool = True
+    citation_boost: float = 3.0
     memory_db_path: str = MEMORY_DB_PATH
 
     def validate(self) -> None:
@@ -75,6 +85,8 @@ class MemoryConfig:
             raise ValueError("dynamics_rank_weight must be in [0, 1]")
         if self.sparse_weight < 0.0:
             raise ValueError("sparse_weight must be >= 0")
+        if not 1.0 <= self.citation_boost <= 3.0:
+            raise ValueError("citation_boost must be in [1, 3]")
         if not self.memory_db_path:
             raise ValueError("memory_db_path cannot be empty")
 
