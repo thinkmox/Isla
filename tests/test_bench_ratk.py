@@ -361,10 +361,12 @@ def test_real_esmem_fake_smoke_smallest_persona():
 
 
 def test_real_companion_conv_level_pointers():
-    """companion-zh conv 级指针：全部可解析（conv 集合命中面）。"""
+    """companion-zh conv 级指针：全部可解析（conv 集合命中面）。
+    night22 扩样后 12 persona / 12 题（c9~c12 各 1 条组合题，conv 级
+    双证据指针 resolvable），unresolved 仍为 0。"""
 
     out = run_ratk(_ratk_args(bench=["benchmarks/companion-zh.json"]))
-    assert out["meta"]["items"] == 8
+    assert out["meta"]["items"] == 12
     assert out["overall"]["unresolved_pointers"] == 0
     assert out["overall"]["no_evidence_items"] == 2  # c7/c8 abstention
     rows = {r["id"]: r for r in out["results"]}
@@ -374,3 +376,14 @@ def test_real_companion_conv_level_pointers():
         ranks is not None and len(ranks) == 2
         for ranks in (combo["engine_ranks"], combo["naive_ranks"])
     )
+    # night22 新增 4 条组合题：双 conv 指针全部 resolvable
+    new_combo_ids = [
+        f"companion::c{p}::combination::1" for p in (9, 10, 11, 12)
+    ]
+    for combo_id in new_combo_ids:
+        row = rows[combo_id]
+        assert row["resolved_pointers"] == 2, combo_id
+        assert row["unresolved"] == []
+        assert row["engine_ranks"] is not None
+        abilities = {row["ability"] for row in rows.values()}
+    assert abilities == {"noise", "reunion", "combination", "abstention"}

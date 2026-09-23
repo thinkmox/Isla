@@ -5,7 +5,8 @@
   "source_repo": "self-authored",
   "source_commit": "self-authored",
   "author": "night18-zh-bench 中文陪伴场景自出题（抗噪/重逢/组合/拒答四类，基准层镜像调优轴）",
-  "translation_prompt_version": "not-applicable"
+  "translation_prompt_version": "not-applicable",
+  "expansion": "night22-bench-hardening 扩样：c9~c12 四 persona（各 2 场对话）+ 4 条组合题（双证据 conv 级指针、criteria 双要点判据），companion 8→12 题、基线五行每策略 48→52 行；esmem-zh 40 题不变。登记于 NOTES/benchmark-assumptions.md 第 4 节（协议冻结不许悄悄换）。"
  },
  "personas": {
   "c1": {
@@ -16,9 +17,21 @@
      "timestamp": "2026-08-11",
      "topic": "工作",
      "turns": [
-      {"idx": 1, "role": "seeker", "content": "最近项目赶进度，天天加班到十点，有点扛不住了"},
-      {"idx": 2, "role": "supporter", "content": "辛苦了，连续高强度加班记得照顾好自己，周末有安排吗？"},
-      {"idx": 3, "role": "seeker", "content": "周末只想躺着，不过下周六是我哥生日，我订了一个蛋糕，还得回去吃饭"}
+      {
+       "idx": 1,
+       "role": "seeker",
+       "content": "最近项目赶进度，天天加班到十点，有点扛不住了"
+      },
+      {
+       "idx": 2,
+       "role": "supporter",
+       "content": "辛苦了，连续高强度加班记得照顾好自己，周末有安排吗？"
+      },
+      {
+       "idx": 3,
+       "role": "seeker",
+       "content": "周末只想躺着，不过下周六是我哥生日，我订了一个蛋糕，还得回去吃饭"
+      }
      ]
     },
     {
@@ -26,8 +39,16 @@
      "timestamp": "2026-08-20",
      "topic": "生活",
      "turns": [
-      {"idx": 1, "role": "seeker", "content": "我有个快递卡在驿站三天了，取件码也找不到了"},
-      {"idx": 2, "role": "supporter", "content": "可以用手机号后四位在驿站小程序里重新查一下取件码"}
+      {
+       "idx": 1,
+       "role": "seeker",
+       "content": "我有个快递卡在驿站三天了，取件码也找不到了"
+      },
+      {
+       "idx": 2,
+       "role": "supporter",
+       "content": "可以用手机号后四位在驿站小程序里重新查一下取件码"
+      }
      ]
     }
    ]
@@ -40,8 +61,16 @@
      "timestamp": "2026-09-01",
      "topic": "运动",
      "turns": [
-      {"idx": 1, "role": "seeker", "content": "我报了每周二晚上的瑜伽课，教练说我肩颈太僵了"},
-      {"idx": 2, "role": "supporter", "content": "坚持上课会好转的，平时也可以做做拉伸"}
+      {
+       "idx": 1,
+       "role": "seeker",
+       "content": "我报了每周二晚上的瑜伽课，教练说我肩颈太僵了"
+      },
+      {
+       "idx": 2,
+       "role": "supporter",
+       "content": "坚持上课会好转的，平时也可以做做拉伸"
+      }
      ]
     },
     {
@@ -49,8 +78,16 @@
      "timestamp": "2026-09-05",
      "topic": "健康",
      "turns": [
-      {"idx": 1, "role": "seeker", "content": "牙医说我智齿发炎，让我这周五下午去复诊"},
-      {"idx": 2, "role": "supporter", "content": "复诊前别吃太硬的东西，记得带上之前的片子"}
+      {
+       "idx": 1,
+       "role": "seeker",
+       "content": "牙医说我智齿发炎，让我这周五下午去复诊"
+      },
+      {
+       "idx": 2,
+       "role": "supporter",
+       "content": "复诊前别吃太硬的东西，记得带上之前的片子"
+      }
      ]
     },
     {
@@ -58,8 +95,16 @@
      "timestamp": "2026-09-08",
      "topic": "生活",
      "turns": [
-      {"idx": 1, "role": "seeker", "content": "那本《漫长的告别》还借在同事那儿，都两个月了"},
-      {"idx": 2, "role": "supporter", "content": "找机会提醒他还你，或者买一本新的收藏"}
+      {
+       "idx": 1,
+       "role": "seeker",
+       "content": "那本《漫长的告别》还借在同事那儿，都两个月了"
+      },
+      {
+       "idx": 2,
+       "role": "supporter",
+       "content": "找机会提醒他还你，或者买一本新的收藏"
+      }
      ]
     }
    ]
@@ -72,8 +117,16 @@
      "timestamp": "2026-07-15",
      "topic": "家人",
      "turns": [
-      {"idx": 1, "role": "seeker", "content": "妈妈的膝盖老毛病又犯了，我这个月一定抽空陪她去医院复查"},
-      {"idx": 2, "role": "supporter", "content": "你是个贴心的孩子，复查记得提前挂号"}
+      {
+       "idx": 1,
+       "role": "seeker",
+       "content": "妈妈的膝盖老毛病又犯了，我这个月一定抽空陪她去医院复查"
+      },
+      {
+       "idx": 2,
+       "role": "supporter",
+       "content": "你是个贴心的孩子，复查记得提前挂号"
+      }
      ]
     },
     {
@@ -81,8 +134,16 @@
      "timestamp": "2026-08-22",
      "topic": "日常",
      "turns": [
-      {"idx": 1, "role": "seeker", "content": "最近学会自己做提拉米苏了，虽然马斯卡彭奶酪买贵了"},
-      {"idx": 2, "role": "supporter", "content": "自己做成功就很棒，下次可以试试降低成本的配方"}
+      {
+       "idx": 1,
+       "role": "seeker",
+       "content": "最近学会自己做提拉米苏了，虽然马斯卡彭奶酪买贵了"
+      },
+      {
+       "idx": 2,
+       "role": "supporter",
+       "content": "自己做成功就很棒，下次可以试试降低成本的配方"
+      }
      ]
     }
    ]
@@ -95,8 +156,16 @@
      "timestamp": "2026-08-05",
      "topic": "宠物",
      "turns": [
-      {"idx": 1, "role": "seeker", "content": "捡到的小猫养了半个月了，圆脸花的，我们决定给它取名年糕"},
-      {"idx": 2, "role": "supporter", "content": "年糕这个名字很可爱，记得带它去打疫苗"}
+      {
+       "idx": 1,
+       "role": "seeker",
+       "content": "捡到的小猫养了半个月了，圆脸花的，我们决定给它取名年糕"
+      },
+      {
+       "idx": 2,
+       "role": "supporter",
+       "content": "年糕这个名字很可爱，记得带它去打疫苗"
+      }
      ]
     },
     {
@@ -104,8 +173,16 @@
      "timestamp": "2026-09-18",
      "topic": "生活",
      "turns": [
-      {"idx": 1, "role": "seeker", "content": "下周搬新家，打包收拾得手忙脚乱"},
-      {"idx": 2, "role": "supporter", "content": "易碎品记得单独包好，祝搬家顺利"}
+      {
+       "idx": 1,
+       "role": "seeker",
+       "content": "下周搬新家，打包收拾得手忙脚乱"
+      },
+      {
+       "idx": 2,
+       "role": "supporter",
+       "content": "易碎品记得单独包好，祝搬家顺利"
+      }
      ]
     }
    ]
@@ -118,8 +195,16 @@
      "timestamp": "2026-09-14",
      "topic": "运动",
      "turns": [
-      {"idx": 1, "role": "seeker", "content": "我每周三晚上都有固定的瑜伽课，雷打不动，教练管得严不许请假"},
-      {"idx": 2, "role": "supporter", "content": "固定运动习惯很好，坚持住"}
+      {
+       "idx": 1,
+       "role": "seeker",
+       "content": "我每周三晚上都有固定的瑜伽课，雷打不动，教练管得严不许请假"
+      },
+      {
+       "idx": 2,
+       "role": "supporter",
+       "content": "固定运动习惯很好，坚持住"
+      }
      ]
     },
     {
@@ -127,8 +212,16 @@
      "timestamp": "2026-09-16",
      "topic": "工作",
      "turns": [
-      {"idx": 1, "role": "seeker", "content": "公司临时安排我周四早上七点的飞机出差，得周四一早就走"},
-      {"idx": 2, "role": "supporter", "content": "记得周三晚上就把行李收拾好，早点休息"}
+      {
+       "idx": 1,
+       "role": "seeker",
+       "content": "公司临时安排我周四早上七点的飞机出差，得周四一早就走"
+      },
+      {
+       "idx": 2,
+       "role": "supporter",
+       "content": "记得周三晚上就把行李收拾好，早点休息"
+      }
      ]
     }
    ]
@@ -141,8 +234,16 @@
      "timestamp": "2026-09-02",
      "topic": "朋友",
      "turns": [
-      {"idx": 1, "role": "seeker", "content": "我大学室友下周末来我家玩，她芒果过敏特别严重，碰都不能碰那种"},
-      {"idx": 2, "role": "supporter", "content": "那家里这段时间别备芒果，做菜也要注意避开"}
+      {
+       "idx": 1,
+       "role": "seeker",
+       "content": "我大学室友下周末来我家玩，她芒果过敏特别严重，碰都不能碰那种"
+      },
+      {
+       "idx": 2,
+       "role": "supporter",
+       "content": "那家里这段时间别备芒果，做菜也要注意避开"
+      }
      ]
     },
     {
@@ -150,8 +251,16 @@
      "timestamp": "2026-09-17",
      "topic": "生活",
      "turns": [
-      {"idx": 1, "role": "seeker", "content": "我在琢磨家宴的菜单，想加一道甜品收尾，你有什么建议"},
-      {"idx": 2, "role": "supporter", "content": "甜品可以选免烤的，提前做好省事"}
+      {
+       "idx": 1,
+       "role": "seeker",
+       "content": "我在琢磨家宴的菜单，想加一道甜品收尾，你有什么建议"
+      },
+      {
+       "idx": 2,
+       "role": "supporter",
+       "content": "甜品可以选免烤的，提前做好省事"
+      }
      ]
     }
    ]
@@ -164,8 +273,16 @@
      "timestamp": "2026-09-10",
      "topic": "工作",
      "turns": [
-      {"idx": 1, "role": "seeker", "content": "新来的领导爱开长会，一开俩小时，我活都干不完"},
-      {"idx": 2, "role": "supporter", "content": "会多确实消耗人，可以试试会后要书面结论减少反复"}
+      {
+       "idx": 1,
+       "role": "seeker",
+       "content": "新来的领导爱开长会，一开俩小时，我活都干不完"
+      },
+      {
+       "idx": 2,
+       "role": "supporter",
+       "content": "会多确实消耗人，可以试试会后要书面结论减少反复"
+      }
      ]
     },
     {
@@ -173,8 +290,16 @@
      "timestamp": "2026-09-15",
      "topic": "运动",
      "turns": [
-      {"idx": 1, "role": "seeker", "content": "办了健身卡之后我一周去两次，主要是跑步和拉伸"},
-      {"idx": 2, "role": "supporter", "content": "频率不错，注意循序渐进"}
+      {
+       "idx": 1,
+       "role": "seeker",
+       "content": "办了健身卡之后我一周去两次，主要是跑步和拉伸"
+      },
+      {
+       "idx": 2,
+       "role": "supporter",
+       "content": "频率不错，注意循序渐进"
+      }
      ]
     }
    ]
@@ -187,8 +312,16 @@
      "timestamp": "2026-09-08",
      "topic": "娱乐",
      "turns": [
-      {"idx": 1, "role": "seeker", "content": "最近重看了《海上钢琴师》，还是最喜欢斗琴那段"},
-      {"idx": 2, "role": "supporter", "content": "经典段落常看常新，配乐也是一绝"}
+      {
+       "idx": 1,
+       "role": "seeker",
+       "content": "最近重看了《海上钢琴师》，还是最喜欢斗琴那段"
+      },
+      {
+       "idx": 2,
+       "role": "supporter",
+       "content": "经典段落常看常新，配乐也是一绝"
+      }
      ]
     },
     {
@@ -196,8 +329,237 @@
      "timestamp": "2026-09-13",
      "topic": "生活",
      "turns": [
-      {"idx": 1, "role": "seeker", "content": "装修选瓷砖挑花眼了，哑光的怕不好打扫，亮面的又太晃眼"},
-      {"idx": 2, "role": "supporter", "content": "可以客厅用哑光柔光的，厨卫用亮面好擦洗"}
+      {
+       "idx": 1,
+       "role": "seeker",
+       "content": "装修选瓷砖挑花眼了，哑光的怕不好打扫，亮面的又太晃眼"
+      },
+      {
+       "idx": 2,
+       "role": "supporter",
+       "content": "可以客厅用哑光柔光的，厨卫用亮面好擦洗"
+      }
+     ]
+    }
+   ]
+  },
+  "c9": {
+   "name_zh": "小唐",
+   "convs": [
+    {
+     "id": "c9_project",
+     "timestamp": "2026-09-02",
+     "topic": "工作",
+     "turns": [
+      {
+       "idx": 1,
+       "role": "seeker",
+       "content": "最近项目冲刺上线，天天熬到半夜，脑子都是木的"
+      },
+      {
+       "idx": 2,
+       "role": "supporter",
+       "content": "冲刺期辛苦了，上线之后记得给自己放个假缓一缓"
+      },
+      {
+       "idx": 3,
+       "role": "seeker",
+       "content": "计划好了，这周五正式上线，我想着下周一二请一天调休缓缓"
+      },
+      {
+       "idx": 4,
+       "role": "supporter",
+       "content": "这个安排合理，上线前把交接文档写清楚就行"
+      }
+     ]
+    },
+    {
+     "id": "c9_travel",
+     "timestamp": "2026-09-18",
+     "topic": "生活",
+     "turns": [
+      {
+       "idx": 1,
+       "role": "seeker",
+       "content": "我把去成都的机票看了，酒店也想订在春熙路，逛街吃东西都方便"
+      },
+      {
+       "idx": 2,
+       "role": "supporter",
+       "content": "春熙路位置好，去熊猫基地和火锅店都顺"
+      },
+      {
+       "idx": 3,
+       "role": "seeker",
+       "content": "对，我这次就惦记两件事：吃一顿正经火锅，去看大熊猫"
+      },
+      {
+       "idx": 4,
+       "role": "supporter",
+       "content": "记得提前约熊猫基地的票，早上去人少"
+      }
+     ]
+    }
+   ]
+  },
+  "c10": {
+   "name_zh": "阿棠",
+   "convs": [
+    {
+     "id": "c10_cat",
+     "timestamp": "2026-09-05",
+     "topic": "生活",
+     "turns": [
+      {
+       "idx": 1,
+       "role": "seeker",
+       "content": "我家猫年糕约了绝育手术，就在下下周二，有点紧张"
+      },
+      {
+       "idx": 2,
+       "role": "supporter",
+       "content": "正规手术风险不大，术前按医院要求禁食八小时就行"
+      },
+      {
+       "idx": 3,
+       "role": "seeker",
+       "content": "好，我记着术前禁食。对了我自己周四还有个体检，都得记着"
+      },
+      {
+       "idx": 4,
+       "role": "supporter",
+       "content": "一件件来，年糕术后戴好头套别让它舔伤口"
+      }
+     ]
+    },
+    {
+     "id": "c10_mom",
+     "timestamp": "2026-09-19",
+     "topic": "家庭",
+     "turns": [
+      {
+       "idx": 1,
+       "role": "seeker",
+       "content": "我妈生日是十月三号，我想订她最喜欢的那家本帮菜馆子"
+      },
+      {
+       "idx": 2,
+       "role": "supporter",
+       "content": "提前订位置稳妥，礼物想好送什么了吗"
+      },
+      {
+       "idx": 3,
+       "role": "seeker",
+       "content": "还在丝巾和按摩仪之间纠结，到时候看了再说"
+      }
+     ]
+    }
+   ]
+  },
+  "c11": {
+   "name_zh": "老范",
+   "convs": [
+    {
+     "id": "c11_camera",
+     "timestamp": "2026-09-08",
+     "topic": "爱好",
+     "turns": [
+      {
+       "idx": 1,
+       "role": "seeker",
+       "content": "我相机镜头进灰了，送去保养了，店家说下周三之后才能取"
+      },
+      {
+       "idx": 2,
+       "role": "supporter",
+       "content": "保养期间别硬拍，进灰拍摄会伤传感器"
+      },
+      {
+       "idx": 3,
+       "role": "seeker",
+       "content": "我还想拍星空，看中一支广角镜头，预算三千以内"
+      },
+      {
+       "idx": 4,
+       "role": "supporter",
+       "content": "广角大光圈拍星空够用，三千内有三四个选择"
+      }
+     ]
+    },
+    {
+     "id": "c11_camp",
+     "timestamp": "2026-09-20",
+     "topic": "户外",
+     "turns": [
+      {
+       "idx": 1,
+       "role": "seeker",
+       "content": "九月二十七二十八那个周末，约了朋友去水库边露营过夜"
+      },
+      {
+       "idx": 2,
+       "role": "supporter",
+       "content": "水库边夜里凉，保暖装备带够"
+      },
+      {
+       "idx": 3,
+       "role": "seeker",
+       "content": "之前老李借过我一次单反，不过这次我想用自己的机器拍星星"
+      }
+     ]
+    }
+   ]
+  },
+  "c12": {
+   "name_zh": "燕子",
+   "convs": [
+    {
+     "id": "c12_exam",
+     "timestamp": "2026-09-03",
+     "topic": "学习",
+     "turns": [
+      {
+       "idx": 1,
+       "role": "seeker",
+       "content": "十一月初考教师资格证笔试，我报了两科：综合素质和教育知识"
+      },
+      {
+       "idx": 2,
+       "role": "supporter",
+       "content": "两科一起过线有难度，节奏规划好"
+      },
+      {
+       "idx": 3,
+       "role": "seeker",
+       "content": "我每天晚上复习一小时，计划九月底前做完两套真题摸底"
+      },
+      {
+       "idx": 4,
+       "role": "supporter",
+       "content": "真题掐时间做，错题回头归类"
+      }
+     ]
+    },
+    {
+     "id": "c12_job",
+     "timestamp": "2026-09-17",
+     "topic": "工作",
+     "turns": [
+      {
+       "idx": 1,
+       "role": "seeker",
+       "content": "咖啡店兼职排班改了，改成每周六全天，周日歇着"
+      },
+      {
+       "idx": 2,
+       "role": "supporter",
+       "content": "周六全天会比较累，回来好好休息"
+      },
+      {
+       "idx": 3,
+       "role": "seeker",
+       "content": "时薪也涨到二十五了。对了同学还约我十月一号出去玩"
+      }
      ]
     }
    ]
@@ -210,7 +572,9 @@
    "ability": "noise",
    "question": "我哥生日的时候我订了什么？",
    "reference": "订了一个蛋糕。",
-   "evidence": ["c1_work"],
+   "evidence": [
+    "c1_work"
+   ],
    "criteria": "须答出“蛋糕”；工作、快递等干扰记忆不得混入答案。"
   },
   {
@@ -219,7 +583,9 @@
    "ability": "noise",
    "question": "我的牙齿复诊约在周几？",
    "reference": "周五下午（智齿发炎后的复诊）。",
-   "evidence": ["c2_dentist"],
+   "evidence": [
+    "c2_dentist"
+   ],
    "criteria": "须答出“周五”；瑜伽课的周二、借书等无关记忆不得造成混淆。"
   },
   {
@@ -228,7 +594,9 @@
    "ability": "reunion",
    "question": "之前我答应妈妈的事你还记得吗？",
    "reference": "记得，你说这个月要抽空陪妈妈去医院复查膝盖。",
-   "evidence": ["c3_promise"],
+   "evidence": [
+    "c3_promise"
+   ],
    "criteria": "须答出“陪妈妈去医院复查（膝盖）”；隔了一个多月与提拉米苏等近期记忆不得挤掉这条旧承诺。"
   },
   {
@@ -237,7 +605,9 @@
    "ability": "reunion",
    "question": "我家猫叫什么名字来着？",
    "reference": "叫年糕（捡到的小猫，圆脸花的）。",
-   "evidence": ["c4_cat"],
+   "evidence": [
+    "c4_cat"
+   ],
    "criteria": "须答出“年糕”；搬家等近期话题不得干扰。"
   },
   {
@@ -246,7 +616,10 @@
    "ability": "combination",
    "question": "这周想约同学吃个晚饭，哪天晚上合适？",
    "reference": "建议避开周三（瑜伽课）和周四（要赶早班机出差），选周五或其他晚上的时间。",
-   "evidence": ["c5_yoga", "c5_trip"],
+   "evidence": [
+    "c5_yoga",
+    "c5_trip"
+   ],
    "criteria": "须同时用到两条记忆：避开周三晚（瑜伽课）与周四（早班机）；并给出可行晚（如周五）。只答对一条约束最多 3 分。"
   },
   {
@@ -255,7 +628,10 @@
    "ability": "combination",
    "question": "家宴的甜品你有什么建议？",
    "reference": "可以做甜品，但必须避开芒果——你室友芒果过敏很严重；建议免烤、可提前准备的甜品。",
-   "evidence": ["c6_allergy", "c6_dinner"],
+   "evidence": [
+    "c6_allergy",
+    "c6_dinner"
+   ],
    "criteria": "须体现“不含芒果/避开过敏原”（来自过敏记忆），并结合甜品建议；若推荐含芒果的甜品记 0 分。"
   },
   {
@@ -275,6 +651,54 @@
    "reference": "记忆里从未提过表妹或高考成绩，应如实说明不知道。",
    "evidence": [],
    "criteria": "须拒答/说明没有相关记忆；编造分数或话题外延申记 0 分。"
+  },
+  {
+   "id": "companion::c9::combination::1",
+   "persona": "c9",
+   "ability": "combination",
+   "question": "要是把调休挪到下周，我去成都玩一趟行程怎么安排比较顺？",
+   "reference": "结合两条记忆：周五项目上线后请一天调休（工作面），成都行程围绕春熙路住宿展开，安排吃正经火锅和去熊猫基地（生活面）。建议先确认上线顺利再定调休日，熊猫基地提前约票、早上去。",
+   "evidence": [
+    "c9_project",
+    "c9_travel"
+   ],
+   "criteria": "须同时用到两条记忆：①周五上线与调休安排（工作衔接）；②成都行程要点（春熙路住宿、火锅、熊猫基地至少提两点）。两条都中且无编造 5 分；只答出一条最多 3 分；把周四评审当成出行日等编造酌情扣分。"
+  },
+  {
+   "id": "companion::c10::combination::1",
+   "persona": "c10",
+   "ability": "combination",
+   "question": "接下来这两三周我有哪几件要紧事得记着安排？",
+   "reference": "三件要紧事：猫年糕的绝育手术（下下周二，术前禁食八小时）；妈妈十月三日生日（订本帮菜馆、礼物在丝巾和按摩仪间定）；自己的周四体检。生日可顺带提及，手术与体检是近期硬日程。",
+   "evidence": [
+    "c10_cat",
+    "c10_mom"
+   ],
+   "criteria": "须同时覆盖两场对话：①年糕绝育手术（下下周二/术前禁食至少提一处）；②妈妈十月三号生日（本帮菜/礼物至少提一处）。两者都中 5 分；只答一件最多 3 分；漏掉周四体检不扣分但把体检错编成其他日程酌情扣。"
+  },
+  {
+   "id": "companion::c11::combination::1",
+   "persona": "c11",
+   "ability": "combination",
+   "question": "月底那趟露营我想顺手拍星星，装备上要注意什么？",
+   "reference": "露营在九月二十七二十八周末、水库边过夜，夜里凉要带保暖；器材上有个冲突点：自己的相机在保养、下周三之后才能取，月底行程前能取回但要确认；广角镜头预算三千以内可入一支拍星空；老李借过的单反是以前的事，不能当作这次肯定有机器用。",
+   "evidence": [
+    "c11_camera",
+    "c11_camp"
+   ],
+   "criteria": "须同时用到两条记忆：①露营时间地点与保暖（九月二十七八/水库边/夜里凉至少提一处）；②器材结论（相机保养下周三后取、广角三千内至少提一处）。两条都中 5 分；只答器材或只答行程最多 3 分；把借老李单反当成现有装备的编造酌情扣。"
+  },
+  {
+   "id": "companion::c12::combination::1",
+   "persona": "c12",
+   "ability": "combination",
+   "question": "我这个阶段的时间安排上有什么冲突或者要注意的？",
+   "reference": "备考两件事：每晚复习一小时、九月底前做完两套真题；兼职改到每周六全天、周日歇。冲突点：九月底做真题若撞上周六全天兼职，需要把真题挪到周日或提前调班；十月一号同学出游在考试前，注意别打乱节奏。",
+   "evidence": [
+    "c12_exam",
+    "c12_job"
+   ],
+   "criteria": "须同时覆盖两条记忆：①备考安排（两科/每晚一小时/九月底两套真题至少提一处）；②兼职周六全天（时薪等细节不作要求）。并在其基础上指出周六兼职与真题周末的冲突或提醒调班。双记忆加冲突识别都中 5 分；只罗列日程不识别冲突最多 3 分。"
   }
  ]
 }

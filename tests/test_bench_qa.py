@@ -7,7 +7,9 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -107,7 +109,8 @@ def test_fake_pipeline_companion_end_to_end(tmp_path, capsys, monkeypatch):
     assert out["ok"] is True
     meta = out["meta"]
     assert meta["mode"] == "fake" and meta["strategy"] == "isla"
-    assert meta["items"] == 8 and meta["personas"] == 8
+    # night22-bench-hardening 扩样：companion 8→12 题（c9~c12）
+    assert meta["items"] == 12 and meta["personas"] == 12
     assert meta["ingested_turns"] > 0
     assert "data" not in meta["workdir"] or "bench" in meta["workdir"]
     assert meta["usage"]["total_tokens"] > 0
@@ -159,6 +162,96 @@ def test_real_mode_requires_credentials(tmp_path, capsys):
     assert rc == 1
     out = _last_json(capsys)
     assert out["ok"] is False and "api_key" in out["error"]
+
+
+# ── 内联重试加固（night22-bench-hardening）───────────────────────
+
+
+class _Response:
+    def __init__(self, content: str):
+        self.content = content
+        self.usage = {"prompt_tokens": 10, "completion_tokens": 5,
+                      "total_tokens": 15}
+        self.finish_reason = "stop"
+
+
+class FlakyProvider:
+    """作答前 2 次空回复第 3 次成功；裁判首次输出非 JSON 第二次成功。"""
+
+    def __init__(self) -> None:
+        self.answer_calls = 0
+        self.judge_calls = 0
+
+    async def chat(self, *, messages, tools, model, max_tokens, system,
+                   **_kwargs):
+        if "裁判" in (system or ""):
+            self.judge_calls += 1
+            if self.judge_calls == 1:
+                return _Response("抱歉，我无法输出 JSON。")
+            return _Response(json.dumps(
+                {"score": 4, "rationale": "重判成功"}, ensure_ascii=False))
+        self.answer_calls += 1
+        if self.answer_calls <= 2:
+            return _Response("   ")
+        return _Response("（重试后）记得蛋糕。")
+
+
+class AlwaysEmptyProvider:
+    def __init__(self) -> None:
+        self.answer_calls = 0
+
+    async def chat(self, *, messages, tools, model, max_tokens, system,
+                   **_kwargs):
+        if "裁判" not in (system or ""):
+            self.answer_calls += 1
+        return _Response("")
+
+
+def _qa_args():
+    class _Args:
+        timeout = 5.0
+    return _Args()
+
+
+def _item():
+    return {"id": "t::1", "persona": "t", "ability": "noise",
+            "question": "我哥生日订了什么？", "reference": "蛋糕",
+            "evidence": ["c"]}
+
+
+def test_answer_retry_then_success_and_judge_reparse(monkeypatch):
+    """前 2 次空作答第 3 次成功 + 裁判首次解析失败重判一次成功；
+    attempts 与 usage 全额留痕（成本口径）。"""
+
+    monkeypatch.setattr(bench_qa, "RETRY_BACKOFF_BASE_SECONDS", 0.0)
+    provider = FlakyProvider()
+    row = asyncio.run(bench_qa.answer_with_context(
+        _item(), "记忆上下文", provider, "fake-model", _qa_args(),
+        deadline=time.monotonic() + 60,
+    ))
+    assert provider.answer_calls == 3
+    assert provider.judge_calls == 2
+    assert row["answer_attempts"] == 3
+    assert row["judge_attempts"] == 2
+    assert row["judge"]["score"] == 4
+    assert "（重试后）记得蛋糕。" == row["answer"]
+    # 成本留痕：usage 为全部 attempt 之和（作答 3 次 + 裁判 2 次）
+    assert row["answer_usage"]["total_tokens"] == 45
+    assert row["judge_usage"]["total_tokens"] == 30
+
+
+def test_answer_retry_exhausts_at_three_retries(monkeypatch):
+    """空作答重试耗尽：1+3 次尝试封顶，空答案如实入行。"""
+
+    monkeypatch.setattr(bench_qa, "RETRY_BACKOFF_BASE_SECONDS", 0.0)
+    provider = AlwaysEmptyProvider()
+    row = asyncio.run(bench_qa.answer_with_context(
+        _item(), "", provider, "fake-model", _qa_args(),
+        deadline=time.monotonic() + 60,
+    ))
+    assert provider.answer_calls == 4  # 初次 + 3 次重试
+    assert row["answer_attempts"] == 4
+    assert row["answer"] == ""
 
 
 # ── ingest 确定性 ────────────────────────────────────────────────

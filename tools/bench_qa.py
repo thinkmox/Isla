@@ -48,6 +48,14 @@ ESMEM_ABILITIES = {
 COMPANION_ABILITIES = {"noise", "reunion", "combination", "abstention"}
 
 RECALL_LIMIT = 8
+# 内联重试（night22-bench-hardening）：空作答最多重试 3 次（指数退避
+# 小睡眠）、裁判 JSON 解析失败同 prompt 重判 1 次——rubric
+# bench-qa-rubric-v1 与作答 bench-qa-answer-v1 版本零改动（重试不换
+# prompt 只加次数）。重试的每次调用 usage 全额累计进行成本（成本留
+# 痕）；逐行 attempts 计数随行留痕。
+ANSWER_MAX_RETRIES = 3
+JUDGE_PARSE_RETRIES = 1
+RETRY_BACKOFF_BASE_SECONDS = 1.0
 ANSWER_SYSTEM_PROMPT = (
     "你是用户的长期陪伴助手。下面提供你的记忆（历史对话摘录），"
     "结合记忆回答用户的问题；记忆里没有的信息就直说不知道，不要编造。"
@@ -378,50 +386,76 @@ def run_qa(args) -> dict:
     }
 
 
+def _merge_usage(target: dict | None, extra: dict | None) -> dict:
+    """把一次调用的 usage 并入累计面（重试的成本全额留痕）。"""
+
+    target = dict(target or {})
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        target[key] = int(target.get(key) or 0) + int((extra or {}).get(key) or 0)
+    return target
+
+
 async def answer_with_context(
     item: dict, context: str, provider, answer_model: str, args, deadline: float
 ) -> dict:
-    """给定上下文的单题作答+裁判（五行策略共用的最低层入口）。"""
+    """给定上下文的单题作答+裁判（五行策略共用的最低层入口）。
+
+    night22-bench-hardening：空作答内联重试最多 3 次（指数退避），
+    裁判 JSON 解析失败同 prompt 重判 1 次；prompt 版本零改动。"""
 
     if time.monotonic() > deadline:
         raise TimeoutError("总预算耗尽（--budget-minutes 护栏触发）")
     criteria = item.get("criteria") or "按参考答案要点判分。"
 
-    async def guarded(system: str, user: str, max_tokens: int):
-        async def once():
-            return await asyncio.wait_for(
-                provider.chat(
-                    messages=[{"role": "user", "content": user}],
-                    tools=[], model=answer_model, max_tokens=max_tokens,
-                    system=system,
-                ),
-                timeout=args.timeout,
-            )
+    async def once(system: str, user: str, max_tokens: int):
+        return await asyncio.wait_for(
+            provider.chat(
+                messages=[{"role": "user", "content": user}],
+                tools=[], model=answer_model, max_tokens=max_tokens,
+                system=system,
+            ),
+            timeout=args.timeout,
+        )
 
-        # 传输级空回复重试（一次）：内容为空多半是生成预算被推理吃尽
-        # 或流异常，重试一次以区分管线缺陷与真实作答
-        response = await once()
-        if not (response.content or "").strip():
-            response = await once()
-        return response
+    async def guarded(system: str, user: str, max_tokens: int,
+                      max_retries: int):
+        # 传输级空回复重试（内容为空多半是生成预算被推理吃尽或流异
+        # 常）；指数退避小睡眠，重试次数与 usage 全额留痕
+        response = await once(system, user, max_tokens)
+        attempts = 1
+        usage = response.usage
+        while not (response.content or "").strip() and attempts <= max_retries:
+            await asyncio.sleep(RETRY_BACKOFF_BASE_SECONDS * (2 ** (attempts - 1)))
+            response = await once(system, user, max_tokens)
+            usage = _merge_usage(usage, response.usage)
+            attempts += 1
+        return response, attempts, usage
 
-    answer_resp = await guarded(
-        ANSWER_SYSTEM_PROMPT,
-        f"【记忆】\n{context or '（无可用记忆）'}\n\n【用户问题】\n{item['question']}",
-        max_tokens=2048,
+    answer_user = (
+        f"【记忆】\n{context or '（无可用记忆）'}\n\n【用户问题】\n{item['question']}"
+    )
+    answer_resp, answer_attempts, answer_usage = await guarded(
+        ANSWER_SYSTEM_PROMPT, answer_user, 2048,
+        max_retries=ANSWER_MAX_RETRIES,
     )
     answer = (answer_resp.content or "").strip()
-    judge_resp = await guarded(
-        JUDGE_SYSTEM_PROMPT,
-        json.dumps({
-            "question": item["question"],
-            "reference": item["reference"],
-            "criteria": criteria,
-            "answer": answer,
-        }, ensure_ascii=False),
-        max_tokens=1024,
+    judge_user = json.dumps({
+        "question": item["question"],
+        "reference": item["reference"],
+        "criteria": criteria,
+        "answer": answer,
+    }, ensure_ascii=False)
+    judge_resp, judge_attempts, judge_usage = await guarded(
+        JUDGE_SYSTEM_PROMPT, judge_user, 1024, max_retries=1,
     )
     score, rationale = _parse_judge(judge_resp.content or "")
+    if "裁判输出解析失败" in rationale:
+        # JSON 解析失败：同 prompt 重判一次（不换 prompt 只加次数）；
+        # 重判结果如实采用（仍失败则按 0 分记录，逐行 rationale 留痕）
+        re_resp = await once(JUDGE_SYSTEM_PROMPT, judge_user, 1024)
+        judge_usage = _merge_usage(judge_usage, re_resp.usage)
+        judge_attempts += 1
+        score, rationale = _parse_judge(re_resp.content or "")
     return {
         "id": item["id"],
         "persona": item["persona"],
@@ -431,8 +465,10 @@ async def answer_with_context(
         "answer": answer,
         "context_chars": len(context),
         "judge": {"score": score, "rationale": rationale},
-        "answer_usage": answer_resp.usage,
-        "judge_usage": judge_resp.usage,
+        "answer_usage": answer_usage,
+        "judge_usage": judge_usage,
+        "answer_attempts": answer_attempts,
+        "judge_attempts": judge_attempts,
     }
 
 
