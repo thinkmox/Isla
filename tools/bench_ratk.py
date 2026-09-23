@@ -28,11 +28,19 @@ assistant_text、无配对支持者的 seeker 以「（倾听中）」收尾）�
 satisfied@k = rank<=k；any@k = ≥1 指针满足；all@k = 全部可解析指针
 满足（「信息齐在窗口」）。engine 与 naive 双通道同表。
 
+night22-ratk-preview 升级（schema ratk-v2）：--recall-limit（默认 8=
+night20 口径）参数化召回窗口，同时传入 engine.recall 与 naive_topk
+（同预算公平对照）；k 网格自动 = [1,3,5,8,12,16,24,40] ∩ ≤limit
+（meta.ks 记实际网格）。一次全量运行即得 k≤limit 全曲线（排序一
+份、多 k 只是同一排序的前缀截断）。ratk-v1 产物（ratk-n20.json）
+原样保留不覆盖。
+
 用法示例：
   python tools/bench_ratk.py --mode fake
   python tools/bench_ratk.py --mode real --timeout 240 --budget-minutes 120
   python tools/bench_ratk.py --mode real --persona p1 --persona p2
   python tools/bench_ratk.py --mode fake --bench benchmarks/esmem-zh.json
+  python tools/bench_ratk.py --mode real --recall-limit 40 --out benchmarks/ratk-limit-preview-n22.json
 """
 from __future__ import annotations
 
@@ -58,9 +66,9 @@ from agent.memory.store import MemoryStore  # noqa: E402
 from agent.memory.evalset2 import naive_topk  # noqa: E402
 from tools.bench_qa import FakeBenchEmbedder, load_bench  # noqa: E402
 
-SCHEMA_VERSION = "ratk-v1"
-KS = (1, 3, 5, 8)
-RECALL_LIMIT = 8  # 与 QA 管线注入窗口一致（R@8 = 「进过窗口」）
+SCHEMA_VERSION = "ratk-v2"
+KS = (1, 3, 5, 8, 12, 16, 24, 40)
+RECALL_LIMIT = 8  # 默认窗口（night20 QA 管线口径）；--recall-limit 可调
 
 
 def _conv_sort_key(conv: dict) -> tuple:
@@ -169,11 +177,13 @@ def resolve_evidence(
     return resolved, unresolved
 
 
-def _pointer_rates(ranks_list: list[dict[str, int | None]]) -> dict[str, float]:
+def _pointer_rates(
+    ranks_list: list[dict[str, int | None]], ks: list[int]
+) -> dict[str, float]:
     """any@k / all@k 聚合（分母 = 传入题数；rank=None = miss）。"""
 
     out: dict[str, float] = {}
-    for k in KS:
+    for k in ks:
         any_hit = all_hit = 0
         for ranks in ranks_list:
             values = list(ranks.values())
@@ -192,6 +202,12 @@ def run_ratk(args) -> dict:
     """主流程：逐 persona 独立空库 → 映射 ingest → 逐题 R@k 诊断。"""
 
     started = time.monotonic()
+    recall_limit = int(getattr(args, "recall_limit", RECALL_LIMIT))
+    if not 1 <= recall_limit <= 40:
+        raise ValueError(
+            f"recall_limit 必须在 [1, 40]（对齐 MemoryConfig 域）: {recall_limit}"
+        )
+    ks = [k for k in KS if k <= recall_limit]
     benches = [load_bench(path) for path in args.bench]
     personas = {
         pid: persona
@@ -288,11 +304,11 @@ def run_ratk(args) -> dict:
                     engine_order = [
                         h.node_id
                         for h in engine.recall(item["question"],
-                                               limit=RECALL_LIMIT)
+                                               limit=recall_limit)
                     ]
                     naive_order = [
                         node for node, _ in naive_topk(
-                            engine, item["question"], RECALL_LIMIT
+                            engine, item["question"], recall_limit
                         )
                     ]
 
@@ -317,8 +333,8 @@ def run_ratk(args) -> dict:
         rows = [r for r in results if selector(r) and r["resolved_pointers"]]
         return {
             "resolvable_items": len(rows),
-            "engine": _pointer_rates([r["engine_ranks"] for r in rows]),
-            "naive": _pointer_rates([r["naive_ranks"] for r in rows]),
+            "engine": _pointer_rates([r["engine_ranks"] for r in rows], ks),
+            "naive": _pointer_rates([r["naive_ranks"] for r in rows], ks),
         }
 
     abilities: dict[str, dict] = {}
@@ -356,8 +372,8 @@ def run_ratk(args) -> dict:
             "personas": len(persona_ids),
             "items": len(results),
             "ingested_turns": ingested_turns,
-            "recall_limit": RECALL_LIMIT,
-            "ks": list(KS),
+            "recall_limit": recall_limit,
+            "ks": ks,
             "timeout_seconds": args.timeout,
             "budget_minutes": args.budget_minutes,
             "budget_exhausted": budget_exhausted,
@@ -388,12 +404,17 @@ def build_parser() -> argparse.ArgumentParser:
                         help="只跑指定 persona（可重复；分批跑用）")
     parser.add_argument("--sample", type=int, default=0,
                         help="只跑前 N 题（0=全量；确定性截断）")
+    parser.add_argument("--recall-limit", type=int, default=RECALL_LIMIT,
+                        help="召回窗口（night22 参数化；默认 8=night20 "
+                             "口径；k 网格自动 = [1,3,5,8,12,16,24,40] "
+                             "∩ ≤limit）")
     parser.add_argument("--timeout", type=float, default=240.0,
                         help="单 persona ingest+召回阶段超时秒数（护栏）")
     parser.add_argument("--budget-minutes", type=float, default=120.0,
                         help="总预算分钟数（护栏，超时即停并出部分结果）")
-    parser.add_argument("--out", default="benchmarks/ratk-n20.json",
-                        help="产物路径（已存在须 --force，不覆盖既有资产）")
+    parser.add_argument("--out", default="benchmarks/ratk-n22.json",
+                        help="产物路径（已存在须 --force，不覆盖既有资产；"
+                             "默认 n22 命名，ratk-n20 等旧资产零风险）")
     parser.add_argument("--force", action="store_true",
                         help="允许覆盖 --out 路径")
     return parser

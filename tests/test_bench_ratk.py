@@ -183,6 +183,7 @@ def _ratk_args(**overrides):
     defaults = {
         "bench": ["benchmarks/esmem-zh.json"], "mode": "fake",
         "config": "config.json", "persona": None, "sample": 0,
+        "recall_limit": 8,
         "timeout": 240.0, "budget_minutes": 120.0, "out": "",
         "force": False,
     }
@@ -200,12 +201,13 @@ def test_run_ratk_fake_end_to_end(tmp_path):
     args = _ratk_args(bench=[str(bench_path)])
     out = run_ratk(args)
 
-    assert out["ok"] and out["schema_version"] == "ratk-v1"
+    assert out["ok"] and out["schema_version"] == "ratk-v2"
     meta = out["meta"]
     assert meta["mode"] == "fake" and meta["personas"] == 1
     assert meta["items"] == 4 and meta["ingested_turns"] == 3
     assert meta["budget_exhausted"] is False
-    assert meta["ks"] == [1, 3, 5, 8]
+    assert meta["recall_limit"] == 8
+    assert meta["ks"] == [1, 3, 5, 8]  # 网格 = 全网格 ∩ ≤limit
 
     # abstention 题不入分母；裸事件指针计 unresolved
     assert out["overall"]["items"] == 4
@@ -232,6 +234,36 @@ def test_run_ratk_fake_end_to_end(tmp_path):
     assert bare_row["unresolved"] == [("t1_event_9", "bare_event")]
 
 
+def test_run_ratk_recall_limit_extends_grid(tmp_path):
+    """--recall-limit 参数化：k 网格 = [1,3,5,8,12,16,24,40] ∩ ≤limit；
+    大窗下 @k 键扩展且 8 档数字与默认档逐位一致（同一排序前缀）。"""
+
+    bench_path = _write_bench(tmp_path, _fixture_bench())
+    base = run_ratk(_ratk_args(bench=[str(bench_path)]))
+    out = run_ratk(_ratk_args(bench=[str(bench_path)], recall_limit=40))
+    assert out["meta"]["ks"] == [1, 3, 5, 8, 12, 16, 24, 40]
+    for k in (1, 3, 5, 8):
+        for side in ("engine", "naive"):
+            for metric in (f"any@{k}", f"all@{k}"):
+                assert out["overall"][side][metric] == \
+                    base["overall"][side][metric]
+    assert "any@16" in out["overall"]["engine"]
+    assert "all@40" in out["overall"]["engine"]
+
+    twelve = run_ratk(_ratk_args(bench=[str(bench_path)], recall_limit=12))
+    assert twelve["meta"]["ks"] == [1, 3, 5, 8, 12]
+    assert "any@16" not in twelve["overall"]["engine"]
+
+
+def test_run_ratk_recall_limit_domain_guard(tmp_path):
+    """域守卫：0 / 41 / 负数 → fail-loud ValueError（对齐 config 域）。"""
+
+    bench_path = _write_bench(tmp_path, _fixture_bench())
+    for bad in (0, 41, -3):
+        with pytest.raises(ValueError):
+            run_ratk(_ratk_args(bench=[str(bench_path)], recall_limit=bad))
+
+
 def test_run_ratk_budget_guard_zero(tmp_path):
     """预算护栏：budget-minutes=0 → 立即停、零结果、exhausted 置位。"""
 
@@ -252,7 +284,7 @@ def test_cli_writes_out_and_refuses_overwrite(tmp_path, capsys):
                "--out", str(out_path)])
     assert rc == 0
     payload = json.loads(out_path.read_text(encoding="utf-8"))
-    assert payload["schema_version"] == "ratk-v1"
+    assert payload["schema_version"] == "ratk-v2"
 
     rc = main(["--bench", str(bench_path), "--mode", "fake",
                "--out", str(out_path)])
