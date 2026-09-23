@@ -103,7 +103,7 @@ def test_full_chain_share_and_seen_dedup(tmp_path):
     assert "【主动分享任务】" in msg.content
     assert "文章" in msg.content  # 注入含选中条目
     assert "来源：weekly" in msg.content
-    assert "不要调用任何工具" in msg.content  # 授权语在场
+    assert "推送与调度类工具不可用" in msg.content  # 围栏提示（night21 sanctioned，原断言"不要调用任何工具"）
     shared_id = msg.metadata["job_id"][len("wake:"):]
     assert state.is_seen(shared_id) is True
     assert gov.last_push_at == BASE  # 全局冷却记账推进

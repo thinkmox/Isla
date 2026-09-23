@@ -47,25 +47,33 @@ _TICK_CAP_S = 1.0
 # eventmail 的 due/expired 告警——告警不走周期任务表，独立副通道
 _ALERT_DRAIN_EVERY_TICKS = 30
 
-# 防套娃围栏（night13 sched13-soft，确定性不靠模型自觉）：调度器注入
-# 的 programmatic 回合在 _run_agent_loop 组装工具 schema 时剔除本集合
-# ——soft 播报回合不可能再调度任务/推送消息（自我套娃），push 同剔
-# （播报内容只许来自模型本身 + 记忆，不许夹带工具行为）。
+# 防套娃围栏（night13 sched13-soft，确定性不靠模型自觉；night21
+# soft-tools-policy 按常规设计 ToolGrant 语义收窄为小黑名单）：调度器
+# 注入的 programmatic 回合在 _run_agent_loop 组装工具 schema 时剔除
+# 本集合——soft/分享回合不能再调度任务/推送消息（自我套娃），推送
+# 四件照剔；其余只读工具（inbox/web_fetch 等）放行——内容源是能力
+# 而非约定，模板文本双重声明（「推送与调度类工具不可用」）。
 _SOFT_DISABLED_TOOLS = {
     "push_message", "schedule", "list_schedules", "cancel_schedule",
 }
 
 # soft 档注入模板：programmatic 回合的固定 user 内容（payload 为主题）
+# night21 soft-tools-policy：从"无工具作文题"改为带工具的真实回合
+# （遵循 scheduler plugin.py:59-64 小黑名单设计）
 _SOFT_TEMPLATE = (
     "【定时播报任务】请基于你的记忆与当前时间，就主题「{payload}」生成"
-    "一段要主动发给用户的内容。不要调用任何工具。"
+    "一段要主动发给用户的内容。如需真实信息（内容源、网页等）可使用"
+    "你的工具；推送与调度类工具不可用。"
 )
 
 # digest 变体（night13 sched13-digest）：payload 前缀 "digest:" 的 soft
 # 任务注入未读内容清单——LLM 挑选值得说的，结合记忆组织早报/晚报
+# （night21：清单是底稿，条目详情可再用工具核实/展开）
 _DIGEST_HEADER = (
     "【定时播报任务·{theme}】以下是积累的未读内容，请挑选值得说的，"
-    "结合你的记忆组织一段自然的早报/晚报发给用户。不要调用任何工具。"
+    "结合你的记忆组织一段自然的早报/晚报发给用户。如需条目详情可使用"
+    "工具（如 web_fetch 抓链接、inbox 重读清单）；推送与调度类工具"
+    "不可用。"
 )
 
 
@@ -84,10 +92,10 @@ class ScheduleTool(Tool):
         "trigger=every：每 interval_seconds 秒重复；trigger=daily_at："
         "每天 anchor_time（\"HH:MM\"）触发。mode=instant 到点直投 "
         "payload 文本；mode=soft 到点由 AI 结合记忆就 payload 主题生成"
-        "播报。用户要早报/晚报/内容汇报（想汇报积累的 RSS 等内容源）"
-        "时，mode=soft 且 payload 以 digest: 开头（如 digest:早报）——"
-        "到点自动取出未读内容清单交 AI 挑选汇报；不带该前缀则是纯记忆"
-        "播报。修改已有任务：传 job_id 即原地编辑，未给出的字段保留原"
+        "播报。内容汇报任务（用户要早报/晚报/想汇报积累的 RSS 等内容"
+        "源）mode=soft 两种等效做法：payload 指示到点回合用 inbox 工具"
+        "读取未读内容（推荐），或沿用 digest: 前缀（到点自动注入未读"
+        "清单）。修改已有任务：传 job_id 即原地编辑，未给出的字段保留原"
         "值（改时间/改 payload 都不必取消重建）；id 见 list_schedules。"
         "目标缺省取白名单唯一项。"
     )
@@ -102,7 +110,8 @@ class ScheduleTool(Tool):
             "payload": {
                 "type": "string",
                 "description": "要投递的文本内容（instant）或播报主题"
-                    "（soft；digest: 前缀=汇报积累的未读内容源）",
+                    "（soft；内容汇报可用 digest: 前缀或在 payload 里"
+                    "指示到点用 inbox 工具读未读）",
             },
             "at_time": {
                 "type": "string",

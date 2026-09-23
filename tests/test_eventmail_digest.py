@@ -94,7 +94,8 @@ def test_digest_with_content_injects_list_and_settles(tmp_path):
     msg = plugin._ctx.bus.inbound[0]
     assert msg.metadata.get("programmatic") is True
     assert msg.content.startswith("【定时播报任务·早报】")
-    assert "挑选值得说的" in msg.content and "不要调用任何工具" in msg.content
+    assert ("挑选值得说的" in msg.content
+            and "推送与调度类工具不可用" in msg.content)  # night21 围栏提示
     # 编号列表：标题/来源/链接（同刻入箱条目顺序不保证，按行集合断言）
     assert ("1. [ruanyifeng-weekly] 周刊第 400 期  https://r.example/0"
             in msg.content) or (
@@ -202,7 +203,7 @@ def test_digest_full_pipeline_provider_sees_items(tmp_path):
     assert first["role"] == "user"
     assert "【定时播报任务·早报】" in first["content"]
     assert "周刊第 400 期" in first["content"]  # 条目列表对 provider 可见
-    assert "不要调用任何工具" in first["content"]
+    assert "推送与调度类工具不可用" in first["content"]  # night21 围栏提示
     assert len(received) == 1
     assert received[0].chat_id == "c2c:owner"
     assert received[0].text == "早报来了"

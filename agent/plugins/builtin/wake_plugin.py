@@ -67,11 +67,14 @@ _INTEREST_HIT = 0.8
 _INTEREST_MISS = 0.3
 _INTEREST_NEUTRAL = 0.5
 
-# programmatic 注入模板：LLM 复核揉进生成回合的授权语（对照偏离）
+# programmatic 注入模板：LLM 复核揉进生成回合的授权语（对照偏离）。
+# night21 soft-tools-policy：分享从"凭摘要想象"升级为"读过再说"——
+# 结尾放开只读工具（web_fetch 读原文/inbox），推送与调度四件照剔。
 _WAKE_TEMPLATE = (
     "【主动分享任务】最近攒到一条值得说的：{title}（{summary}）。\n"
     "来源：{source}。请结合你的记忆判断值不值得展开说；若实在不值得，"
-    "就用一两句自然带过。不要调用任何工具。"
+    "就用一两句自然带过。如需核实或展开可使用工具；推送与调度类工具"
+    "不可用。"
 )
 
 _QUIET_RE = re.compile(r"^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$")
