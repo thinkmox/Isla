@@ -87,7 +87,9 @@ class ScheduleTool(Tool):
         "用户要早报/晚报/内容汇报（想汇报积累的 RSS 等内容源）时，"
         "mode=soft 且 payload 以 digest: 开头（如 digest:早报）——到点"
         "自动取出未读内容清单交 AI 挑选汇报；不带该前缀则是纯记忆播"
-        "报。目标缺省取白名单唯一项。"
+        "报。修改已有任务没有编辑接口：取消后重建，重建前先用 "
+        "list_schedules 查看原 payload 并原样保留（尤其 digest: 前缀）。"
+        "目标缺省取白名单唯一项。"
     )
     parameters = {
         "type": "object",
@@ -172,7 +174,10 @@ class ListSchedulesTool(Tool):
     """列出当前定时任务。"""
 
     name = "list_schedules"
-    description = "列出当前全部定时任务（id、名称、触发方式、下次触发时间、启用状态）。"
+    description = (
+        "列出当前全部定时任务（id、名称、触发方式、下次触发时间、启用"
+        "状态、payload 预览——取消重建前先看它，别弄丢 digest: 前缀）。"
+    )
     parameters = {"type": "object", "properties": {}}
 
     def __init__(self, plugin: "SchedulerPlugin") -> None:
@@ -185,10 +190,13 @@ class ListSchedulesTool(Tool):
         lines = [f"当前定时任务（{len(jobs)} 个）："]
         for i, j in enumerate(jobs, 1):
             nf = _iso(j["next_fire"]) if j["next_fire"] is not None else "-"
+            payload = str(j.get("payload") or "")
+            preview = (payload[:24] + "…") if len(payload) > 24 else payload
             lines.append(
                 f"{i}. {j['name']}（id={j['id']}）| {j['trigger']} | "
                 f"下次 {nf} | {'启用' if j['enabled'] else '已停'} | "
-                f"{j['mode']} → {j['channel']}:{j['chat_id']}")
+                f"{j['mode']} → {j['channel']}:{j['chat_id']} | "
+                f"payload={preview}")
         return "\n".join(lines)
 
 
