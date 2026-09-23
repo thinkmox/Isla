@@ -55,7 +55,14 @@ class MemoryConfig:
     recall_limit 为 night22 追加（召回窗口预算配置化）：engine.recall
     未显式传 limit 时取本值。域 [1,40] 照搬原版 context_recall_limit
     （默认 40）；Isla 默认 8 = e2-recall-inject 起的既有工程默认
-    （night20 行为逐位零回归），胜出档由 R@k 大窗预演证据决定。"""
+    （night20 行为逐位零回归），胜出档由 R@k 大窗预演证据决定。
+
+    event_card_enabled / event_card_max_members 为 night22 追加（事件
+    卡聚窗注入，非原版动力学）：False 关（context_block 渲染与
+    night20 逐位一致）；True 开（命中 hit 的 own hub 全体成员聚成一
+    张事件卡注入——只聚合注入层，recall 返回的 turn 级 hits 与排序
+    语义不动）。cap = event_card_max_members（≥1）。默认值使全套既有
+    测试零改动通过。"""
 
     restart: float = 0.25
     tolerance: float = 1e-7
@@ -70,6 +77,8 @@ class MemoryConfig:
     citation_reinforce_enabled: bool = True
     citation_boost: float = 3.0
     recall_limit: int = 8
+    event_card_enabled: bool = True
+    event_card_max_members: int = 6
     memory_db_path: str = MEMORY_DB_PATH
 
     def validate(self) -> None:
@@ -95,6 +104,8 @@ class MemoryConfig:
             raise ValueError("citation_boost must be in [1, 3]")
         if not 1 <= self.recall_limit <= 40:
             raise ValueError("recall_limit must be in [1, 40]")
+        if self.event_card_max_members < 1:
+            raise ValueError("event_card_max_members must be >= 1")
         if not self.memory_db_path:
             raise ValueError("memory_db_path cannot be empty")
 

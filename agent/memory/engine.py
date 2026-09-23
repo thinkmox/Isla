@@ -1613,7 +1613,14 @@ class MemoryEngine:
         now: datetime | None = None,
         inject_max_chars: int = INJECT_MAX_CHARS,
     ) -> str:
-        """渲染左右脑两段式记忆块；无召回渲染为空。"""
+        """渲染左右脑两段式记忆块；无召回渲染为空。
+
+        night22-event-cards：命中 hit 若有 own hub（hub.created_event ==
+        该 turn 节点，与 T2 reinforce_citations 同规则），该 hit 的行
+        升格为一张事件卡（own hub 全体成员按 node 升序聚合，cap=
+        event_card_max_members，命中成员必含）。聚合只发生在本注入
+        层：recall 返回的 turn 级 hits、lane 归属与排序语义不动；
+        event_card_enabled=False 时渲染与 night20 逐位一致。"""
 
         if not hits:
             return ""
@@ -1644,20 +1651,110 @@ class MemoryEngine:
             + f"\n...[Memory 已截断 {omitted} 字]"
         )
 
-    @staticmethod
+    def _own_hub_id(self, node_id: int) -> int | None:
+        """turn 节点的 own hub（hub.created_event == 该节点；与
+        reinforce_citations 的 own-hub 解析同规则）。无 own hub 返回
+        None（老库撞号/单成员库容错：该 hit 保持原行）；多个同
+        created_event 的 hub（存量异常库）取最小 hub id，确定性。"""
+
+        candidates = sorted(
+            hub.node_id for hub in self.hubs.values()
+            if hub.created_event == node_id
+        )
+        return candidates[0] if candidates else None
+
+    def _card_members(
+        self, primary_node: int, forced: list[int], hub_id: int
+    ) -> list[int]:
+        """事件卡成员集：own hub 全体成员 + 命中成员（必含，防御性补
+        齐）。cap 截断规则（确定性）：命中成员全保留；其余按与主命中
+        的节点距离升序（node id 即因果时间序 → 时间近邻优先），同距
+        离按 node 升序；结果按 node 升序（时间序）渲染。"""
+
+        members = list(self.hub_members(hub_id))
+        for node in forced:
+            if node not in members:
+                members.append(node)
+        cap = self.config.event_card_max_members
+        if len(members) > cap:
+            forced_set = set(forced)
+            others = sorted(
+                (n for n in members if n not in forced_set),
+                key=lambda n: (abs(n - primary_node), n),
+            )
+            members = forced + others[: max(0, cap - len(forced))]
+        return sorted(members)
+
+    def _format_hit_line(self, hit: RecallHit, now: datetime) -> str:
+        timestamp = _parse_time(hit.started_at)
+        return (
+            f"- user={json.dumps(hit.user_text, ensure_ascii=False)} "
+            f"assistant={json.dumps(_assistant_preview(hit.assistant_text), ensure_ascii=False)} "
+            f"t={timestamp:%m-%d}"
+            # 引用锚点（night15-citation）：行尾 [mem:{node_id}] 标注
+            f" [mem:{hit.node_id}]"
+        )
+
+    def _format_card_lines(
+        self, hub_id: int, members: list[int], turns_by_node: dict
+    ) -> list[str]:
+        rows = [turns_by_node[n] for n in members if n in turns_by_node]
+        if rows:
+            times = [_parse_time(t.started_at) for t in rows]
+            span = f"{min(times):%m-%d}~{max(times):%m-%d}"
+        else:
+            span = "时间未知"
+        lines = [f"- 事件卡#{hub_id}（{len(rows)} 条 · {span}）:"]
+        for turn in rows:
+            timestamp = _parse_time(turn.started_at)
+            lines.append(
+                f"  - user={json.dumps(turn.user_text, ensure_ascii=False)} "
+                f"assistant={json.dumps(_assistant_preview(turn.assistant_text), ensure_ascii=False)} "
+                f"t={timestamp:%m-%d} [mem:{turn.node_id}]"
+            )
+        return lines
+
     def _format_lane(
-        title: str, hits: list[RecallHit], now: datetime
+        self, title: str, hits: list[RecallHit], now: datetime
     ) -> str:
         lines = [title]
+        if self.config.event_card_enabled:
+            # 事件卡聚合（night22-event-cards，注入层局部）：命中 hit
+            # → own hub 卡；同卡多 hit 合一（命中成员并入 forced）。
+            # 卡在 lane 内保持原 hit 的位置与 lane 间排序。
+            groups: dict[int, dict] = {}
+            plan: list[tuple[str, object]] = []
+            for hit in hits:
+                hub_id = self._own_hub_id(hit.node_id)
+                if hub_id is None:
+                    plan.append(("line", hit))
+                    continue
+                group = groups.get(hub_id)
+                if group is None:
+                    groups[hub_id] = {
+                        "primary": hit.node_id, "forced": [hit.node_id],
+                    }
+                    plan.append(("card", hub_id))
+                elif hit.node_id not in group["forced"]:
+                    group["forced"].append(hit.node_id)
+            if groups:
+                turns_by_node = {
+                    t.node_id: t for t in self.store.load_turns()
+                }
+                for kind, item in plan:
+                    if kind == "line":
+                        lines.append(self._format_hit_line(item, now))
+                    else:
+                        group = groups[item]
+                        members = self._card_members(
+                            group["primary"], group["forced"], item
+                        )
+                        lines.extend(
+                            self._format_card_lines(item, members, turns_by_node)
+                        )
+                return "\n".join(lines)
         for hit in hits:
-            timestamp = _parse_time(hit.started_at)
-            lines.append(
-                f"- user={json.dumps(hit.user_text, ensure_ascii=False)} "
-                f"assistant={json.dumps(_assistant_preview(hit.assistant_text), ensure_ascii=False)} "
-                f"t={timestamp:%m-%d}"
-                # 引用锚点（night15-citation）：行尾 [mem:{node_id}] 标注
-                f" [mem:{hit.node_id}]"
-            )
+            lines.append(self._format_hit_line(hit, now))
         return "\n".join(lines)
 
 
