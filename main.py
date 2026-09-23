@@ -41,6 +41,7 @@ from agent.prompting import (
 )
 from agent.provider import LLMProvider
 from agent.session_store import SessionStore
+from agent.tools.inbox import InboxTool
 from agent.tools.message_push import PushTool
 from agent.tools.registry import ToolRegistry
 from agent.tools.shell import ShellTool
@@ -184,6 +185,10 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
     # 与 wake——"两次主动消息最小间隔"全局记账两消费者一致。
     if config.schedule_targets:
         eventmail = EventMailStore(WORKSPACE / "data" / "eventmail.db")
+        # inbox 内容信箱工具（night21）：随 eventmail 实例注册（与
+        # scheduler/wake 共用同一连接）——soft 定时回合到点手里有内
+        # 容源（能力而非约定）；targets 空 = 无信箱无工具（零回归）
+        tools.register(InboxTool(eventmail))
         governance = ProactiveGovernance(
             targets=config.schedule_targets,
             cooldown_seconds=config.schedule_cooldown_seconds,
