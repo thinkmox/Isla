@@ -313,6 +313,9 @@ def test_wiring_enabled_registers_after_scheduler_with_shared_governance(
     assert isinstance(wake.state, WakeState)
     assert isinstance(wake._eventmail, EventMailStore)
     assert wake._eventmail is scheduler._eventmail  # 共用同一信箱连接
+    # 治理默认（owner 指示 2026-09-23）：冷却 0 + 每日主动上限 30
+    assert scheduler.governance.cooldown_seconds == 0
+    assert scheduler.governance.daily_cap == 30
     loop.stop()
     bus.stop()
     wake._eventmail.close()
@@ -355,3 +358,17 @@ def test_config_four_keys_load_and_validate(tmp_path):
     }), encoding="utf-8")
     with pytest.raises(ValueError, match="wake_daily_cap"):
         Config.load(config_path)
+
+
+# ── 全局每日主动上限（owner 指示 2026-09-23，共享 governance 账本） ─
+
+def test_global_daily_cap_skips_evaluation(tmp_path):
+    # 3 条 25h 龄 ≈1.29 本应开口（见 full_chain 用例）；全局账本达限
+    # 时跳过评估——池条目留待新账本日，不丢
+    plugin, gov, mail, state = _plugin(tmp_path)
+    gov.daily_cap = 1
+    gov.mark_pushed(BASE)  # 模拟当日已有主动投递（如 scheduler 早报）
+    assert asyncio.run(plugin.tick(BASE)) == 0
+    assert plugin._ctx.bus.inbound == []
+    mail.close()
+    plugin.terminate()

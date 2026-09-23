@@ -82,6 +82,16 @@ def _iso(epoch: float) -> str:
     return datetime.fromtimestamp(epoch).isoformat(timespec="seconds")
 
 
+def _next_local_midnight(now: float) -> float:
+    """次日本地零点（每日上限 defer 目标——新账本日重置后首个可发时
+    刻；DST 日误差 ≤1h，对安全上限语义可接受）。"""
+
+    import time as _time
+    lt = _time.localtime(now)
+    return _time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday,
+                         0, 0, 0, 0, 0, -1)) + 86400
+
+
 class ScheduleTool(Tool):
     """创建定时任务（到点经治理后主动投递/播报）。"""
 
@@ -479,6 +489,18 @@ class SchedulerPlugin(Plugin):
                 logger.info(
                     "[scheduler] 任务 %s 命中全局冷却，延后到 %.0f", job["name"],
                     deferred_to)
+                continue
+            if self._governance.daily_cap_active(now):
+                # 每日主动上限（owner 指示 2026-09-23）：延后到次日零点
+                # （不丢；新账本日重置后首个可发时刻）。Alert 豁免通道
+                # 不受此门。
+                deferred_to = _next_local_midnight(now)
+                self.store.defer_job(job["id"], deferred_to, now=now)
+                logger.info(
+                    "[scheduler] 任务 %s 命中每日主动上限（%d/%d），"
+                    "延后到 %.0f", job["name"],
+                    self._governance.pushes_today(now),
+                    self._governance.daily_cap, deferred_to)
                 continue
             if job["mode"] == "soft":
                 # soft 档（night13 sched13-soft）：programmatic 注入走

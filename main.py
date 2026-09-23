@@ -192,6 +192,7 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
         governance = ProactiveGovernance(
             targets=config.schedule_targets,
             cooldown_seconds=config.schedule_cooldown_seconds,
+            daily_cap=config.schedule_daily_cap,
         )
         loop.register_plugin(SchedulerPlugin(
             targets=config.schedule_targets,

@@ -120,7 +120,11 @@ def test_zero_regression_default_config(tmp_path):
         encoding="utf-8")
     config = Config.load(cfg_path)
     assert config.schedule_targets == []
-    assert config.schedule_cooldown_seconds == 3600
+    # 冷却默认 0 + 每日主动上限默认 30（owner 指示 2026-09-23，原
+    # 保守默认 3600——行为变更 sanctioned，见 NOTES/proactive-
+    # assumptions 治理小节）
+    assert config.schedule_cooldown_seconds == 0
+    assert config.schedule_daily_cap == 30
     assert config.schedule_db_path == "data/schedules.db"
 
 
@@ -335,6 +339,40 @@ def test_governance_cooldown_and_whitelist(tmp_path):
     assert [x["event_id"] for x in em2.due_alerts(BASE + 131)] == ["ev-hold"]
     em2.close()
     rogue.terminate()
+
+
+# ── (f2) 每日主动上限：达限 defer 到次日零点；Alert 豁免照投 ──────
+
+def test_governance_daily_cap_defers_to_next_midnight(tmp_path):
+    from agent.plugins.builtin.scheduler_plugin import _next_local_midnight
+
+    plugin = _plugin(tmp_path, cooldown=0)
+    gov = plugin._governance
+    gov.daily_cap = 2
+    gov.mark_pushed(BASE)      # 模拟当日已有主动投递（wake/soft 共账本）
+    gov.mark_pushed(BASE + 1)
+    job = plugin.create_job(
+        name="到限", trigger="at", payload="挤一挤", channel="qqbot",
+        chat_id="c2c:owner", at_time=_iso(BASE + 10), now=BASE)
+    assert asyncio.run(plugin.tick(BASE + 10)) == 0  # 达限 → 零投递
+    after = plugin.store.get_job(job["id"])
+    assert after["last_status"] == "deferred"
+    assert after["next_fire"] == _next_local_midnight(BASE + 10)
+    # 次日账本滚动清零 → 照发不丢
+    next_day = _next_local_midnight(BASE + 10) + 60
+    plugin._clock = lambda: next_day
+    assert asyncio.run(plugin.tick(next_day)) == 1
+    assert plugin._ctx.bus.outbound[-1].text == "挤一挤"
+
+    # Alert 豁免：达限日告警照投、不记账（告警优先语义不变）
+    em = EventMailStore(tmp_path / "eventmail.db")
+    plugin._eventmail = em
+    em.report_alert("health", "ev-cap", {"v": 1}, now=BASE)
+    assert asyncio.run(plugin.drain_alerts(BASE + 20)) == 1
+    assert gov.pushes_today(BASE + 20) == 2        # 告警未计入账本
+    assert em.due_alerts(BASE + 20) == []
+    em.close()
+    plugin.terminate()
 
 
 # ── (g) 契约 v1.1 inspect 冻结清单比对 ────────────────────────────

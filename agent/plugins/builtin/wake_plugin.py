@@ -243,6 +243,14 @@ class WakePlugin(Plugin):
             logger.info("[wake] 已达每日上限（%d/%d），跳过本次评估",
                         self._push_counts.get(today, 0), self._daily_cap)
             return 0
+        # 2.5 全局每日主动上限（owner 指示 2026-09-23）：与 scheduler
+        # 共享 governance 账本（本插件 mark_pushed 亦计入）；达限跳过
+        # 本次评估（池条目留待新账本日，不丢）
+        if self._governance.daily_cap_active(now):
+            logger.info("[wake] 达全局每日主动上限（%d/%d），跳过本次评估",
+                        self._governance.pushes_today(now),
+                        self._governance.daily_cap)
+            return 0
         # 3. attempt begin（先崩溃恢复：遗留 checking 置 failed）
         state = self.state
         state.close_interrupted(now)

@@ -247,17 +247,18 @@ def test_config_loads_schedule_keys(tmp_path):
     assert config.schedule_cooldown_seconds == 60
     assert config.schedule_db_path == "data/other.db"
 
-    # 默认值：保守关
+    # 默认值：冷却 0（owner 指示 2026-09-23，原 3600）+ 每日上限 30
     config = Config.load(_write_config(tmp_path, {}, name="c2.json"))
     assert config.schedule_targets == []
-    assert config.schedule_cooldown_seconds == 3600
+    assert config.schedule_cooldown_seconds == 0
+    assert config.schedule_daily_cap == 30
     assert config.schedule_db_path == "data/schedules.db"
 
 
 def test_config_schedule_keys_validation(tmp_path):
     bad = _write_config(tmp_path, {
         "schedule_targets": "qqbot:c2c:owner",       # list 键给了 str
-        "schedule_cooldown_seconds": -1,              # 正整数键给了负数
+        "schedule_cooldown_seconds": "3600",          # int 键给了 str
         "schedule_db_path": 123,                      # str 键给了 int
     }, name="bad.json")
     with pytest.raises(ValueError) as ei:
@@ -266,3 +267,13 @@ def test_config_schedule_keys_validation(tmp_path):
     assert "config.schedule_targets" in message
     assert "config.schedule_cooldown_seconds" in message
     assert "config.schedule_db_path" in message
+
+
+def test_config_cooldown_and_daily_cap_zero_allowed(tmp_path):
+    # 0 = 关闭冷却/不设上限（owner 指示 2026-09-23 起合法值，校验
+    # 特例同 consolidation_every_turns/wake_daily_cap）
+    path = _write_config(tmp_path, {
+        "schedule_cooldown_seconds": 0, "schedule_daily_cap": 0})
+    config = Config.load(path)
+    assert config.schedule_cooldown_seconds == 0
+    assert config.schedule_daily_cap == 0

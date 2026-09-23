@@ -63,10 +63,15 @@ class Config:
     # timer 循环启动、Alert 副通道接线），空 = 不装配（调度工具面不
     # 可见，零回归）；白名单外目标的创建与触发一律拒绝。
     # schedule_cooldown_seconds 为两次主动消息的最小全局间隔（Alert 类
-    # 豁免，见 sched13-alert）；schedule_db_path 为 durable 调度任务库
-    # （sqlite，重启必恢复）
+    # 豁免，见 sched13-alert）；0 = 关闭全局冷却（owner 指示 2026-09-23，
+    # 原 3600——"17:20 之谜"即冷却 defer 所致，改由每日上限兜底）；
+    # schedule_daily_cap 为全局每日主动发送上限（不含 Alert 豁免通道，
+    # scheduler 与 wake 共享记账；达限任务 defer 到次日零点不丢；
+    # 0=不设上限，校验特例同 wake_daily_cap）；schedule_db_path 为
+    # durable 调度任务库（sqlite，重启必恢复）
     schedule_targets: list = field(default_factory=list)
-    schedule_cooldown_seconds: int = 3600
+    schedule_cooldown_seconds: int = 0
+    schedule_daily_cap: int = 30
     schedule_db_path: str = "data/schedules.db"
     # wake 兴趣池（night14）：默认关——不装配、零投递（装配前提
     # wake_enabled 且 schedule_targets 非空，targets 复用 scheduler
@@ -191,7 +196,8 @@ class Config:
             alarm_chat_id=data.get("alarm_chat_id", ""),
             plugins_dir=data.get("plugins_dir", ""),
             schedule_targets=list(data.get("schedule_targets", [])),
-            schedule_cooldown_seconds=data.get("schedule_cooldown_seconds", 3600),
+            schedule_cooldown_seconds=data.get("schedule_cooldown_seconds", 0),
+            schedule_daily_cap=data.get("schedule_daily_cap", 30),
             schedule_db_path=data.get("schedule_db_path", "data/schedules.db"),
             wake_enabled=data.get("wake_enabled", False),
             wake_daily_cap=data.get("wake_daily_cap", 1),
@@ -253,14 +259,15 @@ _BOOL_KEYS = (
     "qqbot_stream_preview", "qqbot_delivery", "wake_enabled",
     "thinking_enabled", "show_thinking", "vision_enabled",
 )
-# 正整数键（consolidation_every_turns 与 wake_daily_cap 除外：
-# 0/负数 = 不触发/不设上限，见字段注释）
+# 正整数键（consolidation_every_turns / wake_daily_cap /
+# schedule_cooldown_seconds / schedule_daily_cap 除外：
+# 0/负数 = 不触发/不设上限/关闭冷却，见字段注释）
 _INT_KEYS = (
     "max_tokens", "max_iterations", "embedding_dimensions",
     "telegram_poll_timeout", "web_port", "context_window_tokens",
     "compaction_keep_recent_tokens", "compaction_summary_max_tokens",
     "consolidation_every_turns", "delivery_delta_bytes",
-    "schedule_cooldown_seconds", "wake_daily_cap",
+    "schedule_cooldown_seconds", "schedule_daily_cap", "wake_daily_cap",
 )
 _LIST_KEYS = (
     "telegram_allow_from", "telegram_allow_groups", "qq_allow_from",
@@ -296,7 +303,9 @@ def _validate(data: dict) -> None:
             if isinstance(v, bool) or not isinstance(v, int):
                 errors.append(
                     f"config.{key} 期望 int，实际 {type(v).__name__}")
-            elif (key not in ("consolidation_every_turns", "wake_daily_cap")
+            elif (key not in ("consolidation_every_turns", "wake_daily_cap",
+                              "schedule_cooldown_seconds",
+                              "schedule_daily_cap")
                   and v <= 0):
                 errors.append(f"config.{key} 期望正整数，实际 {v!r}")
 
