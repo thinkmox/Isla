@@ -246,6 +246,15 @@ class MemoryEngine:
         self.hubs: dict[int, HubRecord] = {
             hub.node_id: hub for hub in store.load_hubs()
         }
+        # night22-turns-cache：引擎内增量 turns 缓存（__init__ 首次全量
+        # 读库建缓存，commit_turn 原地追加——修 commit_turn 每次
+        # load_turns 全量读库的 O(N²) ingest；单进程契约（#9，无并发
+        # 写）下缓存与 store 一致。等价性：缓存内容 = store.load_turns()
+        # 返回内容（同库同值），node_id 分配/gap/continuation/burst/
+        # surprise 消费点逐位不变。store.load_turns 公共 API 零改动
+        # （bench/audit/CLI/迁移工具继续全量语义）；重启续接由 __init__
+        # 重建缓存保证。
+        self._turns: list[Turn] = store.load_turns()
 
     # ── 写路径 ────────────────────────────────────────────────────
 
@@ -270,7 +279,10 @@ class MemoryEngine:
         节点不进 observed 集（原版 observed = event ∪ seed 节点，
         扩散到达节点走 recurrent 信用）。"""
 
-        turns = self.store.load_turns()
+        # turns 消费点（previous/gap/node_id/continuation/burst/
+        # surprise）走引擎内缓存（night22-turns-cache，与全量读库逐位
+        # 等价——见 __init__ 注记）
+        turns = self._turns
         previous = turns[-1] if turns else None
         start_dt = _parse_time(started_at) if started_at else datetime.now().astimezone()
         gap: float | None = None
@@ -312,6 +324,10 @@ class MemoryEngine:
             inter_gap_seconds=gap,
         )
         self.store.upsert_turn(turn)
+        # 落库成功即入缓存（与"下次 commit 前全量重读"语义逐位等价：
+        # 若后续学习步抛错，store 与缓存都已含本 turn，重试/续跑的
+        # node_id 分配不漂移）
+        self._turns.append(turn)
 
         # 事件活动场：当前 1.0 + 上一 turn 延续（公式值）+ 查询方种子融合
         activity: dict[int, float] = {}
