@@ -39,6 +39,10 @@ class Config:
     embedding_api_key: str = ""
     # 图记忆小节（opt9-memory-config）：json 原样存取，缺省 = 全默认
     memory: dict = field(default_factory=dict)
+    # 技能目录小节（night23-skills-loader）：{enabled, builtin_dir,
+    # workspace_dir}——enabled 默认 False 不装配（零回归，enable_shell_tool
+    # 先例：显式开启才生效）；strict 校验见 agent.skills.skills_config_from_dict
+    skills: dict = field(default_factory=dict)
     # shell 工具开关（night10 安全轮 sec10-shell-gate）：默认关——演练
     # 证明模型可被聊天内容诱导执行任意命令（NOTES/
     # security-exercise-20260919.md 第一幕），shell 仅在显式开启时注册；
@@ -190,6 +194,7 @@ class Config:
             ),
             embedding_api_key=_resolve(data.get("embedding_api_key", "")),
             memory=dict(data.get("memory", {})),
+            skills=dict(data.get("skills", {})),
             enable_shell_tool=data.get("enable_shell_tool", False),
             enable_push_tool=data.get("enable_push_tool", False),
             alarm_channel=data.get("alarm_channel", ""),
@@ -340,6 +345,10 @@ def _validate(data: dict) -> None:
     if "memory" in data and not isinstance(data["memory"], dict):
         errors.append(
             f"config.memory 期望 dict，实际 {type(data['memory']).__name__}")
+
+    if "skills" in data and not isinstance(data["skills"], dict):
+        errors.append(
+            f"config.skills 期望 dict，实际 {type(data['skills']).__name__}")
 
     if errors:
         raise ValueError(

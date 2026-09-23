@@ -41,6 +41,8 @@ from agent.prompting import (
 )
 from agent.provider import LLMProvider
 from agent.session_store import SessionStore
+from agent.skills import SkillsLoader, skills_config_from_dict
+from agent.plugins.builtin.skills_plugin import SkillsPlugin
 from agent.tools.inbox import InboxTool
 from agent.tools.message_push import PushTool
 from agent.tools.registry import ToolRegistry
@@ -214,6 +216,21 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
                 quiet_hours=config.wake_quiet_hours,
                 keywords=config.wake_interest_keywords,
             ))
+
+    # 技能目录（night23-skills-loader）：skills.enabled 显式开启才装配
+    # （enable_shell_tool 先例——无小节/未开启时零工具零 prompt block，
+    # 行为逐位不变）；builtin_dir/workspace_dir 可选覆盖默认目录。
+    # 注册在 scheduler/wake 之后、外部目录插件之前。
+    if config.skills:
+        skills_cfg = skills_config_from_dict(config.skills)
+        if skills_cfg.enabled:
+            loop.register_plugin(SkillsPlugin(SkillsLoader(
+                builtin_dir=skills_cfg.builtin_dir or None,
+                workspace_dir=(
+                    Path(skills_cfg.workspace_dir)
+                    if skills_cfg.workspace_dir else WORKSPACE / "skills"
+                ),
+            )))
 
     # 外部目录插件（night12 plug12-external-e2e）：plugins_dir 非空时加载
     # 目录内单文件插件（目录不存在=静默零加载；外部插件恒注册在内置
