@@ -65,20 +65,26 @@ def _seed_three_turns(engine: MemoryEngine) -> None:
 # ── 默认 8 逐位等价 ──────────────────────────────────────────────
 
 
-def test_default_recall_limit_is_eight(tmp_path):
+DEFAULT_RECALL_LIMIT = MemoryConfig().recall_limit
+
+
+def test_default_recall_limit_matches_dataclass(tmp_path):
+    """引擎默认窗口 = MemoryConfig 数据类默认（默认值翻档时此处随
+    数据类走，不锚死数字——night22 翻档 sanction，登记 NOTES）。"""
+
     store, engine = _make_engine(tmp_path)
     _seed_three_turns(engine)
-    assert engine.config.recall_limit == 8
+    assert engine.config.recall_limit == DEFAULT_RECALL_LIMIT
 
 
-def test_no_limit_equals_explicit_eight_bitwise(tmp_path):
-    """不传 limit（memory_plugin 路径）与显式 limit=8 逐位一致。"""
+def test_no_limit_equals_explicit_default_bitwise(tmp_path):
+    """不传 limit（memory_plugin 路径）与显式 limit=引擎默认逐位一致。"""
 
     store, engine = _make_engine(tmp_path)
     _seed_three_turns(engine)
     for query in ("苹果", "香蕉", "无关查询"):
         implicit = engine.recall(query)
-        explicit = engine.recall(query, limit=8)
+        explicit = engine.recall(query, limit=DEFAULT_RECALL_LIMIT)
         assert implicit == explicit  # RecallHit frozen dataclass 全字段
         assert [h.node_id for h in implicit] == [
             h.node_id for h in explicit
@@ -128,7 +134,7 @@ def test_memory_config_from_dict_overrides_recall_limit():
 
 
 def test_memory_config_from_dict_default_and_unknown():
-    assert memory_config_from_dict(None).recall_limit == 8
+    assert memory_config_from_dict(None).recall_limit == DEFAULT_RECALL_LIMIT
     with pytest.raises(ValueError):
         memory_config_from_dict({"recall_limit": 0})  # 域外拒绝
     with pytest.raises(ValueError):
@@ -151,8 +157,8 @@ def _run_baseline(tmp_path, capsys, *extra: str) -> dict:
 
 def test_baselines_default_meta_records_engine_default(tmp_path, capsys):
     out = _run_baseline(tmp_path, capsys)
-    assert out["meta"]["recall_limit"] == 8
-    assert out["meta"]["naive_rag_k"] == 8
+    assert out["meta"]["recall_limit"] == DEFAULT_RECALL_LIMIT
+    assert out["meta"]["naive_rag_k"] == DEFAULT_RECALL_LIMIT
 
 
 def test_baselines_recall_limit_links_naive_k(tmp_path, capsys):
@@ -170,12 +176,12 @@ def test_baselines_recall_limit_links_naive_k(tmp_path, capsys):
 
 
 def test_baselines_zero_resets_to_engine_default(tmp_path, capsys):
-    """0=引擎默认不覆盖：与默认跑 meta 同值。"""
+    """0=引擎默认不覆盖：与默认跑 meta 同值，联动回退值锚定引擎默认。"""
 
     _run_baseline(tmp_path, capsys, "--recall-limit", "6")
     out = _run_baseline(tmp_path, capsys, "--recall-limit", "0")
-    assert out["meta"]["recall_limit"] == 8
-    assert bench_baselines._naive_rag_k == bench_baselines.NAIVE_RAG_K
+    assert out["meta"]["recall_limit"] == DEFAULT_RECALL_LIMIT
+    assert bench_baselines._naive_rag_k == DEFAULT_RECALL_LIMIT
 
 
 def test_isla_row_context_via_config_path(tmp_path):
@@ -188,7 +194,9 @@ def test_isla_row_context_via_config_path(tmp_path):
     try:
         context = bench_baselines.context_isla(engine, "我哥生日订了什么")
         assert context.startswith("# Memory now=")
-        explicit = engine.recall("我哥生日订了什么", limit=8)
+        explicit = engine.recall(
+            "我哥生日订了什么", limit=DEFAULT_RECALL_LIMIT
+        )
         assert engine.recall("我哥生日订了什么") == explicit
     finally:
         store.close()
