@@ -94,6 +94,7 @@ class ShellTool(Tool):
         safety_enabled: bool = True,
         restore_enabled: bool = True,
         restore_dir: str = "",
+        working_dir: str = "",
     ) -> None:
         # night25-shell-safety：两段净化开关（config 键
         # shell_safety_enabled / shell_restore_enabled，默认开；关态
@@ -106,6 +107,9 @@ class ShellTool(Tool):
         self._restore_enabled = restore_enabled
         self._restore_dir = restore_dir or str(
             Path(__file__).resolve().parents[2] / "restore")
+        # 工作目录（night25-subagent）：空 = 继承进程 cwd（现状行为）；
+        # 子代理实例传任务目录，命令在其中执行
+        self._working_dir = working_dir
 
     async def execute(self, **kwargs: Any) -> str:
         command: str = kwargs.get("command", "").strip()
@@ -135,7 +139,8 @@ class ShellTool(Tool):
             return _err(f"命令 '{base_cmd}' 不被允许（安全限制）")
 
         start_ms = int(time.monotonic() * 1000)
-        stdout, stderr, exit_code, interrupted = await _run(command, timeout)
+        stdout, stderr, exit_code, interrupted = await _run(
+            command, timeout, self._working_dir)
         duration_ms = int(time.monotonic() * 1000) - start_ms
 
         stdout = _truncate(stdout)
@@ -174,10 +179,11 @@ def _err(msg: str) -> str:
     return json.dumps({"error": msg}, ensure_ascii=False)
 
 
-async def _run(command: str, timeout: int) -> tuple[str, str, int, bool]:
+async def _run(command: str, timeout: int, working_dir: str = "") -> tuple[str, str, int, bool]:
     """执行命令，并发读取 stdout/stderr，返回 (stdout, stderr, exit_code, interrupted)"""
     proc = await asyncio.create_subprocess_shell(
         command,
+        cwd=working_dir or None,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )

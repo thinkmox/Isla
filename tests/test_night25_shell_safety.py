@@ -172,7 +172,7 @@ class _FakeRun:
     def __init__(self):
         self.commands: list[str] = []
 
-    async def __call__(self, command, timeout):
+    async def __call__(self, command, timeout, working_dir=""):
         self.commands.append(command)
         return ("", "", 0, False)
 

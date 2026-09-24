@@ -82,9 +82,15 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
     tools = ToolRegistry()
     # night10 安全轮（sec10-shell-gate）：ShellTool 仅在显式开启时注册
     # ——默认关（演练证明模型可被诱导执行任意命令，见
-    # NOTES/security-exercise-20260919.md）
+    # NOTES/security-exercise-20260919.md）。night25-shell-safety：
+    # 两段净化开关与 restore 目录 config 键在此传入（默认开；关态
+    # execute 行为逐位零变化）。
     if config.enable_shell_tool:
-        tools.register(ShellTool())
+        tools.register(ShellTool(
+            safety_enabled=config.shell_safety_enabled,
+            restore_enabled=config.shell_restore_enabled,
+            restore_dir=config.shell_restore_dir or str(WORKSPACE / "restore"),
+        ))
     # web_fetch 域名白名单（night11 r11-webfetch-hardening）：空=不限制
     tools.register(WebFetchTool(allow_domains=config.web_fetch_allow_domains))
     # 主动推送（opt9-push-tool）：默认关——显式开启后模型可经
@@ -173,6 +179,9 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
         show_thinking=config.show_thinking,
         # 视觉开关（night15-vision-kernel）：默认关零回归
         vision_enabled=config.vision_enabled,
+        # 命令面开关（night25-commands）：默认开零差异；显式关时
+        # /undo /status /chatid 不再拦截
+        commands_enabled=config.commands_enabled,
     )
 
     # 装配会话事件存储（append-only，路径可由 config.db_path 覆盖）
@@ -241,6 +250,37 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
         mcp_cfg = mcp_config_from_dict(config.mcp)
         if mcp_cfg.servers:
             loop.register_plugin(McpPlugin(mcp_cfg.servers, tools))
+
+    # subagent 子代理（night25-subagent-kernel）：subagent_enabled 显式
+    # 开启才装配（默认关——零工具零 prompt 面，enable_shell_tool 先例：
+    # 模型自我派生 turn 属高权能力）。SpawnRuntime 持 admission/
+    # task_dir/trace；child 工具白名单内重建实例（profile→Isla 降级
+    # 映射见 agent/subagent.py 模块声明）。spawn/spawn_manage 两工具
+    # 直接注册进 registry（非插件面，无生命周期钩子需求）。
+    if config.subagent_enabled:
+        from agent.subagent import SpawnManageTool, SpawnRuntime, SpawnTool
+
+        _restore_dir = config.shell_restore_dir or str(WORKSPACE / "restore")
+        spawn_runtime = SpawnRuntime(
+            provider=provider,
+            model=config.model,
+            max_tokens=config.max_tokens,
+            max_iterations=config.max_iterations,
+            max_active=config.subagent_max_active,
+            workspace=WORKSPACE,
+            tool_factories={
+                "web_fetch": lambda task_dir: WebFetchTool(
+                    allow_domains=config.web_fetch_allow_domains),
+                "shell": lambda task_dir: ShellTool(
+                    safety_enabled=config.shell_safety_enabled,
+                    restore_enabled=config.shell_restore_enabled,
+                    restore_dir=_restore_dir,
+                    working_dir=str(task_dir),
+                ),
+            },
+        )
+        tools.register(SpawnTool(spawn_runtime))
+        tools.register(SpawnManageTool(spawn_runtime))
 
     # 外部目录插件（night12 plug12-external-e2e）：plugins_dir 非空时加载
     # 目录内单文件插件（目录不存在=静默零加载；外部插件恒注册在内置

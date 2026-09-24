@@ -179,6 +179,12 @@ class Config:
     # 在 loop._process 早期拦截（不进 history、不触发记忆/压缩/整合/
     # wake）；关态零拦截零变化（有测试钉住）
     commands_enabled: bool = True
+    # subagent 子代理（night25-subagent-kernel）：默认关——模型自我派生
+    # turn 属高权能力，owner 生产显式开（enable_shell_tool 先例：关态
+    # 零工具零 prompt 面）。subagent_max_active 为 sync+background 合计
+    # 并发上限（超限拒绝文案同原版）
+    subagent_enabled: bool = False
+    subagent_max_active: int = 2
 
     @classmethod
     def load(cls, path: str | Path = "config.json") -> Config:
@@ -269,6 +275,8 @@ class Config:
             # {config 所在目录}/restore 的解析在 main.build_agent 装配点
             shell_restore_dir=data.get("shell_restore_dir", ""),
             commands_enabled=data.get("commands_enabled", True),
+            subagent_enabled=data.get("subagent_enabled", False),
+            subagent_max_active=data.get("subagent_max_active", 2),
         )
 
 
@@ -290,6 +298,7 @@ _BOOL_KEYS = (
     "qqbot_stream_preview", "qqbot_delivery", "wake_enabled",
     "thinking_enabled", "show_thinking", "vision_enabled",
     "shell_safety_enabled", "shell_restore_enabled", "commands_enabled",
+    "subagent_enabled",
 )
 # 正整数键（consolidation_every_turns / wake_daily_cap /
 # schedule_cooldown_seconds / schedule_daily_cap 除外：
@@ -300,6 +309,7 @@ _INT_KEYS = (
     "compaction_keep_recent_tokens", "compaction_summary_max_tokens",
     "consolidation_every_turns", "delivery_delta_bytes",
     "schedule_cooldown_seconds", "schedule_daily_cap", "wake_daily_cap",
+    "subagent_max_active",
 )
 _LIST_KEYS = (
     "telegram_allow_from", "telegram_allow_groups", "qq_allow_from",

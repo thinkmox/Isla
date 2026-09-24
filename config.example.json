@@ -58,6 +58,8 @@
   "shell_restore_enabled": true,
   "shell_restore_dir": "",
   "commands_enabled": true,
+  "subagent_enabled": false,
+  "subagent_max_active": 2,
   "alarm_channel": "",
   "alarm_chat_id": "",
   "plugins_dir": "",
