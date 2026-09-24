@@ -185,6 +185,15 @@ class Config:
     # 并发上限（超限拒绝文案同原版）
     subagent_enabled: bool = False
     subagent_max_active: int = 2
+    # 上下文压力收尾门（night25-context-pressure）：默认开——步循环内
+    # 上下文估算超阈值即不再发起新工具调用、追加一次收尾请求（原版
+    # 1M 窗口 80% 硬编码，Isla 改键化）。context_pressure_window_tokens
+    # 不绑定具体模型：owner 按线上模型上下文窗口设置（默认 65536 是
+    # 保守值）；context_pressure_ratio 域 (0,1]（=1 即全窗口）。
+    # 估算复用 compaction 同一函数（同源，无独立估算器）
+    context_pressure_enabled: bool = True
+    context_pressure_window_tokens: int = 65536
+    context_pressure_ratio: float = 0.8
 
     @classmethod
     def load(cls, path: str | Path = "config.json") -> Config:
@@ -277,6 +286,10 @@ class Config:
             commands_enabled=data.get("commands_enabled", True),
             subagent_enabled=data.get("subagent_enabled", False),
             subagent_max_active=data.get("subagent_max_active", 2),
+            context_pressure_enabled=data.get("context_pressure_enabled", True),
+            context_pressure_window_tokens=data.get(
+                "context_pressure_window_tokens", 65536),
+            context_pressure_ratio=data.get("context_pressure_ratio", 0.8),
         )
 
 
@@ -298,7 +311,7 @@ _BOOL_KEYS = (
     "qqbot_stream_preview", "qqbot_delivery", "wake_enabled",
     "thinking_enabled", "show_thinking", "vision_enabled",
     "shell_safety_enabled", "shell_restore_enabled", "commands_enabled",
-    "subagent_enabled",
+    "subagent_enabled", "context_pressure_enabled",
 )
 # 正整数键（consolidation_every_turns / wake_daily_cap /
 # schedule_cooldown_seconds / schedule_daily_cap 除外：
@@ -309,7 +322,7 @@ _INT_KEYS = (
     "compaction_keep_recent_tokens", "compaction_summary_max_tokens",
     "consolidation_every_turns", "delivery_delta_bytes",
     "schedule_cooldown_seconds", "schedule_daily_cap", "wake_daily_cap",
-    "subagent_max_active",
+    "subagent_max_active", "context_pressure_window_tokens",
 )
 _LIST_KEYS = (
     "telegram_allow_from", "telegram_allow_groups", "qq_allow_from",
@@ -356,6 +369,14 @@ def _validate(data: dict) -> None:
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 < v < 1:
             errors.append(
                 "config.compaction_soft_limit_ratio 期望 0<r<1 的 int/float，"
+                f"实际 {type(v).__name__}({v!r})")
+
+    # 压力比率域 (0,1]（=1 即全窗口，合法——与 compaction 开区间不同）
+    if "context_pressure_ratio" in data:
+        v = data["context_pressure_ratio"]
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 < v <= 1:
+            errors.append(
+                "config.context_pressure_ratio 期望 0<r<=1 的 int/float，"
                 f"实际 {type(v).__name__}({v!r})")
 
     for key in _LIST_KEYS:

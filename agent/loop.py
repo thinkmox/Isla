@@ -24,6 +24,7 @@ from agent.plugins.builtin.memory_plugin import (
 )
 from agent.plugins.loader import PluginRegistry
 from agent.plugins.builtin.scheduler_plugin import _SOFT_DISABLED_TOOLS
+from agent.compaction import estimate_messages_tokens
 from agent.multimodal import build_user_content
 from agent.prompting import PromptAssembler
 from agent.provider import LLMProvider
@@ -49,6 +50,11 @@ _EMPTY_REPLY_REPAIR_PROMPT = "你刚才没有给出正式回复或工具调用�
 # content=None 进历史会成为"毒消息"——该会话后续每轮请求都被 provider
 # 以 400 拒绝（2026-09-19 服务器实测）
 _EMPTY_REPLY_PLACEHOLDER = "（无响应）"
+
+# 上下文压力收尾请求（night25-context-pressure，语义等价移植原版
+# plugins/context_pressure：步循环内压力超阈值即请求阶段性收尾）。
+# 以 system 侧追加实现（不伪造 user 消息，不污染记忆/历史语义）。
+_PRESSURE_WRAPUP_PROMPT = "上下文压力较高，请立即停止调用工具并给出最终答复"
 
 # 会话 LRU 上限（night11 r11-history-hygiene）：_history/_seqs/
 # _turn_counts 三平行字典统一上限，访问移末尾、插入超限淘汰最旧。
@@ -132,6 +138,9 @@ class AgentLoop:
         show_thinking: bool = False,
         vision_enabled: bool = False,
         commands_enabled: bool = True,
+        context_pressure_enabled: bool = True,
+        context_pressure_window_tokens: int = 65536,
+        context_pressure_ratio: float = 0.8,
     ) -> None:
         self.bus = bus
         self.provider = provider
@@ -204,6 +213,15 @@ class AgentLoop:
         # 测试钉住）。created_at 供 /status uptime（只读状态面）。
         self._commands_enabled = commands_enabled
         self.created_at_monotonic = time.monotonic()
+        # 上下文压力收尾门（night25-context-pressure，keyword-only）：
+        # 默认开（window 不绑定具体模型，owner 按线上模型窗口改键）；
+        # 估算复用 compaction 同一函数（estimate_messages_tokens，同源
+        # 导入），阈值 = window × ratio，等于阈值不触发（>）。与压缩门
+        # 正交：compaction 在 turn 前（transform_history），pressure 在
+        # turn 内步循环，互不替代。
+        self._pressure_enabled = context_pressure_enabled
+        self._pressure_window_tokens = context_pressure_window_tokens
+        self._pressure_ratio = context_pressure_ratio
 
     async def run(self) -> None:
         self._running = True
@@ -615,6 +633,16 @@ class AgentLoop:
                 chat_kwargs["thinking_enabled"] = True
         accumulated = ""
         broke = False
+        # 上下文压力收尾门（night25-context-pressure）：每步工具执行后
+        # 估算上下文 tokens（复用 compaction 的 estimate_messages_tokens
+        # ——同源函数，不另造估算器），超阈值（window × ratio，等于不
+        # 触发）即置压力标志：下一轮为收尾请求——system 侧追加收尾指
+        # 令、不再提供工具 schema（收尾轮发起新工具调用在确定性上不可
+        # 能）；收尾轮结果照常走既有出站路径。与压缩门正交：compaction
+        # 在 turn 前（transform_history），pressure 在 turn 内步循环。
+        under_pressure = False
+        pressure_threshold = int(
+            self._pressure_window_tokens * self._pressure_ratio)
         # 工具环路熔断（night15 loopguard）：回合内私有计数，键=
         # (tool_name, 规范化参数 json)；同键第 3 次调用不再执行，直接
         # 以 role=tool 错误串返回。跨回合不累计（局部变量，回合结束即
@@ -624,8 +652,16 @@ class AgentLoop:
             if self._interrupt_hit(session_key):
                 broke = True
                 break
+            eff_system = system
+            eff_tools = tool_schemas
+            if under_pressure:
+                eff_system = (
+                    f"{system}\n\n{_PRESSURE_WRAPUP_PROMPT}"
+                    if system else _PRESSURE_WRAPUP_PROMPT
+                )
+                eff_tools = []  # 收尾轮不再提供工具
             response = await self._chat_with_fallback(
-                history, system, chat_kwargs, tools=tool_schemas)
+                history, eff_system, chat_kwargs, tools=eff_tools)
             if (
                 not response.tool_calls
                 and not _nonempty_content(response.content)
@@ -639,9 +675,9 @@ class AgentLoop:
                     "role": "user", "content": _EMPTY_REPLY_REPAIR_PROMPT,
                 })
                 response = await self._chat_with_fallback(
-                    history, system, chat_kwargs, tools=tool_schemas)
+                    history, eff_system, chat_kwargs, tools=eff_tools)
 
-            if response.tool_calls:
+            if response.tool_calls and not under_pressure:
                 # assistant 消息（含 tool_calls 字段）
                 accumulated += response.content or ""
                 history.append({
@@ -681,7 +717,21 @@ class AgentLoop:
                     history.append({"role": "tool", "tool_call_id": tc.id, "content": result})
                     if self._interrupt_hit(session_key):
                         return accumulated + INTERRUPT_MARK
+                # 每步后压力估算（night25-context-pressure）：仅在本步
+                # 工具执行完毕后判定；开态才估算（关态路径零新增调用）
+                if self._pressure_enabled:
+                    pressure_tokens = estimate_messages_tokens(history)
+                    if pressure_tokens > pressure_threshold:
+                        under_pressure = True
+                        logger.info(
+                            "context_pressure: tokens=%s threshold=%s"
+                            " → 转入收尾轮（不再发起新工具调用）",
+                            pressure_tokens, pressure_threshold,
+                        )
             else:
+                # 压力收尾轮（或正常无工具轮）：压力模式下 provider 仍
+                # 返回 tool_calls 也一律不再执行（确定性围栏），取其文
+                # 本（空则占位）收尾
                 # 空回复归一化：与发送前终闸互为冗余（追加点单点清洗 +
                 # 出口终闸，冗余是确定性防线的一部分）
                 content = (
