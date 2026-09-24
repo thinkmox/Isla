@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from types import SimpleNamespace
 
 from agent.subagent import (
@@ -271,17 +272,34 @@ def test_bad_task_and_profile():
         tool.execute(task="t", retry_count="x"))
 
 
-def test_run_in_background_not_implemented_in_step3(tmp_path):
-    runtime = _runtime(RecordingProvider(["final"]), tmp_path)
-    result = asyncio.run(SpawnTool(runtime).execute(
-        task="t", run_in_background=True))
-    assert "错误：后台模式尚未启用" in result
+def test_run_in_background_full_chain(tmp_path):
+    # step4 演进（sanctioned）：原「后台未实现」占位断言随 step4 真实现
+    # 翻转；后台全链细节归 test_night25_subagent_bg.py，此处冒烟
+    async def scenario():
+        bus = MessageBus()
+        provider = RecordingProvider(["final"])
+        runtime = SpawnRuntime(
+            provider=provider, model="m", workspace=tmp_path, bus=bus,
+            tool_factories=_factories())
+        tool = SpawnTool(runtime, context_provider=lambda: ("cli", "default"))
+        receipt = await tool.execute(task="后台冒烟", run_in_background=True)
+        assert receipt.startswith("已创建后台任务「后台冒烟」（job_id=")
+        job_id = re.search(r"job_id=([0-9a-f]+)", receipt).group(1)
+        await runtime._background[job_id].task
+        msg = bus._outbound.get_nowait()
+        assert msg.text.startswith("[后台任务回传]")
+        await runtime.close()
+
+    asyncio.run(scenario())
 
 
-def test_retry_count_rejected_in_step3(tmp_path):
+def test_retry_count_in_background_guidance(tmp_path):
+    # step4 演进（sanctioned）：retry_count 随后台真实现生效（回灌指引
+    # 行翻转），同步路径仍忽略
     runtime = _runtime(RecordingProvider(["final"]), tmp_path)
-    result = asyncio.run(SpawnTool(runtime).execute(task="t", retry_count=1))
-    assert "错误：retry_count 仅后台模式有意义" in result
+    sync_result = asyncio.run(SpawnTool(runtime).execute(
+        task="t", retry_count=1))
+    assert "退出原因: completed" in sync_result  # 同步忽略 retry_count
 
 
 def test_spawn_manage_list(tmp_path):
@@ -289,8 +307,12 @@ def test_spawn_manage_list(tmp_path):
     tool = SpawnManageTool(runtime)
     out = asyncio.run(tool.execute(action="list"))
     assert json.loads(out) == {"running_count": 0, "jobs": []}
+    # step4 演进（sanctioned）：cancel 由「未知 action」占位转为真实现
+    # （无运行任务 → not_found）
     out2 = asyncio.run(tool.execute(action="cancel", job_id="x"))
-    assert json.loads(out2) == {"error": "未知 action: cancel"}
+    assert json.loads(out2) == {"job_id": "x", "status": "not_found"}
+    out3 = asyncio.run(tool.execute(action="pause"))
+    assert json.loads(out3) == {"error": "未知 action: pause"}
 
 
 # ── prompt 构建与 profile 映射面 ─────────────────────────────────

@@ -41,6 +41,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
+from agent.loop import AgentLoop
+from agent.outbound import OutboundMessage
 from agent.prompting import PromptAssembler, PromptBlock
 from agent.tools.base import Tool
 from agent.tools.registry import ToolRegistry
@@ -153,7 +155,14 @@ class RunningJob:
 
 
 class SpawnRuntime:
-    """spawn admission、任务目录、trace 与 child turn 的持有者。"""
+    """spawn admission、任务目录、trace 与 child turn 的持有者。
+
+    后台模式（step4）：asyncio worker 持 child 跑完 → announcement 经
+    既有 programmatic 直投链路（bus.publish_outbound 定向 chat_id；
+    qqbot 渠道侧自动落 p 前缀账本行，wake14-ledger 先例）回灌 origin
+    会话。**后台任务不持久化**：RunningJob 表在进程内存，重启即失联
+    （如实声明，不伪造恢复）。
+    """
 
     def __init__(
         self,
@@ -165,6 +174,7 @@ class SpawnRuntime:
         max_active: int = 2,
         workspace: "str | Path" = ".",
         tool_factories: "dict[str, ToolFactory] | None" = None,
+        bus: "MessageBus | None" = None,
     ) -> None:
         self._provider = provider
         self._model = model
@@ -175,14 +185,16 @@ class SpawnRuntime:
         self._task_root = self._workspace / "subagent-runs"
         self._trace_path = self._workspace / "memory" / "spawn_trace.jsonl"
         self._tool_factories = dict(tool_factories or {})
+        self._bus = bus
         self._tokens: set[str] = set()
+        self._background: dict[str, "_Background"] = {}
         self._closed = False
 
     @property
     def running_count(self) -> int:
         return len(self._tokens)
 
-    # ── 同步 spawn（step3 面；后台归 step4） ─────────────────────
+    # ── 同步 spawn ───────────────────────────────────────────────
 
     async def spawn_sync(self, *, task: str, label: "str | None",
                          profile: str) -> str:
@@ -207,14 +219,129 @@ class SpawnRuntime:
             f"退出原因: {exit_reason}\n\n{response}"
         )
 
+    # ── 后台 spawn（完成/取消经直投链路回灌 origin 会话） ─────────
+
+    async def spawn_background(
+        self,
+        *,
+        task: str,
+        label: "str | None",
+        profile: str,
+        origin_channel: str,
+        origin_chat_id: str,
+        retry_count: int = 0,
+    ) -> str:
+        """收下一个 child 后立即回执，worker 任务后台跑完再回灌。"""
+        token = self._admit("background")
+        job_id, task_dir = self._start_job(profile)
+        display_label = (label or task[:30] or job_id).strip()
+        try:
+            job = RunningJob(
+                job_id=job_id,
+                label=display_label,
+                task=task,
+                profile=profile,
+                origin_channel=origin_channel,
+                origin_chat_id=origin_chat_id,
+                task_dir=str(task_dir),
+                retry_count=max(0, int(retry_count)),
+                started_at=datetime.now(timezone.utc).isoformat(),
+            )
+            worker = asyncio.create_task(
+                self._settle_background(job_id), name=f"subagent:{job_id}")
+            self._background[job_id] = _Background(job=job, task=worker)
+            worker.add_done_callback(
+                lambda done: self._finish(job_id, token, done))
+        except BaseException:
+            self._tokens.discard(token)
+            raise
+        return (
+            f"已创建后台任务「{display_label}」（job_id={job_id}）。"
+            "不要等待其完成；请直接向用户说明你已开始处理，完成后会继续回复。"
+        )
+
+    async def _settle_background(self, job_id: str) -> None:
+        state = self._background[job_id]
+        try:
+            response, exit_reason = await self._run_child(
+                job_id, state.job.task, state.job.profile,
+                Path(state.job.task_dir))
+            if not state.announced:
+                await self._announce(state, exit_reason, response)
+            self._trace(
+                job_id,
+                "cancelled" if exit_reason in ("cancelled", "interrupted")
+                else "completed",
+                state.job.profile, Path(state.job.task_dir),
+                exit_reason=exit_reason,
+            )
+        except asyncio.CancelledError:
+            # cancel() 已 announcement 并置 announced；此处静默收尾，
+            # 不产生第二回灌
+            self._trace(job_id, "cancelled", state.job.profile,
+                        Path(state.job.task_dir))
+        except Exception as exc:
+            logger.exception("[spawn] background settle failed job_id=%s",
+                             job_id)
+            if not state.announced:
+                await self._announce(state, "error", f"执行出错：{exc}")
+
+    async def _announce(self, state: "_Background", exit_reason: str,
+                        result: str) -> None:
+        if state.announced:
+            return
+        state.announced = True
+        if len(result) > _RESULT_MAX_CHARS:
+            original_len = len(result)
+            result = result[:_RESULT_MAX_CHARS] + (
+                f"\n...[结果已截断，原始长度 {original_len}]"
+            )
+        message = _completion_message(state.job, exit_reason, result)
+        try:
+            await self._bus.publish_outbound(OutboundMessage(
+                channel=state.job.origin_channel, role="assistant",
+                chat_id=state.job.origin_chat_id, text=message,
+            ))
+        except Exception:
+            # 回灌失败不炸 worker（渠道不可达属部署面；后台不持久化，
+            # 不重试不伪造）
+            logger.warning("[spawn] 后台回灌失败 job_id=%s",
+                           state.job.job_id, exc_info=True)
+
+    async def cancel(self, job_id: str) -> bool:
+        state = self._background.get(job_id)
+        if state is None or state.task.done():
+            return False
+        await self._announce(state, "cancelled", "后台任务已按请求取消。")
+        state.task.cancel()
+        return True
+
+    def list_jobs(self) -> "list[dict]":
+        return [asdict(state.job) for state in self._background.values()]
+
+    async def close(self) -> None:
+        """进程退出收敛：全 cancel + gather（后台不持久化，取消即终局）。"""
+        self._closed = True
+        for job_id in tuple(self._background):
+            await self.cancel(job_id)
+        tasks = tuple(state.task for state in self._background.values())
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _finish(self, job_id: str, token: str,
+                task: "asyncio.Task") -> None:
+        self._background.pop(job_id, None)
+        self._tokens.discard(token)
+        if not task.cancelled() and task.exception() is not None:
+            logger.error("[spawn] background settlement failed job_id=%s error=%s",
+                         job_id, task.exception())
+
     # ── child turn（隔离面见模块 docstring） ─────────────────────
 
     async def _run_child(self, job_id: str, task: str, profile: str,
                          task_dir: Path) -> "tuple[str, str]":
         """独立 AgentLoop 跑完一个 child turn，返回 (final_text,
         exit_reason)。任何 child 异常折算为 error 文案不拖垮主回合。"""
-        from agent.loop import AgentLoop  # 局部导入避免环
-
         child_tools = ToolRegistry()
         for name in PROFILE_TOOLS[profile]:
             factory = self._tool_factories.get(name)
@@ -293,13 +420,44 @@ class SpawnRuntime:
         with self._trace_path.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(record, ensure_ascii=False) + "\n")
 
-    # ── 后台任务面（step4 启用的占位） ───────────────────────────
 
-    def list_jobs(self) -> "list[dict]":
-        return []
+@dataclass
+class _Background:
+    """后台任务运行态（进程内存；重启失联，不持久化）。"""
 
-    async def close(self) -> None:
-        self._closed = True
+    job: RunningJob
+    task: "asyncio.Task"
+    announced: bool = False
+
+
+def _completion_message(job: RunningJob, exit_reason: str, result: str) -> str:
+    """完成回灌模板（原版 _completion_message 逐字：退出原因中文映射 +
+    retry 指引 + 禁提内部概念行）。"""
+    labels = {
+        "completed": "正常完成",
+        "failed": "执行出错",
+        "error": "执行出错",
+        "cancelled": "已取消",
+        "interrupted": "已取消",
+    }
+    guidance = (
+        "⚠️ 已重试一次，不再重试。\n" "请直接将已获得的结果汇报给用户。"
+        if job.retry_count >= 1
+        else (
+            "**处理指引（按顺序判断，选其一执行）**\n"
+            "1. 结果完整 → 直接向用户汇报，不提及内部机制\n"
+            "2. 结果不完整 → 最多调用 spawn 重试一次\n"
+            "3. 结果为空或出错 → 告知用户失败并询问是否重试。"
+        )
+    )
+    return (
+        "[后台任务回传]\n"
+        f"任务标签: {job.label or '后台任务'}\n"
+        f"原始任务: {job.task.strip() or '（未提供）'}\n"
+        f"退出原因: {labels.get(exit_reason, exit_reason or '未知')}\n"
+        f"执行结果:\n{result.strip() or '（无结果）'}\n\n{guidance}\n\n"
+        "禁止在回复中提及 subagent、spawn、job_id、内部事件等内部概念。"
+    )
 
 
 # ── 工具定义（参数/描述按原版裁剪到 Isla 工具面） ─────────────────
@@ -391,8 +549,23 @@ class SpawnTool(Tool):
         "required": ["task"],
     }
 
-    def __init__(self, runtime: SpawnRuntime) -> None:
+    def __init__(self, runtime: SpawnRuntime,
+                 context_provider: "Callable[[], tuple[str, str]] | None" = None
+                 ) -> None:
         self._runtime = runtime
+        # 当前回合上下文 (origin_channel, origin_chat_id)——后台回灌目标。
+        # main 用 ContextTrackingLoop 的 current_* 属性接线；测试可直接
+        # 注入 lambda。None/异常一律视为缺失（后台拒绝，fail-loud）。
+        self._context_provider = context_provider
+
+    def _origin(self) -> "tuple[str, str]":
+        if self._context_provider is None:
+            return ("", "")
+        try:
+            channel, chat_id = self._context_provider()
+            return (str(channel or ""), str(chat_id or ""))
+        except Exception:
+            return ("", "")
 
     async def execute(self, **kwargs) -> str:
         try:
@@ -415,10 +588,17 @@ class SpawnTool(Tool):
             return f"任务被拦截：{decision.block_reason}"
 
         if bool(kwargs.get("run_in_background", False)):
-            # step4 实现；本步收参报错（队列定义）
-            return "错误：后台模式尚未启用，请用同步模式（run_in_background 留空或 false）。"
-        if retry_count:
-            return "错误：retry_count 仅后台模式有意义，本版本请传 0 或省略。"
+            origin_channel, origin_chat_id = self._origin()
+            if not origin_channel.strip() or not origin_chat_id.strip():
+                return "错误：当前会话上下文缺失，无法创建后台任务"
+            try:
+                return await self._runtime.spawn_background(
+                    task=task, label=label, profile=profile,
+                    origin_channel=origin_channel,
+                    origin_chat_id=origin_chat_id,
+                    retry_count=retry_count)
+            except RuntimeError as exc:
+                return f"错误：{exc}"
         try:
             return await self._runtime.spawn_sync(
                 task=task, label=label, profile=profile)
@@ -427,24 +607,31 @@ class SpawnTool(Tool):
 
 
 class SpawnManageTool(Tool):
-    """管理运行中的后台 subagent（step3 仅 list；cancel 归 step4）。"""
+    """管理运行中的后台 subagent（list / cancel）。"""
 
     name = "spawn_manage"
     description = (
         "管理当前运行中的后台 subagent。\n"
         "\n"
         "可用 action：\n"
-        "- list：列出正在运行的后台任务（job_id、label、profile、task_dir、启动时间）\n"
+        "- list：列出正在运行的后台任务，包含 job_id、label、profile、task_dir、任务摘要和启动时间\n"
+        "- cancel：按 job_id 取消后台任务；取消后系统会把「已取消」作为"
+        "后台任务完成事件回灌当前会话\n"
         "\n"
-        "只在用户询问后台任务状态或要求查看 job_id 时使用。"
+        "只在用户询问后台任务状态、要求查看 job_id、或明确要求停止某个"
+        "后台任务时使用。"
     )
     parameters = {
         "type": "object",
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["list"],
-                "description": "list 查看运行中任务（cancel 由后续版本提供）",
+                "enum": ["list", "cancel"],
+                "description": "list 查看运行中任务；cancel 取消指定 job_id",
+            },
+            "job_id": {
+                "type": "string",
+                "description": "action=cancel 时要取消的后台任务 job_id",
             },
         },
         "required": ["action"],
@@ -463,5 +650,33 @@ class SpawnManageTool(Tool):
                 },
                 ensure_ascii=False,
             )
+        if action == "cancel":
+            job_id = str(kwargs.get("job_id") or "").strip()
+            if not job_id:
+                return json.dumps({"error": "缺少 job_id"}, ensure_ascii=False)
+            cancelled = await self._runtime.cancel(job_id)
+            return json.dumps(
+                {
+                    "job_id": job_id,
+                    "status": "cancel_requested" if cancelled else "not_found",
+                },
+                ensure_ascii=False,
+            )
         return json.dumps({"error": f"未知 action: {action}"},
                           ensure_ascii=False)
+
+
+class ContextTrackingLoop(AgentLoop):
+    """subagent_enabled 时替代 AgentLoop 的装配类：记录当前回合的
+    channel/chat_id，供 SpawnTool 后台回灌定位 origin 会话（零回归
+    ——普通构造路径仍是 AgentLoop，本类仅多两个只读属性）。"""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.current_channel: str = ""
+        self.current_chat_id: str = ""
+
+    async def _process(self, msg: InboundMessage, on_delta=None) -> OutboundMessage:
+        self.current_channel = msg.channel
+        self.current_chat_id = str(msg.chat_id or "")
+        return await super()._process(msg, on_delta=on_delta)

@@ -60,6 +60,16 @@ logger = logging.getLogger("isla")
 WORKSPACE = Path(__file__).resolve().parent
 
 
+async def _close_spawn_runtime(agent_loop: AgentLoop) -> None:
+    """night25-subagent-background：进程退出收敛后台子代理任务
+    （SpawnRuntime.close = 全 cancel + gather；无后台任务零开销）。
+    各启动入口 finally 调用；后台不持久化，取消即终局（NOTES 声明）。"""
+    tool = getattr(getattr(agent_loop, "tools", None), "_tools", {}).get("spawn")
+    runtime = getattr(tool, "_runtime", None)
+    if runtime is not None:
+        await runtime.close()
+
+
 def run_veda_reset() -> None:
     """veda-reset：备份当前人格并原子恢复 prompts/VEDA.md 默认内容。"""
     result = reset_veda(WORKSPACE)
@@ -140,7 +150,22 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
     else:
         logger.info("未配置 embedding_api_key，图记忆闭环停用（对话不受影响）")
 
-    loop = AgentLoop(
+    # subagent 子代理（night25-subagent-kernel）：subagent_enabled 显式
+    # 开启才装配（默认关——零工具零 prompt 面，enable_shell_tool 先例：
+    # 模型自我派生 turn 属高权能力）。SpawnRuntime 持 admission/
+    # task_dir/trace；child 工具白名单内重建实例（profile→Isla 降级
+    # 映射见 agent/subagent.py 模块声明）。spawn/spawn_manage 两工具
+    # 直接注册进 registry（非插件面，无生命周期钩子需求）。
+    # night25-subagent-background：bus 注入供完成回灌走既有 programmatic
+    # 直投链路（定向 chat_id；qqbot 渠道侧自动落 p 前缀账本行）；
+    # loop 类换 ContextTrackingLoop（记录当前回合 origin，普通路径零
+    # 差异）；进程退出经 _close_spawn_runtime 收敛（各入口 finally）。
+    loop_cls = AgentLoop
+    if config.subagent_enabled:
+        from agent.subagent import ContextTrackingLoop
+        loop_cls = ContextTrackingLoop
+
+    loop = loop_cls(
         bus=bus,
         provider=provider,
         tools=tools,
@@ -252,15 +277,11 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
             loop.register_plugin(McpPlugin(mcp_cfg.servers, tools))
 
     # subagent 子代理（night25-subagent-kernel）：subagent_enabled 显式
-    # 开启才装配（默认关——零工具零 prompt 面，enable_shell_tool 先例：
-    # 模型自我派生 turn 属高权能力）。SpawnRuntime 持 admission/
-    # task_dir/trace；child 工具白名单内重建实例（profile→Isla 降级
-    # 映射见 agent/subagent.py 模块声明）。spawn/spawn_manage 两工具
-    # 直接注册进 registry（非插件面，无生命周期钩子需求）。
+    # 开启才装配（loop 类已在上方按开关选择 ContextTrackingLoop）。
+    spawn_runtime = None
     if config.subagent_enabled:
         from agent.subagent import SpawnManageTool, SpawnRuntime, SpawnTool
 
-        _restore_dir = config.shell_restore_dir or str(WORKSPACE / "restore")
         spawn_runtime = SpawnRuntime(
             provider=provider,
             model=config.model,
@@ -268,18 +289,23 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
             max_iterations=config.max_iterations,
             max_active=config.subagent_max_active,
             workspace=WORKSPACE,
+            bus=bus,
             tool_factories={
                 "web_fetch": lambda task_dir: WebFetchTool(
                     allow_domains=config.web_fetch_allow_domains),
                 "shell": lambda task_dir: ShellTool(
                     safety_enabled=config.shell_safety_enabled,
                     restore_enabled=config.shell_restore_enabled,
-                    restore_dir=_restore_dir,
+                    restore_dir=config.shell_restore_dir or str(WORKSPACE / "restore"),
                     working_dir=str(task_dir),
                 ),
             },
         )
-        tools.register(SpawnTool(spawn_runtime))
+        tools.register(SpawnTool(
+            spawn_runtime,
+            context_provider=lambda: (loop.current_channel,
+                                      loop.current_chat_id),
+        ))
         tools.register(SpawnManageTool(spawn_runtime))
 
     # 外部目录插件（night12 plug12-external-e2e）：plugins_dir 非空时加载
@@ -301,6 +327,7 @@ async def main(config_path: str = "config.json") -> None:
         # CLI 是生命周期锚点：用户 exit / Ctrl+C / EOF 即整体收停
         await cli.run()
     finally:
+        await _close_spawn_runtime(agent_loop)
         agent_loop.stop()
         bus.stop()
         await asyncio.gather(loop_task, bus_task, return_exceptions=True)
@@ -376,6 +403,7 @@ def run_telegram(config_path: str = "config.json") -> None:
             # 轮询是生命周期锚点：Ctrl+C 中断 poll_task 即整体收停
             await poll_task
         finally:
+            await _close_spawn_runtime(agent_loop)
             agent_loop.stop()
             bus.stop()
             await asyncio.gather(
@@ -442,6 +470,7 @@ def run_qq(config_path: str = "config.json") -> None:
             # 渠道连接循环是生命周期锚点：Ctrl+C 中断即整体收停
             await channel_task
         finally:
+            await _close_spawn_runtime(agent_loop)
             agent_loop.stop()
             bus.stop()
             await asyncio.gather(loop_task, bus_task, channel_task,
@@ -507,6 +536,7 @@ def run_qqbot(config_path: str = "config.json") -> None:
             # 渠道连接循环是生命周期锚点：Ctrl+C 中断即整体收停
             await channel_task
         finally:
+            await _close_spawn_runtime(agent_loop)
             agent_loop.stop()
             bus.stop()
             await asyncio.gather(loop_task, bus_task, delta_task, channel_task,
