@@ -194,6 +194,12 @@ class Config:
     context_pressure_enabled: bool = True
     context_pressure_window_tokens: int = 65536
     context_pressure_ratio: float = 0.8
+    # meme 表情包（night25-meme-kernel）：默认关——素材由 owner 投放后
+    # 显式开（关态零装饰零 media 零 prompt 块，enable_shell_tool 先例）。
+    # memes_dir 指向 manifest.json 与 {tag}/ 图片目录的根，空 = 
+    # {workspace}/memes（main 装配点解析）；素材约定见 memes/README.md
+    meme_enabled: bool = False
+    memes_dir: str = ""
 
     @classmethod
     def load(cls, path: str | Path = "config.json") -> Config:
@@ -290,6 +296,8 @@ class Config:
             context_pressure_window_tokens=data.get(
                 "context_pressure_window_tokens", 65536),
             context_pressure_ratio=data.get("context_pressure_ratio", 0.8),
+            meme_enabled=data.get("meme_enabled", False),
+            memes_dir=data.get("memes_dir", ""),
         )
 
 
@@ -311,7 +319,7 @@ _BOOL_KEYS = (
     "qqbot_stream_preview", "qqbot_delivery", "wake_enabled",
     "thinking_enabled", "show_thinking", "vision_enabled",
     "shell_safety_enabled", "shell_restore_enabled", "commands_enabled",
-    "subagent_enabled", "context_pressure_enabled",
+    "subagent_enabled", "context_pressure_enabled", "meme_enabled",
 )
 # 正整数键（consolidation_every_turns / wake_daily_cap /
 # schedule_cooldown_seconds / schedule_daily_cap 除外：
@@ -335,7 +343,7 @@ _STR_KEYS = (
     "telegram_bot_username", "fallback_model", "fallback_base_url",
     "qq_ws_url", "qq_access_token", "qq_bot_uin", "alarm_channel",
     "alarm_chat_id", "plugins_dir", "schedule_db_path",
-    "wake_quiet_hours", "shell_restore_dir",
+    "wake_quiet_hours", "shell_restore_dir", "memes_dir",
 )
 _FLOAT_KEYS = ("telegram_send_interval_s",)
 

@@ -141,6 +141,7 @@ class AgentLoop:
         context_pressure_enabled: bool = True,
         context_pressure_window_tokens: int = 65536,
         context_pressure_ratio: float = 0.8,
+        meme_catalog=None,
     ) -> None:
         self.bus = bus
         self.provider = provider
@@ -222,6 +223,10 @@ class AgentLoop:
         self._pressure_enabled = context_pressure_enabled
         self._pressure_window_tokens = context_pressure_window_tokens
         self._pressure_ratio = context_pressure_ratio
+        # meme 表情包（night25-meme-kernel，keyword-only）：默认 None
+        # （meme_enabled 关）= 零装饰零 media，逐位零回归。开态在
+        # _process 回复产出后剥标记/选图（装饰点见 _process 注释）。
+        self._meme_catalog = meme_catalog
 
     async def run(self) -> None:
         self._running = True
@@ -398,6 +403,21 @@ class AgentLoop:
             history, ctx=ctx, on_delta=on_delta, session_key=msg.session_key,
             programmatic=programmatic, on_thinking=think_sink,
         )
+        # meme 装饰点（night25-meme-kernel）：回复产出后、_log_event 前
+        # ——剥标记后净文本进落库/记忆 commit/consolidation/回放全下
+        # 游；media 附 OutboundMessage 出站（不入库，同 night15 入站先
+        # 例）。programmatic 回合不装饰；命令回执在拦截路径直返，天然
+        # 不经过此处。catalog 为 None（默认关）时此段整体跳过。
+        outbound_media: list[str] | None = None
+        if self._meme_catalog is not None and not programmatic:
+            from agent.meme import extract_meme_tag
+            cleaned, meme_tag = extract_meme_tag(reply)
+            if meme_tag is not None:
+                image = self._meme_catalog.pick_image(meme_tag)
+                if image:
+                    outbound_media = [image]
+                logger.info("meme 装饰: tag=%s image=%s", meme_tag, image)
+            reply = cleaned
         self._pad_seqs(msg.session_key, history)
         stored = self._log_event(msg.channel, "assistant", reply, delivery_status="delivered")
         if stored is not None:
@@ -418,6 +438,7 @@ class AgentLoop:
             seq=stored.seq if stored is not None else None,
             delivery_status="delivered",
             chat_id=msg.chat_id if programmatic else None,
+            media=outbound_media,
         )
 
     # ── 命令面（night25-commands）─────────────────────────────────

@@ -125,6 +125,17 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
     ))                                                       # priority 10：人格（最高）
     prompts.add(long_term_memory_block())                    # priority 30：MEMORY/SELF 长期档案
     prompts.add(memory_block())                              # priority 50：图记忆
+    # meme 表情包（night25-meme-kernel）：meme_enabled 显式开启才装配
+    # （默认关——零 prompt 块零装饰零 media，零回归）；priority 60 插于
+    # memory=50 与 behavior_rules=100 之间。catalog 空表（manifest 缺
+    # 失/解析失败/全禁用）build_prompt_block 返回 None → 不注入。
+    meme_catalog = None
+    if config.meme_enabled:
+        from agent.meme import MemeCatalog, meme_prompt_block
+        meme_catalog = MemeCatalog(
+            Path(config.memes_dir) if config.memes_dir
+            else WORKSPACE / "memes")
+        prompts.add(meme_prompt_block(meme_catalog))         # priority 60：表情协议
     prompts.add(behavior_rules_block(config.system_prompt))  # priority 100：行为规范
     prompts.add(session_context_block())                     # priority 200：渠道与时间
 
@@ -207,6 +218,13 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
         # 命令面开关（night25-commands）：默认开零差异；显式关时
         # /undo /status /chatid 不再拦截
         commands_enabled=config.commands_enabled,
+        # 上下文压力收尾门（night25-context-pressure）：三键默认与
+        # 构造器默认一致；window 按线上模型窗口校准（owner 键）
+        context_pressure_enabled=config.context_pressure_enabled,
+        context_pressure_window_tokens=config.context_pressure_window_tokens,
+        context_pressure_ratio=config.context_pressure_ratio,
+        # meme 表情包（night25-meme-kernel）：None（默认关）= 零装饰
+        meme_catalog=meme_catalog,
     )
 
     # 装配会话事件存储（append-only，路径可由 config.db_path 覆盖）

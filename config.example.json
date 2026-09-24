@@ -63,6 +63,8 @@
   "context_pressure_enabled": true,
   "context_pressure_window_tokens": 65536,
   "context_pressure_ratio": 0.8,
+  "meme_enabled": false,
+  "memes_dir": "",
   "alarm_channel": "",
   "alarm_chat_id": "",
   "plugins_dir": "",

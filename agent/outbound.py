@@ -21,3 +21,7 @@ class OutboundMessage:
     # 显式推送目标（opt9-push-tool）：None = 渠道按串行 _reply_chat_id
     # 路由（现状零回归）；非 None = 渠道以它为目标覆盖
     chat_id: str | None = None
+    # 出站媒体（night25-meme-kernel）：meme 装饰命中的本地图片路径列表。
+    # None = 无媒体（默认，逐位零回归）；media 不入库（SessionStore 落
+    # 库不变，同 night15 入站先例），只随 final 投递路径出站
+    media: list[str] | None = None
