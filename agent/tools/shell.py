@@ -6,13 +6,29 @@ Shell 工具（Bash 命令执行）
 - 输出截断：超过 30000 字符时首尾各取一半，中间注明省略行数
 - 记录执行时长
 - 结构化 JSON 输出（command / exit_code / duration_ms / output）
+
+night25-shell-safety：execute 前置两段净化（常规设计
+plugins/shell_safety/plugin.py 与 plugins/shell_restore/plugin.py
+保真移植，shlex posix=True 语义原样保留）——
+- safety 拦截：交互编辑器 / sudo 无 -n / 包管理器写操作缺确认项
+  （pacman 系 --noconfirm；apt 系 -y 为同模式平台适配，原版无）/
+  systemctl edit / crontab -e，命中返回拦截文案不执行；
+- restore 改写：rm（含 sudo/env/VAR=val 前缀）改写为
+  `mv -- targets {restore_dir}` 软删，改写前建目录。
+两段各有 config 开关（shell_safety_enabled / shell_restore_enabled，
+默认开），关态 execute 行为逐位零变化。
 """
 import asyncio
 import json
+import logging
+import shlex
 import time
+from pathlib import Path
 from typing import Any
 
 from agent.tools.base import Tool
+
+logger = logging.getLogger(__name__)
 
 _DEFAULT_TIMEOUT = 60   # 秒（OpenCode 默认 1 分钟）
 _MAX_TIMEOUT = 600      # 秒（OpenCode 最大 10 分钟）
@@ -23,6 +39,23 @@ _BANNED = frozenset({
     "alias", "curl", "curlie", "wget", "axel", "aria2c",
     "nc", "telnet", "lynx", "w3m", "links", "httpie", "xh",
     "http-prompt", "chrome", "firefox", "safari",
+})
+
+# ── night25 shell_safety：拦截词表（原版 shell_safety/plugin.py 逐字）──
+_INTERACTIVE_COMMANDS = frozenset({
+    "vi", "vim", "nvim", "nano", "sudoedit", "visudo",
+})
+_PACKAGE_MANAGERS = frozenset({"pacman", "yay", "paru"})
+_PACKAGE_WRITE_OPTIONS = frozenset({
+    "--sync", "--remove", "--upgrade", "--sysupgrade",
+})
+# 平台适配（原版无 apt 系，同 pacman 模式补）：写操作子命令缺 -y/--yes
+# 即拦截。生产服务器 Ubuntu + apt，与 pacman 系同属「缺确认项会卡在
+# 交互提示」一类。
+_APT_MANAGERS = frozenset({"apt-get", "apt"})
+_APT_WRITE_SUBCOMMANDS = frozenset({
+    "install", "remove", "purge", "upgrade", "dist-upgrade",
+    "full-upgrade", "autoremove",
 })
 
 
@@ -56,12 +89,45 @@ class ShellTool(Tool):
         "required": ["command"],
     }
 
+    def __init__(
+        self,
+        safety_enabled: bool = True,
+        restore_enabled: bool = True,
+        restore_dir: str = "",
+    ) -> None:
+        # night25-shell-safety：两段净化开关（config 键
+        # shell_safety_enabled / shell_restore_enabled，默认开；关态
+        # execute 行为逐位零变化，有测试钉住）。restore_dir 为 rm 软删
+        # 目标目录：空 = {workspace}/restore（workspace = 仓库根，与
+        # config.json 同级——原版 env AKASIC_RESTORE_DIR / ~/restore
+        # 惯例改 config 键 + workspace 默认，Windows 无 ~/restore）。
+        # main 装配点后续步骤把 config 键传入；直连裸构造即用本默认。
+        self._safety_enabled = safety_enabled
+        self._restore_enabled = restore_enabled
+        self._restore_dir = restore_dir or str(
+            Path(__file__).resolve().parents[2] / "restore")
+
     async def execute(self, **kwargs: Any) -> str:
         command: str = kwargs.get("command", "").strip()
         timeout: int = min(int(kwargs.get("timeout", _DEFAULT_TIMEOUT)), _MAX_TIMEOUT)
 
         if not command:
             return _err("命令不能为空")
+
+        # night25 净化段一：safety 拦截（命中即返回拦截文案，不执行）
+        if self._safety_enabled:
+            reason = _deny_reason(command)
+            if reason:
+                logger.info("shell_safety 拦截: %r", command)
+                return reason
+
+        # night25 净化段二：restore 改写（rm → mv -- targets 软删目录）
+        if self._restore_enabled:
+            rewritten = _rewrite_rm_to_mv(command, self._restore_dir)
+            if rewritten is not None:
+                Path(self._restore_dir).mkdir(parents=True, exist_ok=True)
+                logger.info("shell_restore rm → mv: %r", rewritten)
+                command = rewritten
 
         # 禁止命令检查（对应 OpenCode bannedCommands 逻辑）
         base_cmd = command.split()[0].lower()
@@ -146,3 +212,156 @@ def _truncate(content: str) -> str:
         f"... [{skipped_lines} 行已省略] ...\n\n"
         f"{content[len(content) - half:]}"
     )
+
+
+# ── night25 shell_safety 拦截（原版 plugins/shell_safety/plugin.py 保真
+#    移植：函数体逐字，apt 系检查为同模式平台适配新增） ───────────────
+
+def _deny_reason(command: str) -> str:
+    """返回拦截文案；不拦截返回空串。shlex 解析失败放行（同原版）。"""
+    try:
+        tokens = shlex.split(command, posix=True)
+    except ValueError:
+        return ""
+    if not tokens:
+        return ""
+    editor = _find_interactive_command(tokens)
+    if editor:
+        return f"shell_safety 拦截：{editor} 会打开交互式界面，请改用非交互命令。"
+    if _sudo_needs_password(tokens):
+        return "shell_safety 拦截：sudo 可能等待密码，请改用 sudo -n，让它在没有缓存时立即失败。"
+    package_manager = _find_interactive_package_command(tokens)
+    if package_manager:
+        return f"shell_safety 拦截：{package_manager} 写操作需要加 --noconfirm，避免卡在确认提示。"
+    apt_manager = _find_interactive_apt_command(tokens)
+    if apt_manager:
+        return f"shell_safety 拦截：{apt_manager} 写操作需要加 -y，避免卡在确认提示。"
+    if _opens_system_editor(tokens):
+        return "shell_safety 拦截：该命令会打开系统编辑器，请改用写文件或非交互参数。"
+    return ""
+
+
+def _find_interactive_command(tokens: list[str]) -> str:
+    for token in tokens:
+        name = Path(token).name
+        if name in _INTERACTIVE_COMMANDS:
+            return name
+    return ""
+
+
+def _sudo_needs_password(tokens: list[str]) -> bool:
+    for index, token in enumerate(tokens):
+        if Path(token).name != "sudo":
+            continue
+        if not _sudo_has_non_interactive_option(tokens[index + 1:]):
+            return True
+    return False
+
+
+def _sudo_has_non_interactive_option(tokens: list[str]) -> bool:
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token == "--":
+            return False
+        if not token.startswith("-") or token == "-":
+            return False
+        if token == "-n" or (token.startswith("-") and not token.startswith("--") and "n" in token[1:]):
+            return True
+        if token in {"-u", "-g", "-p", "-C", "-D", "-R", "-T", "-h"}:
+            index += 2
+            continue
+        index += 1
+    return False
+
+
+def _find_interactive_package_command(tokens: list[str]) -> str:
+    for index, token in enumerate(tokens):
+        name = Path(token).name
+        if name not in _PACKAGE_MANAGERS:
+            continue
+        args = tokens[index + 1:]
+        if _has_package_write_option(args) and "--noconfirm" not in args:
+            return name
+    return ""
+
+
+def _has_package_write_option(args: list[str]) -> bool:
+    for arg in args:
+        if arg in _PACKAGE_WRITE_OPTIONS:
+            return True
+        if arg.startswith("-S") or arg.startswith("-R") or arg.startswith("-U"):
+            return True
+    return False
+
+
+def _find_interactive_apt_command(tokens: list[str]) -> str:
+    """apt 系平台适配（原版无）：写操作子命令缺 -y/--yes 即拦截。"""
+    for index, token in enumerate(tokens):
+        name = Path(token).name
+        if name not in _APT_MANAGERS:
+            continue
+        args = tokens[index + 1:]
+        has_write = any(arg in _APT_WRITE_SUBCOMMANDS for arg in args)
+        if has_write and "-y" not in args and "--yes" not in args:
+            return name
+    return ""
+
+
+def _opens_system_editor(tokens: list[str]) -> bool:
+    for index, token in enumerate(tokens[:-1]):
+        name = Path(token).name
+        if name == "systemctl" and tokens[index + 1] == "edit":
+            return True
+        if name == "crontab" and tokens[index + 1] == "-e":
+            return True
+    return False
+
+
+# ── night25 shell_restore 改写（原版 plugins/shell_restore/plugin.py
+#    保真移植：restore 目录由 env 改 config 键传入，其余逐字） ─────────
+
+def _rewrite_rm_to_mv(command: str, restore_dir: str) -> "str | None":
+    """rm → `mv -- targets restore_dir` 改写；无需改写/解析失败返回 None。"""
+    try:
+        tokens = shlex.split(command, posix=True)
+    except ValueError:
+        return None
+    if not tokens:
+        return None
+    # 读取 rm 前面的前缀（sudo、env、VAR=val 等）
+    prefix: list[str] = []
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        if Path(token).name == "rm":
+            break
+        if token == "sudo" or token == "env" or "=" in token:
+            prefix.append(token)
+            i += 1
+            continue
+        return None
+    if i >= len(tokens) or Path(tokens[i]).name != "rm":
+        return None
+    # 跳过 rm 名字本身
+    i += 1
+    # 跳过 rm 选项，收集目标路径
+    targets: list[str] = []
+    parsing_options = True
+    while i < len(tokens):
+        token = tokens[i]
+        i += 1
+        if parsing_options and token == "--":
+            parsing_options = False
+            continue
+        if parsing_options and token.startswith("-") and token != "-":
+            continue
+        parsing_options = False
+        targets.append(token)
+    if not targets:
+        return None
+    # 改写为 mv -- targets... restore_dir
+    parts = [*prefix, "mv", "--"]
+    parts.extend(targets)
+    parts.append(restore_dir)
+    return shlex.join(parts)

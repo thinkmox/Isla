@@ -54,6 +54,9 @@
 
   "enable_shell_tool": false,
   "enable_push_tool": false,
+  "shell_safety_enabled": true,
+  "shell_restore_enabled": true,
+  "shell_restore_dir": "",
   "alarm_channel": "",
   "alarm_chat_id": "",
   "plugins_dir": "",

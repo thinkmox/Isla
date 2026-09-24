@@ -165,6 +165,16 @@ class Config:
     # （urllib：超时 10s/上限 10MB/Content-Type 须 image/*，失败文本
     # 降级绝不抛）转 base64 进 provider 视觉消息；模型须支持视觉输入
     vision_enabled: bool = False
+    # shell 两段净化（night25-shell-safety，常规设计 shell_safety/
+    # shell_restore 插件保真移植）：默认开——交互命令拦截与 rm→mv 软删
+    # 是执行安全面，关态 ShellTool 行为逐位零变化（有测试钉住）；且
+    # enable_shell_tool=False（默认）时 ShellTool 不注册，两键天然无效。
+    shell_safety_enabled: bool = True
+    shell_restore_enabled: bool = True
+    # rm 软删目标目录：空 = {config 所在目录}/restore（load 时解析；
+    # 原版 env AKASIC_RESTORE_DIR / ~/restore 惯例改 config 键——
+    # Windows 无 ~/restore 惯例，目录跟部署走）
+    shell_restore_dir: str = ""
 
     @classmethod
     def load(cls, path: str | Path = "config.json") -> Config:
@@ -249,6 +259,11 @@ class Config:
             thinking_enabled=data.get("thinking_enabled", False),
             show_thinking=data.get("show_thinking", False),
             vision_enabled=data.get("vision_enabled", False),
+            shell_safety_enabled=data.get("shell_safety_enabled", True),
+            shell_restore_enabled=data.get("shell_restore_enabled", True),
+            # 空键/缺省保持空串（与 config.example.json 对齐不变式）；
+            # {config 所在目录}/restore 的解析在 main.build_agent 装配点
+            shell_restore_dir=data.get("shell_restore_dir", ""),
         )
 
 
@@ -269,6 +284,7 @@ _BOOL_KEYS = (
     "telegram_delivery", "qq_images", "qq_delivery",
     "qqbot_stream_preview", "qqbot_delivery", "wake_enabled",
     "thinking_enabled", "show_thinking", "vision_enabled",
+    "shell_safety_enabled", "shell_restore_enabled",
 )
 # 正整数键（consolidation_every_turns / wake_daily_cap /
 # schedule_cooldown_seconds / schedule_daily_cap 除外：
@@ -291,7 +307,7 @@ _STR_KEYS = (
     "telegram_bot_username", "fallback_model", "fallback_base_url",
     "qq_ws_url", "qq_access_token", "qq_bot_uin", "alarm_channel",
     "alarm_chat_id", "plugins_dir", "schedule_db_path",
-    "wake_quiet_hours",
+    "wake_quiet_hours", "shell_restore_dir",
 )
 _FLOAT_KEYS = ("telegram_send_interval_s",)
 
