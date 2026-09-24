@@ -1,0 +1,11 @@
+# night24 mem0 基线对照 harness 独立依赖（只装进 repo 根 .venv-mem0/）。
+# 主仓零依赖纪律：本文件绝不并入主仓 requirements.txt；mem0 绝不进
+# Isla 生产装配/agent 代码。
+#
+# pin 纪律：本文件先以开放范围装配；装配成功后须把安装日实际版本回写
+# 为 ==pin（最新稳定），并在 NOTES/benchmark-assumptions.md §11 登记
+# mem0ai 版本/配置指纹。
+mem0ai
+# chroma 向量库：mem0 默认 vector_store provider=chroma 的承载依赖，
+# 显式列出以固定安装面（传递依赖漂移会让 harness 断装配）。
+chromadb

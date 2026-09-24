@@ -2,6 +2,8 @@ __pycache__/
 *.pyc
 .venv/
 venv/
+# night24 mem0 基线对照 harness 独立 venv（路径以 .venv 开头，verify 门 2.5 豁免）
+.venv-mem0/
 logs/
 data/
 *.sqlite3
