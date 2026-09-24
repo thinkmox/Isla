@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from typing import TYPE_CHECKING
 
+from agent.commands import match_command
 from bus.events import InboundMessage
 from bus.queue import MessageBus
 from agent.interrupt import INTERRUPT_MARK
@@ -129,6 +131,7 @@ class AgentLoop:
         thinking_enabled: bool = False,
         show_thinking: bool = False,
         vision_enabled: bool = False,
+        commands_enabled: bool = True,
     ) -> None:
         self.bus = bus
         self.provider = provider
@@ -196,6 +199,11 @@ class AgentLoop:
         # 视觉开关（night15-vision-kernel，keyword-only）：默认关——
         # media 不填或开关关时消息通路逐字节零回归
         self._vision_enabled = vision_enabled
+        # 命令面开关（night25-commands，keyword-only）：默认开——/undo
+        # /status /chatid 在 _process 早期拦截；关态零拦截零变化（有
+        # 测试钉住）。created_at 供 /status uptime（只读状态面）。
+        self._commands_enabled = commands_enabled
+        self.created_at_monotonic = time.monotonic()
 
     async def run(self) -> None:
         self._running = True
@@ -281,6 +289,15 @@ class AgentLoop:
     # ── 私有方法 ──────────────────────────────────────────────────
 
     async def _process(self, msg: InboundMessage, on_delta=None) -> OutboundMessage:
+        # night25-commands：命令早期拦截（/undo /status /chatid）——命中
+        # 不进 history、不触发记忆/压缩/整合/wake，直返回执 Outbound-
+        # Message（回执以 assistant 事件落库保持渠道回放一致，声明）。
+        # programmatic 回合不拦截（调度注入的内容不是用户命令）。
+        if self._commands_enabled and not bool(
+                (msg.metadata or {}).get("programmatic")):
+            command = match_command(msg.content)
+            if command is not None:
+                return await self._handle_command(msg, command)
         history = self._history.get(msg.session_key)
         if history is None:
             # 新会话：从事件存储恢复历史，重启后会话仍在
@@ -384,6 +401,60 @@ class AgentLoop:
             delivery_status="delivered",
             chat_id=msg.chat_id if programmatic else None,
         )
+
+    # ── 命令面（night25-commands）─────────────────────────────────
+
+    async def _handle_command(self, msg: InboundMessage,
+                              command: str) -> OutboundMessage:
+        """命令回执：直返回执 OutboundMessage，回执以 assistant 事件
+        落库（渠道回放一致）；命令消息本身不落库（不进 history）。"""
+        from agent import commands as commands_mod
+        if command == "/undo":
+            reply = self._undo_reply(msg)
+        elif command == "/status":
+            reply = commands_mod.status_reply(self)
+        else:
+            reply = commands_mod.chatid_reply(msg.channel, msg.chat_id)
+        stored = self._log_event(
+            msg.channel, "assistant", reply, delivery_status="delivered")
+        return OutboundMessage(
+            channel=msg.channel, role="assistant", text=reply,
+            seq=stored.seq if stored is not None else None,
+            delivery_status="delivered",
+        )
+
+    def _undo_reply(self, msg: InboundMessage) -> str:
+        """/undo：checkpoint 越界预检 → 删末轮事件 → 驱逐内存会话
+        （下次消息从事件库重建，后续消息不重放被删轮）。toy 降级：
+        记忆不回滚（回执如实声明）。"""
+        from agent import commands as commands_mod
+        store = self.session_store
+        if store is None:
+            return commands_mod.UNDO_STORE_MISSING
+        events = store.load_history(msg.channel, limit=2)
+        if (len(events) < 2 or events[-1].role != "assistant"
+                or events[-2].role != "user"):
+            return commands_mod.UNDO_EMPTY
+        user_seq = events[-2].seq or 0
+        # checkpoint 越界拒绝（fail-loud）：source_from_seq 是被摘要
+        # 事件的 seq 精确上界（恢复重放 seq > source_from_seq）——
+        # 末轮 user 事件已进摘要即拒绝，杜绝"删了事件、摘要仍引用"。
+        checkpoint = (
+            self.compaction.latest(msg.channel)
+            if self.compaction is not None else None
+        )
+        if checkpoint is not None and checkpoint.source_from_seq >= user_seq:
+            return commands_mod.undo_checkpoint_rejected(
+                checkpoint.source_from_seq)
+        deleted = store.delete_last_turn(msg.channel)
+        if deleted is None:
+            return commands_mod.UNDO_EMPTY
+        # 内存会话驱逐（不走 on_session_evicted——整理计数保留无碍）
+        self._history.pop(msg.session_key, None)
+        self._seqs.pop(msg.session_key, None)
+        logger.info("undo channel=%s deleted_seqs=%s（记忆未回滚）",
+                    msg.channel, deleted)
+        return commands_mod.undo_ok_text()
 
     def _lru_touch(self, session_key: str) -> None:
         """会话 LRU 访问续期：已存在的 key 移到末尾（平行字典统一）。"""

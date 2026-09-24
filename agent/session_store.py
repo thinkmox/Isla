@@ -83,5 +83,35 @@ class SessionStore:
             for row in reversed(rows)
         ]
 
+    def delete_last_turn(self, channel: str) -> "tuple[int, int] | None":
+        """删除末尾 assistant 事件与其前最近 user 事件（night25-commands
+        /undo 的存储面，语义同原版 _find_last_passive_turn 的 toy 版：
+        Isla 事件表只含 user/assistant，无 context 帧）。
+
+        返回 (user_seq, assistant_seq)；空历史、末尾非 assistant、或其
+        前无 user 时返回 None。只动 events 表（投递账本在独立
+        inbox-*.db，不受影响）。
+        """
+        rows = self._conn.execute(
+            "SELECT seq, role FROM events WHERE channel = ? ORDER BY seq",
+            (channel,),
+        ).fetchall()
+        if not rows or rows[-1][1] != "assistant":
+            return None
+        assistant_seq = rows[-1][0]
+        user_seq = None
+        for seq, role in reversed(rows[:-1]):
+            if role == "user":
+                user_seq = seq
+                break
+        if user_seq is None:
+            return None
+        self._conn.execute(
+            "DELETE FROM events WHERE channel = ? AND seq IN (?, ?)",
+            (channel, user_seq, assistant_seq),
+        )
+        self._conn.commit()
+        return (user_seq, assistant_seq)
+
     def close(self) -> None:
         self._conn.close()

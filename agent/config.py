@@ -175,6 +175,10 @@ class Config:
     # 原版 env AKASIC_RESTORE_DIR / ~/restore 惯例改 config 键——
     # Windows 无 ~/restore 惯例，目录跟部署走）
     shell_restore_dir: str = ""
+    # 命令面开关（night25-commands）：默认开——/undo /status /chatid
+    # 在 loop._process 早期拦截（不进 history、不触发记忆/压缩/整合/
+    # wake）；关态零拦截零变化（有测试钉住）
+    commands_enabled: bool = True
 
     @classmethod
     def load(cls, path: str | Path = "config.json") -> Config:
@@ -264,6 +268,7 @@ class Config:
             # 空键/缺省保持空串（与 config.example.json 对齐不变式）；
             # {config 所在目录}/restore 的解析在 main.build_agent 装配点
             shell_restore_dir=data.get("shell_restore_dir", ""),
+            commands_enabled=data.get("commands_enabled", True),
         )
 
 
@@ -284,7 +289,7 @@ _BOOL_KEYS = (
     "telegram_delivery", "qq_images", "qq_delivery",
     "qqbot_stream_preview", "qqbot_delivery", "wake_enabled",
     "thinking_enabled", "show_thinking", "vision_enabled",
-    "shell_safety_enabled", "shell_restore_enabled",
+    "shell_safety_enabled", "shell_restore_enabled", "commands_enabled",
 )
 # 正整数键（consolidation_every_turns / wake_daily_cap /
 # schedule_cooldown_seconds / schedule_daily_cap 除外：

@@ -57,6 +57,7 @@
   "shell_safety_enabled": true,
   "shell_restore_enabled": true,
   "shell_restore_dir": "",
+  "commands_enabled": true,
   "alarm_channel": "",
   "alarm_chat_id": "",
   "plugins_dir": "",
