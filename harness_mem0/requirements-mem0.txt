@@ -2,10 +2,9 @@
 # 主仓零依赖纪律：本文件绝不并入主仓 requirements.txt；mem0 绝不进
 # Isla 生产装配/agent 代码。
 #
-# pin 纪律：本文件先以开放范围装配；装配成功后须把安装日实际版本回写
-# 为 ==pin（最新稳定），并在 NOTES/benchmark-assumptions.md §11 登记
-# mem0ai 版本/配置指纹。
-mem0ai
+# pin 纪律（2026-09-24 装配日回写）：mem0ai 2.1.0 + chromadb 1.5.9
+# （Python 3.11.9 实装，版本已登记 NOTES/benchmark-assumptions.md §11）。
+mem0ai==2.1.0
 # chroma 向量库：mem0 默认 vector_store provider=chroma 的承载依赖，
 # 显式列出以固定安装面（传递依赖漂移会让 harness 断装配）。
-chromadb
+chromadb==1.5.9

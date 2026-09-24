@@ -404,15 +404,11 @@ class Mem0Memory:
     retrieved_count。mem0 键名随版本演进（openai_base_url/base_url 等），
     构造用候选键探测，命中配方进程内缓存。"""
 
-    # 构造探测链：(llm/embedder base_url 键名, 是否带 timeout 键)
-    _PROBE_CHAIN = [
-        ("openai_base_url", True),
-        ("openai_base_url", False),
-        ("base_url", True),
-        ("base_url", False),
-    ]
+    # 构造探测链：llm/embedder 的 base_url 键名（mem0ai 2.1.0 实测为
+    # openai_base_url；候选链兜住版本演进）
+    _PROBE_CHAIN = ["openai_base_url", "base_url"]
     _RECIPE_LOCK = threading.Lock()
-    _RECIPE: Optional[Tuple[str, bool]] = None  # 进程内命中配方缓存
+    _RECIPE: Optional[str] = None  # 进程内命中配方缓存
 
     def __init__(self, persona_id: str, workdir: Any,
                  llm_cfg: Optional[dict] = None,
@@ -423,19 +419,18 @@ class Mem0Memory:
         self.embedder_cfg = dict(embedder_cfg or {})
         self._memory: Any = None
         self.add_requests = 0
-        self.kwarg_mode: Optional[str] = None  # "user_id" | "filters"
+        self.kwarg_mode: Optional[str] = None  # "user_id" | "filters"（add）
+        self.search_mode: Optional[str] = None  # "filters" | "user_id"（search）
 
     # -- 构造 --
 
-    def _config_for(self, base_url_key: str, with_timeout: bool) -> dict:
+    def _config_for(self, base_url_key: str) -> dict:
         llm_config = {
             "model": self.llm_cfg["model"],
             "api_key": self.llm_cfg["api_key"],
             "temperature": 0,
             base_url_key: self.llm_cfg["base_url"],
         }
-        if with_timeout:
-            llm_config["timeout"] = self.llm_cfg.get("timeout", 180)
         embedder_config = {
             "model": self.embedder_cfg["model"],
             "api_key": self.embedder_cfg["api_key"],
@@ -450,17 +445,16 @@ class Mem0Memory:
                 "config": {
                     "path": str(self.persist_path),
                     "collection_name": f"mem0-{self.persona_id}",
-                    "embedding_model_dims": self.embedder_cfg["dims"],
                 },
             },
-            "history_store": {"path": str(self.persist_path / "history.db")},
-            "disable_history": False,
+            # history db 收进本 harness 的 workdir（mem0ai 2.1.0 键名；
+            # 兼容链见 _strip_history——旧版缺此键时回退其默认落点）
+            "history_db_path": str(self.persist_path / "history.db"),
         }
 
     def _strip_history(self, config: dict) -> dict:
         config = dict(config)
-        config.pop("history_store", None)
-        config.pop("disable_history", None)
+        config.pop("history_db_path", None)
         return config
 
     def _construct(self):
@@ -480,11 +474,11 @@ class Mem0Memory:
             r for r in self._PROBE_CHAIN if r != recipe
         ]
         last_exc: Optional[BaseException] = None
-        for base_url_key, with_timeout in candidates:
+        for base_url_key in candidates:
             try:
-                memory = self._from_config(base_url_key, with_timeout)
+                memory = self._from_config(base_url_key)
                 with cls._RECIPE_LOCK:
-                    cls._RECIPE = (base_url_key, with_timeout)
+                    cls._RECIPE = base_url_key
                 return memory
             except Exception as exc:  # noqa: BLE001 —— 探测下一候选键
                 last_exc = exc
@@ -492,16 +486,15 @@ class Mem0Memory:
             f"mem0 Memory.from_config 装配失败（探测链耗尽）: {last_exc}"
         )
 
-    def _from_config(self, base_url_key: str, with_timeout: bool):
+    def _from_config(self, base_url_key: str):
         from mem0 import Memory
 
-        config = self._config_for(base_url_key, with_timeout)
+        config = self._config_for(base_url_key)
         try:
             return Memory.from_config(config)
         except Exception:
-            # history_store 键名随版本演进：剥离后回退 mem0 默认（其默认
-            # 落 tempfile.gettempdir()，符合"持久化全在 tempfile/--workdir"
-            # 纪律），vector_store/chroma path 仍在本 harness workdir 下
+            # history 键名随版本演进：剥离后回退 mem0 默认（其默认落
+            # 用户目录，仍非本仓 data/；vector_store path 始终在 workdir）
             return Memory.from_config(self._strip_history(config))
 
     def _ensure(self):
@@ -550,14 +543,22 @@ class Mem0Memory:
     # -- 读路径 --
 
     def search(self, query: str) -> List[str]:
-        """mem0.search 默认 limit（meta 如实记录）；返回记忆文本列表。"""
+        """mem0.search 默认参数（top_k/threshold 默认值由 meta 如实记录）；
+        返回记忆文本列表。mem0ai 2.x 的 search 只认 filters 作用域
+        （顶层 user_id 会 ValueError），候选链兜住旧版 user_id 形。"""
 
         memory = self._ensure()
-        if self.kwarg_mode == "filters":
-            result = memory.search(query=query,
-                                   filters={"user_id": self.persona_id})
-        else:
+        if self.search_mode == "user_id":
             result = memory.search(query=query, user_id=self.persona_id)
+        else:
+            try:
+                result = memory.search(
+                    query=query, filters={"user_id": self.persona_id}
+                )
+                self.search_mode = "filters"
+            except (TypeError, ValueError):
+                result = memory.search(query=query, user_id=self.persona_id)
+                self.search_mode = "user_id"
         if isinstance(result, dict):
             result = result.get("results", [])
         texts: List[str] = []
@@ -571,19 +572,23 @@ class Mem0Memory:
         return texts
 
     @staticmethod
-    def search_default_limit(memory) -> Any:
-        """探测 mem0.search 的默认 limit 值（meta 如实登记用）。"""
+    def search_defaults(memory) -> dict:
+        """探测 mem0.search 的默认检索参数（meta 如实登记用）。"""
 
+        defaults: Dict[str, Any] = {"top_k": "unknown", "threshold": "unknown"}
         try:
             import inspect
 
             params = inspect.signature(memory.search).parameters
-            if "limit" in params:
-                default = params["limit"].default
-                return default if isinstance(default, int) else str(default)
+            for param, key in (("top_k", "top_k"), ("limit", "top_k"),
+                               ("threshold", "threshold")):
+                if param in params:
+                    value = params[param].default
+                    if isinstance(value, int) or isinstance(value, float):
+                        defaults[key] = value
         except Exception:  # noqa: BLE001 —— 探测失败如实记 unknown
             pass
-        return "unknown"
+        return defaults
 
 
 class FakeMemory:
@@ -890,7 +895,6 @@ def run_pipeline(args) -> dict:
             "model": config.model,
             "api_key": config.api_key,
             "base_url": config.base_url,
-            "timeout": args.timeout,
         }
         embedder_cfg = {
             "model": config.embedding_model,
@@ -914,13 +918,14 @@ def run_pipeline(args) -> dict:
     usage_total = {"prompt_tokens": 0, "completion_tokens": 0,
                    "total_tokens": 0}
     rows: List[dict] = []
-    search_limit_recorded: Any = "not-recorded" if args.mode == "fake" else None
+    search_defaults: Dict[str, Any] = (
+        {"top_k": f"fake-memory-{FakeMemory.DEFAULT_K}", "threshold": None}
+        if args.mode == "fake" else {}
+    )
     for pid in persona_ids:
         memory = build_memory(args.mode, pid, workdir, llm_cfg, embedder_cfg)
-        if args.mode == "real" and search_limit_recorded is None:
-            search_limit_recorded = Mem0Memory.search_default_limit(
-                memory._ensure()
-            )
+        if args.mode == "real" and not search_defaults:
+            search_defaults = Mem0Memory.search_defaults(memory._ensure())
         for item in items_all:
             if item["persona"] != pid:
                 continue
@@ -949,9 +954,9 @@ def run_pipeline(args) -> dict:
             "answer_system_version": ANSWER_SYSTEM_VERSION,
             "mem0_version": mem0_installed_version(),
             "mem0_pipeline": "default-full-infer（LLM 事实抽取，非 infer=false 纯向量）",
-            "mem0_search_limit_default": (
-                search_limit_recorded if args.mode == "real"
-                else f"fake-memory-{FakeMemory.DEFAULT_K}"
+            "mem0_search_top_k_default": search_defaults.get("top_k", "unknown"),
+            "mem0_search_threshold_default": search_defaults.get(
+                "threshold", "unknown"
             ),
             "mem0_context_format": (
                 "search 命中记忆逐行拼接（每条一行、命中序；mem0 事实无对话"
@@ -1040,7 +1045,6 @@ def run_repair(args) -> dict:
             "model": config.model,
             "api_key": config.api_key,
             "base_url": config.base_url,
-            "timeout": args.timeout,
         }
         embedder_cfg = {
             "model": config.embedding_model,
