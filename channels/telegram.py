@@ -349,6 +349,31 @@ class TelegramChannel:
         tggroup: 前缀群聊。"""
         return chat_id.startswith("tggroup:") or chat_id.isdigit()
 
+    async def _send_media(self, target: str, media) -> None:
+        """出站图片（night25-meme-channels）：media 只随 final 投递路径
+        （本方法仅 _on_response 调用，delta 分片不涉及）。逐张先图后文
+        ——文件缺失或发送失败（含 429 重试耗尽）降级纯文本不炸渠道
+        （warning 留痕）；media 不入 durable 账本（replay 只续投文本，
+        如实声明）。限流退避同 send_message 走 _limiter。"""
+        for image_path in media or []:
+            if not Path(image_path).exists():
+                logger.warning(
+                    "[telegram] 出站图片缺失，跳过（纯文本降级）: %s",
+                    image_path,
+                )
+                continue
+            try:
+                _api_target = self._api_chat_id(target)
+                await self._limiter.run(
+                    target,
+                    lambda p=image_path: self.api.send_photo(_api_target, p),
+                )
+                logger.info("[telegram] 出站图片已发送: %s", image_path)
+            except Exception as e:
+                logger.warning(
+                    "[telegram] 出站图片发送失败（纯文本降级）: %s", e,
+                )
+
     async def _on_response(self, msg) -> None:
         """只消费结构化 OutboundMessage：切分逐段限速发送；msg.chat_id
         显式指定时以它为目标覆盖串行 _reply_chat_id（非法格式丢弃）；
@@ -369,6 +394,11 @@ class TelegramChannel:
                 target = self._reply_chat_id
                 if target is None:
                     return
+            # night25-meme-channels：media 只随 final 投递（先图后文），
+            # 失败/缺失降级纯文本；live-edit 终帧路径不掺图片（图先发）
+            media = getattr(msg, "media", None) or []
+            if media:
+                await self._send_media(target, media)
             parse_mode = "HTML" if self._markdown else None
             if self._dispatcher is not None and msg.seq is not None:
                 delivery_id = f"telegram|{target}|{msg.seq}"

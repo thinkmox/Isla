@@ -61,6 +61,11 @@ class TelegramApi:
     async def call(self, method: str, **payload: Any) -> Any:
         """调用 Bot API 方法：ok=true 返回 result；ok=false 按错误分类抛出。"""
         data = await self._request(method, payload)
+        return self._unwrap(data)
+
+    def _unwrap(self, data: dict) -> Any:
+        """ok 包络解包与错误分类（429/parameters.retry_after → RetryAfter，
+        其余 ok=false → TelegramApiError）。call 与 send_photo 共用。"""
         if data.get("ok"):
             return data.get("result")
 
@@ -95,6 +100,28 @@ class TelegramApi:
             resp.raise_for_status()
             return resp.json()
 
+    async def _request_multipart(self, method: str, payload: dict) -> dict:
+        """multipart 变体（sendPhoto）：photo 为本地文件路径——transport
+        注入时以路径字符串传递（离线测试钉调用形态），缺省 httpx
+        multipart 直连上传。"""
+        if self._transport is not None:
+            return await self._transport(method, payload)
+        import httpx  # 分支内 import：非网络路径不加载
+
+        from pathlib import Path as _Path
+
+        photo_path = payload.get("photo")
+        fields = {k: str(v) for k, v in payload.items() if k != "photo"}
+        photo_bytes = _Path(photo_path).read_bytes()
+        async with httpx.AsyncClient(timeout=self._request_timeout) as client:
+            resp = await client.post(
+                build_url(self.base_url, self.token, method),
+                data=fields,
+                files={"photo": (_Path(photo_path).name, photo_bytes)},
+            )
+            resp.raise_for_status()
+            return resp.json()
+
     async def get_updates(self, offset: int = 0, timeout: int = 50) -> list[dict]:
         """拉取 updates（offset 确认语义由调用方维护），返回 result 原样。"""
         return await self.call("getUpdates", offset=offset, timeout=timeout)
@@ -105,6 +132,19 @@ class TelegramApi:
         if parse_mode is not None:
             payload["parse_mode"] = parse_mode
         return await self.call("sendMessage", **payload)
+
+    async def send_photo(self, chat_id, photo_path: str) -> dict:
+        """sendPhoto multipart 上传本地图片（night25-meme-channels）。
+
+        ok 包络/错误分类/429 RetryAfter 语义与 call() 完全同源（_unwrap
+        共用），限流退避由调用方 limiter 承担（同 send_message）。
+        """
+        return await self.call_multipart("sendPhoto", {"chat_id": chat_id, "photo": photo_path})
+
+    async def call_multipart(self, method: str, payload: dict) -> Any:
+        """multipart 方法调用：ok 包络/错误分类与 call() 同源。"""
+        data = await self._request_multipart(method, payload)
+        return self._unwrap(data)
 
     async def edit_message_text(self, chat_id, message_id, text: str,
                                 parse_mode: str | None = None) -> dict:

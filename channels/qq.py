@@ -35,6 +35,17 @@ CHANNEL = "qq"
 _EVENT_POLL_S = 1.0  # 内层循环取事件超时：顺带探测连接存活（重连步用）
 
 
+def _cq_image_suffix(media) -> str:
+    """出站图片 CQ 码（night25-meme-channels，OneBot v11/NapCat 语义）：
+    每个 media 路径尾接 `[CQ:image,file=file://{绝对路径}]`。NapCat 同
+    机或共享卷可达为部署面前提（不可达属部署面，见 NOTES/
+    qq-assumptions.md）。账本/切片不感知 media——后缀只在 send 闭包
+    （final 投递路径）拼接，账本存原文。"""
+    return "".join(
+        f"[CQ:image,file=file://{path}]" for path in (media or [])
+    )
+
+
 class QQChannel:
     """入站事件处理 + 出站按 gqq: 前缀路由（一问一答串行，整条发送）。"""
 
@@ -244,11 +255,14 @@ class QQChannel:
                 target = self._reply_chat_id
                 if target is None:
                     return
+            # night25-meme-channels：CQ 码在 send 闭包（final 投递路径）
+            # 尾接——账本/切片不感知 media（账本存原文，replay 原样）
+            media_suffix = _cq_image_suffix(getattr(msg, "media", None))
             if self._dispatcher is not None and msg.seq is not None:
                 delivery_id = f"qq|{target}|{msg.seq}"
 
                 async def send(_ch, text):
-                    await self._send_to(target, text)
+                    await self._send_to(target, text + media_suffix)
 
                 receipt = await self._dispatcher.dispatch(
                     CHANNEL, delivery_id, msg.text, send,
@@ -256,7 +270,7 @@ class QQChannel:
                 if receipt.status != RECEIPT_SUCCESS:
                     raise RuntimeError(f"投递失败: {receipt.detail}")
                 return
-            await self._send_to(target, msg.text)
+            await self._send_to(target, msg.text + media_suffix)
         finally:
             self._response_ready.set()
 

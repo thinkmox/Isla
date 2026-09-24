@@ -60,6 +60,13 @@ class CLIChannel:
     async def _on_response(self, msg) -> None:
         # 适配器只消费结构化出站事件（agent.outbound.OutboundMessage），不读裸字符串
         self._last_response = msg.text
+        # night25-meme-channels：cli 降级面——media 不渲染图片，打印一
+        # 行提示后忽略（tag 取 media 路径的父目录名）
+        media = getattr(msg, "media", None) or []
+        if media:
+            from pathlib import Path as _Path
+            tag = _Path(media[0]).parent.name
+            self._last_response += f"\n[表情:{tag}]"
         self._response_ready.set()
 
 
