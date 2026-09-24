@@ -191,13 +191,16 @@ def _apply_recall_limit(args) -> int:
     """--recall-limit 覆盖 → 运行时生效窗口（0=引擎默认不覆盖）。
 
     返回生效值并同步模块级 _naive_rag_k（naive 行与 isla 行同值联动，
-    公平对照协议）；每次运行都重设（默认跑重置回 NAIVE_RAG_K）。"""
+    公平对照协议）；每次运行都重设。0 档回退值 = MemoryConfig 默认
+    （night22 翻档后为 40）——联动锚定引擎默认而非写死常量，翻档后
+    公平对照语义保持。"""
 
     global _naive_rag_k
-    _naive_rag_k = (
-        args.recall_limit if getattr(args, "recall_limit", 0) > 0
-        else NAIVE_RAG_K
-    )
+    if getattr(args, "recall_limit", 0) > 0:
+        _naive_rag_k = args.recall_limit
+    else:
+        from agent.memory.model import MemoryConfig
+        _naive_rag_k = MemoryConfig().recall_limit
     return _naive_rag_k
 
 
@@ -376,9 +379,9 @@ def _build_engine(args, store):
     from agent.memory.engine import MemoryEngine
     from agent.memory.model import MemoryConfig
 
-    memory_config = MemoryConfig(
-        recall_limit=args.recall_limit
-        if getattr(args, "recall_limit", 0) > 0 else 8
+    memory_config = (
+        MemoryConfig(recall_limit=args.recall_limit)
+        if getattr(args, "recall_limit", 0) > 0 else MemoryConfig()
     )
     if args.mode == "fake":
         return MemoryEngine(

@@ -53,9 +53,11 @@ class MemoryConfig:
     通过。
 
     recall_limit 为 night22 追加（召回窗口预算配置化）：engine.recall
-    未显式传 limit 时取本值。域 [1,40] 照搬原版 context_recall_limit
-    （默认 40）；Isla 默认 8 = e2-recall-inject 起的既有工程默认
-    （night20 行为逐位零回归），胜出档由 R@k 大窗预演证据决定。
+    未显式传 limit 时取本值。域 [1,40] 照搬原版 context_recall_limit。
+    默认值经 night22 R@k 大窗预演 + 复测证据翻档 8→40（原版默认同
+    40；all@40 0.578 达验收锚、走平点在 24 前未现；判定依据记
+    NOTES/benchmark-assumptions §3.4）；翻档硬门 = 全套既有测试零改
+    动通过（v1 golden 门走显式 EVAL_LIMIT=8 不受影响）。
 
     event_card_enabled / event_card_max_members 为 night22 追加（事件
     卡聚窗注入，非原版动力学）：False 关（context_block 渲染与
@@ -76,7 +78,7 @@ class MemoryConfig:
     burst_context_enabled: bool = True
     citation_reinforce_enabled: bool = True
     citation_boost: float = 3.0
-    recall_limit: int = 8
+    recall_limit: int = 40
     event_card_enabled: bool = True
     event_card_max_members: int = 6
     memory_db_path: str = MEMORY_DB_PATH
