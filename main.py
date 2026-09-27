@@ -28,6 +28,7 @@ from agent.interrupt import InterruptController
 from agent.memory.engine import MemoryEngine
 from agent.memory.store import MemoryStore
 from agent.persona import ensure_veda, read_veda, reset_veda
+from agent.persona_interests import merge_keywords, parse_interest_keywords
 from agent.plugins.builtin.scheduler_plugin import SchedulerPlugin
 from agent.plugins.builtin.wake_plugin import WakePlugin
 from agent.proactive_governance import ProactiveGovernance
@@ -176,6 +177,14 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
         from agent.subagent import ContextTrackingLoop
         loop_cls = ContextTrackingLoop
 
+    # Markdown 整理：默认档案在 memory/ 下（gitignore 根锚定 /memory/，不入库）。
+    # 提为具名变量供 wake 兴趣画像闭包引用（night26-interest-wake：
+    # 装配点先于 WakePlugin，闭包直接捕获）
+    profile_store = ProfileStore(
+        WORKSPACE / "memory" / "MEMORY.md",
+        WORKSPACE / "memory" / "SELF.md",
+        WORKSPACE / "memory" / "backups" / "consolidation",
+    )
     loop = loop_cls(
         bus=bus,
         provider=provider,
@@ -195,12 +204,7 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
                 summary_max_tokens=config.compaction_summary_max_tokens,
             ),
         ),
-        # Markdown 整理：默认档案在 memory/ 下（gitignore 根锚定 /memory/，不入库）
-        consolidation=ProfileStore(
-            WORKSPACE / "memory" / "MEMORY.md",
-            WORKSPACE / "memory" / "SELF.md",
-            WORKSPACE / "memory" / "backups" / "consolidation",
-        ),
+        consolidation=profile_store,
         consolidation_every_turns=config.consolidation_every_turns,
         # /stop 中断控制器（opt9-stop，开箱行为；渠道经 loop.interrupt 取用）
         interrupt=InterruptController(),
@@ -269,7 +273,24 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
         # wake 兴趣池（night14）：wake_enabled 且 targets 非空才装配
         # （默认关——不注册零投递零回归）；注册在 scheduler 之后、
         # 外部目录插件之前。wake 库 data/wake.db（路径暂不可配）。
+        # 兴趣画像读端（night26-interest-wake）：仅 persona_evolution_
+        # enabled 时注入 keywords_provider——并集语义：config.wake_
+        # interest_keywords 恒为基础（种子兜底）+ SELF 兴趣节解析关键
+        # 词，去重保序（merge_keywords）；两者皆空 → [] → 表空 0.5 中
+        # 性路径不变。每次 tick 重读为纯本地解析（无网络/无 IO 放大）。
         if config.wake_enabled:
+            keywords_provider = None
+            if config.persona_evolution_enabled:
+                seed_keywords = [str(k) for k in config.wake_interest_keywords]
+
+                def keywords_provider() -> list:
+                    try:
+                        parsed = parse_interest_keywords(profile_store.read_self())
+                    except Exception as e:
+                        logger.warning(f"wake 兴趣画像解析失败（用种子关键词）: {e}")
+                        parsed = []
+                    return merge_keywords(seed_keywords, parsed)
+
             loop.register_plugin(WakePlugin(
                 targets=config.schedule_targets,
                 governance=governance,
@@ -278,6 +299,7 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
                 daily_cap=config.wake_daily_cap,
                 quiet_hours=config.wake_quiet_hours,
                 keywords=config.wake_interest_keywords,
+                keywords_provider=keywords_provider,
             ))
 
     # 技能目录（night23-skills-loader）：skills.enabled 显式开启才装配

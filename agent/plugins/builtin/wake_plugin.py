@@ -95,7 +95,8 @@ class WakePlugin(Plugin):
                  eventmail: Optional[EventMailStore] = None,
                  clock: Callable[[], float] = time.time,
                  daily_cap: int = 1, quiet_hours: str = "",
-                 keywords=None) -> None:
+                 keywords=None,
+                 keywords_provider: Optional[Callable[[], list]] = None) -> None:
         # 共享治理（night14 wake14-governance）：与 SchedulerPlugin
         # 注入同一实例；未注入时自建（targets 白名单，冷却默认 3600s）
         self._governance = (
@@ -108,6 +109,10 @@ class WakePlugin(Plugin):
         self._daily_cap = max(0, int(daily_cap))  # 0 = 不设上限
         self._quiet = self._parse_quiet_hours(quiet_hours)
         self._keywords = [str(k) for k in (keywords or [])]
+        # night26-interest-wake：兴趣画像读端（SELF 兴趣节实时提取）。
+        # 默认 None 行为逐位不变；provider 存在时 _interest 取词优先走
+        # provider，异常回退静态表（fail-open）。
+        self._keywords_provider = keywords_provider
         # 每日本地日期 → 已分享条数（进程内存计数；重启清零 = 宽松上
         # 限，池阈值/滞留/去重仍兜底）
         self._push_counts: dict = {}
@@ -204,14 +209,29 @@ class WakePlugin(Plugin):
 
     # ── tick（公开方法：测试直调 + 循环体）；返回本次分享条数 ─────
 
+    def _current_keywords(self) -> list:
+        """_interest 取词（night26-interest-wake）：provider 存在则实时
+        取兴趣画像词表，provider 抛异常 → 回退静态表并 warning（
+        fail-open）；否则静态表原路径。命中/未命中/表空三档语义不动。"""
+
+        if self._keywords_provider is not None:
+            try:
+                return list(self._keywords_provider())
+            except Exception as e:
+                logger.warning("[wake] keywords_provider 异常（回退静态兴趣表）: %s",
+                               e, exc_info=True)
+                return self._keywords
+        return self._keywords
+
     def _interest(self, item: dict) -> float:
         """keyword 命中映射兴趣：命中 0.8 / 未命中 0.3 / 表空 0.5。"""
 
-        if not self._keywords:
+        keywords = self._current_keywords()
+        if not keywords:
             return _INTEREST_NEUTRAL
         text = (f"{item.get('title') or ''}\n{item.get('summary') or ''}"
                 ).lower()
-        for kw in self._keywords:
+        for kw in keywords:
             if kw.lower() in text:
                 return _INTEREST_HIT
         return _INTEREST_MISS
