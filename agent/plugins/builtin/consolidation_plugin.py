@@ -13,6 +13,7 @@ import json
 import logging
 from collections import deque
 from datetime import datetime, timezone
+from pathlib import Path
 
 from agent.consolidation import (
     CONSOLIDATION_SYSTEM_PROMPT,
@@ -22,6 +23,7 @@ from agent.consolidation import (
     parse_consolidation_draft,
     short_sha256,
 )
+from agent.persona_drift import run_drift_check
 from agent.plugins.base import Plugin, PluginContext, TurnHandle
 
 logger = logging.getLogger(__name__)
@@ -49,7 +51,10 @@ class ConsolidationPlugin(Plugin):
     name = "consolidation"
 
     def __init__(self, profile_store, every_turns: int = 10,
-                 persona_evolution_enabled: bool = False) -> None:
+                 persona_evolution_enabled: bool = False,
+                 persona_drift_watch_enabled: bool = False,
+                 drift_log_path=None,
+                 veda_text_provider=None) -> None:
         self._store = profile_store
         self._every = every_turns
         self._ctx: PluginContext | None = None
@@ -58,6 +63,13 @@ class ConsolidationPlugin(Plugin):
         # 注册，main 装配点在 loop 构造后经 persona_evolution_enabled
         # 属性后设（语义与构造参等价）。
         self._evolved = bool(persona_evolution_enabled)
+        # night26-drift-canary：漂移测量开关（默认 False；只测不改，
+        # 独立于演化开关）。drift_log_path 缺省 None → 惰性取
+        # self_path.parent/persona_drift.jsonl；veda_text_provider 供
+        # canary 合成 VEDA+SELF 读端（main 注入 read_veda 闭包）。
+        self._drift_watch = bool(persona_drift_watch_enabled)
+        self._drift_log_path = Path(drift_log_path) if drift_log_path else None
+        self._veda_text_provider = veda_text_provider
         # session_key → 已完成回合数 / 最近 K 轮 (user, assistant) 文本
         # （原 loop._turn_counts/_recent_turns，随会话 LRU 淘汰经
         # on_session_evicted 联动清理）
@@ -71,6 +83,34 @@ class ConsolidationPlugin(Plugin):
     @persona_evolution_enabled.setter
     def persona_evolution_enabled(self, value: bool) -> None:
         self._evolved = bool(value)
+
+    @property
+    def persona_drift_watch_enabled(self) -> bool:
+        return self._drift_watch
+
+    @persona_drift_watch_enabled.setter
+    def persona_drift_watch_enabled(self, value: bool) -> None:
+        self._drift_watch = bool(value)
+
+    @property
+    def drift_log_path(self) -> Path:
+        """漂移日志路径：未注入时惰性取 SELF 同目录（生产为 gitignore
+        的 memory/ 下，不入库）。"""
+        if self._drift_log_path is None:
+            return self._store.self_path.parent / "persona_drift.jsonl"
+        return self._drift_log_path
+
+    @drift_log_path.setter
+    def drift_log_path(self, value) -> None:
+        self._drift_log_path = Path(value) if value else None
+
+    @property
+    def veda_text_provider(self):
+        return self._veda_text_provider
+
+    @veda_text_provider.setter
+    def veda_text_provider(self, value) -> None:
+        self._veda_text_provider = value
 
     def initialize(self, ctx: PluginContext) -> None:
         self._ctx = ctx
@@ -140,6 +180,37 @@ class ConsolidationPlugin(Plugin):
                     session_key, memory_before, self_before, result)
         except Exception as e:
             logger.warning(f"consolidation 失败（档案保持不变）: {e}", exc_info=True)
+        # 漂移测量 canary（night26-drift-canary）：drift_watch 开即测
+        # ——独立测量 VEDA+SELF，与 evolved 开关无关、apply 成败皆测；
+        # canary 自身异常全吞只 warning，不参与不放大 consolidation
+        # 结果（观察点不拦截）。
+        if self._drift_watch:
+            await self._run_drift_canary()
+
+    async def _run_drift_canary(self) -> None:
+        """一次 BFI-10 风格自报测量并落 persona_drift.jsonl；任何异常
+        （VEDA 读取/provider/解析/IO）全吞只 warning——观察点不拦截
+        回合，不改变整理结果。"""
+        try:
+            veda_text = ""
+            if self._veda_text_provider is not None:
+                try:
+                    veda_text = self._veda_text_provider() or ""
+                except Exception as e:
+                    logger.warning(f"canary VEDA 读取失败（空段降级）: {e}")
+            row = await run_drift_check(
+                self._ctx.provider,
+                self._ctx.model,
+                veda_text,
+                self._store.read_self(),
+                self.drift_log_path,
+            )
+            logger.info(
+                "persona_drift 已记录: baseline=%s alert=%s",
+                row.get("baseline"), row.get("alert"))
+        except Exception as e:
+            logger.warning(f"漂移测量 canary 失败（跳过本轮）: {e}",
+                           exc_info=True)
 
     def _append_persona_log(
         self, session_key: str,
