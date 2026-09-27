@@ -43,15 +43,29 @@ class ConsolidationPlugin(Plugin):
 
     name = "consolidation"
 
-    def __init__(self, profile_store, every_turns: int = 10) -> None:
+    def __init__(self, profile_store, every_turns: int = 10,
+                 persona_evolution_enabled: bool = False) -> None:
         self._store = profile_store
         self._every = every_turns
         self._ctx: PluginContext | None = None
+        # night26-self-interest-kernel：人格演化开关（默认 False=关态
+        # 逐位零变化）。agent/loop.py 本轮零触——内置件由 loop 构造器
+        # 注册，main 装配点在 loop 构造后经 persona_evolution_enabled
+        # 属性后设（语义与构造参等价）。
+        self._evolved = bool(persona_evolution_enabled)
         # session_key → 已完成回合数 / 最近 K 轮 (user, assistant) 文本
         # （原 loop._turn_counts/_recent_turns，随会话 LRU 淘汰经
         # on_session_evicted 联动清理）
         self._turn_counts: dict[str, int] = {}
         self._recent_turns: dict[str, deque] = {}
+
+    @property
+    def persona_evolution_enabled(self) -> bool:
+        return self._evolved
+
+    @persona_evolution_enabled.setter
+    def persona_evolution_enabled(self, value: bool) -> None:
+        self._evolved = bool(value)
 
     def initialize(self, ctx: PluginContext) -> None:
         self._ctx = ctx
@@ -99,6 +113,7 @@ class ConsolidationPlugin(Plugin):
             )
             prompt = build_consolidation_prompt(
                 store.read_memory(), store.read_self(), turns_text,
+                evolved=self._evolved,
             )
             response = await self._ctx.provider.chat(
                 messages=[{"role": "user", "content": prompt}],
@@ -108,7 +123,7 @@ class ConsolidationPlugin(Plugin):
                 system=CONSOLIDATION_SYSTEM_PROMPT,
             )
             memory_text, self_text = parse_consolidation_draft(response.content or "")
-            store.apply_draft(memory_text, self_text)
+            store.apply_draft(memory_text, self_text, evolved=self._evolved)
             logger.info(f"consolidation 完成: session={session_key}")
         except Exception as e:
             logger.warning(f"consolidation 失败（档案保持不变）: {e}", exc_info=True)

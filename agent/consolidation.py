@@ -31,6 +31,16 @@ SELF_HEADINGS = (
     "## 我对当前用户的理解",
     "## 我们关系的定义",
 )
+# night26-self-interest-kernel：演化态第五节（兴趣节，Generative Agents
+# 反思主题化——反思须从具体记忆合成、带专属主题）。默认态（evolved=
+# False）四节语义逐位不变；VEDA 红线：演化只发生在 SELF.md，
+# prompts/VEDA.md 与 memory/VEDA.md 零触碰零自动改写。
+SELF_INTEREST_HEADING = "## 我的兴趣与关注"
+SELF_HEADINGS_EVOLVED = SELF_HEADINGS + (SELF_INTEREST_HEADING,)
+# 兴趣节条目格式：`- 关键词：一句描述`（全角冒号，关键词 1~12 字不含
+# 冒号）；条目数上限（保守刹车，写入治理常数依据见 veda-assumptions）。
+_INTEREST_BULLET_RE = re.compile(r"^- [^：]{1,12}：.+$")
+_SELF_INTEREST_MAX_ITEMS = 8
 
 
 def _headings(content: str) -> tuple[str, ...]:
@@ -56,19 +66,40 @@ def validate_memory(content: str) -> None:
         raise ValueError("MEMORY.md 模型输出不包含记忆条目")
 
 
-def validate_self(content: str) -> None:
+def validate_self(content: str, evolved: bool = False) -> None:
     """SELF 稿校验：标题序列恰为四节、不含代码块围栏、
-    每个 ## 节至少一条 '- ' 条目。违规抛 ValueError。"""
+    每个 ## 节至少一条 '- ' 条目。违规抛 ValueError。
+
+    evolved=True（persona_evolution_enabled 开态）：恰五节（四节原序
+    后接兴趣节），兴趣节条目数 ≤8 且每条须匹配 '- 关键词：一句描述'
+    格式。默认参（evolved=False）行为逐位不变。
+    """
+    headings_expected = SELF_HEADINGS_EVOLVED if evolved else SELF_HEADINGS
     lines = content.splitlines()
-    if _headings(content) != SELF_HEADINGS or "```" in content:
+    if _headings(content) != headings_expected or "```" in content:
         raise ValueError("SELF.md 模型输出格式无效")
-    positions = [lines.index(heading) for heading in SELF_HEADINGS] + [len(lines)]
-    for index in range(1, len(SELF_HEADINGS)):
+    positions = [lines.index(heading) for heading in headings_expected] + [len(lines)]
+    for index in range(1, len(headings_expected)):
         if not any(
             line.lstrip().startswith("- ")
             for line in lines[positions[index] + 1 : positions[index + 1]]
         ):
-            raise ValueError(f"SELF.md section 为空: {SELF_HEADINGS[index]}")
+            raise ValueError(f"SELF.md section 为空: {headings_expected[index]}")
+    if evolved:
+        interest_start = positions[len(SELF_HEADINGS)]
+        interest_lines = [
+            line.lstrip()
+            for line in lines[interest_start + 1 : positions[-1]]
+            if line.lstrip().startswith("- ")
+        ]
+        if len(interest_lines) > _SELF_INTEREST_MAX_ITEMS:
+            raise ValueError(
+                f"SELF.md 兴趣节条目数超限: {len(interest_lines)}"
+                f"（上限 {_SELF_INTEREST_MAX_ITEMS}）"
+            )
+        for line in interest_lines:
+            if not _INTEREST_BULLET_RE.match(line):
+                raise ValueError(f"SELF.md 兴趣节条目格式无效: {line.strip()}")
 
 
 def validate_preserved_bullets(before: str, after: str, document: str) -> None:
@@ -116,10 +147,13 @@ class ProfileStore:
         except FileNotFoundError:
             return ""
 
-    def apply_draft(self, memory_text: str, self_text: str) -> ApplyResult:
+    def apply_draft(
+        self, memory_text: str, self_text: str, evolved: bool = False,
+    ) -> ApplyResult:
         """校验整理稿并原子落盘；既有内容各留一份时间戳备份。
 
-        全部校验通过才写盘：MEMORY/SELF 格式校验 → 对盘上现内容跑
+        全部校验通过才写盘：MEMORY/SELF 格式校验（evolved 透传
+        validate_self，默认 False 关态零变化）→ 对盘上现内容跑
         preserved-bullets 双向校验。任一失败抛 ValueError 且盘上不变。
         """
         memory = memory_text.strip()
@@ -128,7 +162,7 @@ class ProfileStore:
         self_profile = self_text.strip() + "\n"
 
         validate_memory(memory)
-        validate_self(self_profile)
+        validate_self(self_profile, evolved=evolved)
         validate_preserved_bullets(self.read_memory(), memory, document="MEMORY.md")
         validate_preserved_bullets(self.read_self(), self_profile, document="SELF.md")
 
@@ -160,10 +194,25 @@ def build_consolidation_prompt(
     current_memory: str,
     current_self: str,
     recent_turns: str,
+    evolved: bool = False,
 ) -> str:
-    """整理 prompt：输入现有两档与最近对话轮文本，输出两段带标签的完整新稿。"""
+    """整理 prompt：输入现有两档与最近对话轮次文本，输出两段带标签的完整新稿。
+
+    evolved=False 输出逐字节不变；evolved=True 时 SELF schema 用五节
+    （四节原序后接兴趣节），要求区追加兴趣节提炼规则（只从最近对话
+    出现的事实提炼兴趣/好奇/审美反应，条目格式『- 关键词：一句描述』、
+    ≤8 条、无新证据保持原文）。
+    """
     memory_schema = "\n".join(MEMORY_HEADINGS) + "\n（可选节：" + MEMORY_OPTIONAL_HEADING + "）"
-    self_schema = "\n".join(SELF_HEADINGS)
+    self_schema = "\n".join(SELF_HEADINGS_EVOLVED if evolved else SELF_HEADINGS)
+    interest_rule = ""
+    if evolved:
+        interest_rule = (
+            f"- 兴趣节（{SELF_INTEREST_HEADING}）只从最近对话出现的事实提炼"
+            "「我表现出兴趣/好奇/审美反应的话题与观点倾向」，条目格式为"
+            "『- 关键词：一句描述』（全角冒号，关键词 1~12 字不含冒号），"
+            "最多 8 条；无新证据时保持该节原文。\n"
+        )
     return f"""你维护两个长期 Markdown 档案。根据最近对话轮次中出现的事实，更新这两份档案并返回完整新稿。
 
 只依据输入中出现的事实，不补充猜测。没有新证据时保持该档案原文不变。
@@ -176,7 +225,7 @@ def build_consolidation_prompt(
 - SELF.md 标题结构：
 {self_schema}
 - 保留原有全部条目（可改写措辞但不得消失），只新增输入中出现的事实。
-- 不使用代码块围栏。
+{interest_rule}- 不使用代码块围栏。
 
 当前 MEMORY.md：
 {current_memory or "（空）"}

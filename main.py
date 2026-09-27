@@ -227,6 +227,15 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
         meme_catalog=meme_catalog,
     )
 
+    # 人格演化开关（night26-self-interest-kernel）：agent/loop.py 本轮
+    # 零触——内置 ConsolidationPlugin 由 loop 构造器注册（consolidation
+    # 恒非 None），开关在 loop 构造后经注册表后设（默认 False 关态零
+    # 变化）。persona_drift_watch_enabled 接线归 night26-drift-canary。
+    from agent.plugins.builtin.consolidation_plugin import ConsolidationPlugin
+    for _plugin in loop._plugins.plugins:
+        if isinstance(_plugin, ConsolidationPlugin):
+            _plugin.persona_evolution_enabled = config.persona_evolution_enabled
+
     # 装配会话事件存储（append-only，路径可由 config.db_path 覆盖）
     store = SessionStore(config.db_path)
     loop.session_store = store

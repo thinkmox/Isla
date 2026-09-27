@@ -200,6 +200,16 @@ class Config:
     # {workspace}/memes（main 装配点解析）；素材约定见 memes/README.md
     meme_enabled: bool = False
     memes_dir: str = ""
+    # 人格演化（night26-self-interest-kernel）：默认关——改自我档案属
+    # 高权能力，owner 生产显式开（subagent/enable_shell_tool 先例）。
+    # persona_evolution_enabled 开态：SELF 五节 schema（兴趣节）+ wake
+    # 兴趣画像读端 + 写入治理；关态逐位零变化（有测试钉住）。
+    # persona_drift_watch_enabled：BFI-10 风格五维漂移测量 canary（只测
+    # 不改，独立于演化开关；本步先声明，接线归 night26-drift-canary）。
+    # VEDA 红线：两键无论开关均不触碰 prompts/VEDA.md 与 memory/VEDA.md，
+    # 演化只发生在 memory/SELF.md。
+    persona_evolution_enabled: bool = False
+    persona_drift_watch_enabled: bool = False
 
     @classmethod
     def load(cls, path: str | Path = "config.json") -> Config:
@@ -298,6 +308,8 @@ class Config:
             context_pressure_ratio=data.get("context_pressure_ratio", 0.8),
             meme_enabled=data.get("meme_enabled", False),
             memes_dir=data.get("memes_dir", ""),
+            persona_evolution_enabled=data.get("persona_evolution_enabled", False),
+            persona_drift_watch_enabled=data.get("persona_drift_watch_enabled", False),
         )
 
 
@@ -320,6 +332,7 @@ _BOOL_KEYS = (
     "thinking_enabled", "show_thinking", "vision_enabled",
     "shell_safety_enabled", "shell_restore_enabled", "commands_enabled",
     "subagent_enabled", "context_pressure_enabled", "meme_enabled",
+    "persona_evolution_enabled", "persona_drift_watch_enabled",
 )
 # 正整数键（consolidation_every_turns / wake_daily_cap /
 # schedule_cooldown_seconds / schedule_daily_cap 除外：

@@ -79,5 +79,8 @@
   "wake_interest_keywords": [],
   "thinking_enabled": false,
   "show_thinking": false,
-  "vision_enabled": false
+  "vision_enabled": false,
+
+  "persona_evolution_enabled": false,
+  "persona_drift_watch_enabled": false
 }
