@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -116,6 +117,90 @@ def validate_preserved_bullets(before: str, after: str, document: str) -> None:
         raise ValueError(f"{document} 不得隐式删除既有事实: {removed}")
 
 
+def bullet_count(text: str) -> int:
+    """全文 '- ' 条目计数（strip 后；增幅护栏与变更日志同源口径）。"""
+    return sum(
+        1 for line in (text or "").splitlines()
+        if line.lstrip().startswith("- ")
+    )
+
+
+def short_sha256(text: str) -> str:
+    """全文 sha256 前 12 位（变更日志/漂移基线通用短摘要）。"""
+    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()[:12]
+
+
+# 增幅护栏常数（night26-evolution-governance）：文献漂移警示（arXiv:
+# 2402.10962 无约束多轮 8 轮内显著漂移）下的保守刹车——单次整理 SELF
+# 最多净增 6 条、首整理（盘上为空）上限 12 条。可按观察调（假设清单
+# 落账），删减面不归护栏（仍由 validate_preserved_bullets 拒绝，职责
+# 不重叠）。
+GROWTH_MAX_NEW = 6
+GROWTH_INITIAL_MAX = 12
+
+
+def validate_growth(
+    before: str,
+    after: str,
+    max_new: int = GROWTH_MAX_NEW,
+    initial_max: int = GROWTH_INITIAL_MAX,
+) -> None:
+    """SELF 增幅护栏：after 条目总数 > before 条目总数 + max_new 时抛
+    ValueError「SELF.md 整理稿增幅越界」；before 为空（首整理）上限
+    initial_max。只管增——条目删减面仍由 validate_preserved_bullets
+    拒绝（职责不重叠）。"""
+    before_count = bullet_count(before)
+    after_count = bullet_count(after)
+    limit = initial_max if before_count == 0 else before_count + max_new
+    if after_count > limit:
+        raise ValueError(
+            f"SELF.md 整理稿增幅越界: {before_count}→{after_count}"
+            f"（上限 {limit}）"
+        )
+
+
+def _split_sections(text: str) -> dict[str, str]:
+    """按标题切节：{标题（strip 后）: 标题行至下一标题前的正文}。"""
+    sections: dict[str, list[str]] = {}
+    current: str | None = None
+    for line in text.splitlines():
+        if line.lstrip().startswith("#"):
+            current = line.strip()
+            sections.setdefault(current, [])
+            sections[current].append(line)
+        elif current is not None:
+            sections[current].append(line)
+    return {heading: "\n".join(lines) for heading, lines in sections.items()}
+
+
+def diff_summary(before: str, after: str) -> dict:
+    """逐节 diff 摘要（night26-evolution-governance，变更日志用）。
+
+    返回 {"sections": {标题: {before/after_sha256（12 位，缺失侧为
+    None）, before/after_bullets}}, "changed": [内容有变的标题名]}；
+    节集合为两稿并集（after 序在前，before 独有节殿后）。
+    """
+    before_sections = _split_sections(before or "")
+    after_sections = _split_sections(after or "")
+    headings = list(after_sections)
+    headings += [h for h in before_sections if h not in after_sections]
+    sections: dict[str, dict] = {}
+    changed: list[str] = []
+    for heading in headings:
+        before_text = before_sections.get(heading)
+        after_text = after_sections.get(heading)
+        entry = {
+            "before_sha256": short_sha256(before_text) if before_text is not None else None,
+            "after_sha256": short_sha256(after_text) if after_text is not None else None,
+            "before_bullets": bullet_count(before_text) if before_text is not None else 0,
+            "after_bullets": bullet_count(after_text) if after_text is not None else 0,
+        }
+        sections[heading] = entry
+        if entry["before_sha256"] != entry["after_sha256"]:
+            changed.append(heading)
+    return {"sections": sections, "changed": changed}
+
+
 @dataclass(frozen=True)
 class ApplyResult:
     memory_path: Path
@@ -153,8 +238,10 @@ class ProfileStore:
         """校验整理稿并原子落盘；既有内容各留一份时间戳备份。
 
         全部校验通过才写盘：MEMORY/SELF 格式校验（evolved 透传
-        validate_self，默认 False 关态零变化）→ 对盘上现内容跑
-        preserved-bullets 双向校验。任一失败抛 ValueError 且盘上不变。
+        validate_self，默认 False 关态零变化）→ 增幅护栏（仅
+        evolved=True 接线且只对 SELF——MEMORY 侧不设限）→ 对盘上现
+        内容跑 preserved-bullets 双向校验。任一失败抛 ValueError 且
+        盘上不变。
         """
         memory = memory_text.strip()
         if memory:
@@ -163,6 +250,8 @@ class ProfileStore:
 
         validate_memory(memory)
         validate_self(self_profile, evolved=evolved)
+        if evolved:
+            validate_growth(self.read_self(), self_profile)
         validate_preserved_bullets(self.read_memory(), memory, document="MEMORY.md")
         validate_preserved_bullets(self.read_self(), self_profile, document="SELF.md")
 

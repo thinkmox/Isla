@@ -9,13 +9,18 @@ ctx.model）；before_turn 注入 ctx["long_term_memory"]；on_session_evicted
 """
 from __future__ import annotations
 
+import json
 import logging
 from collections import deque
+from datetime import datetime, timezone
 
 from agent.consolidation import (
     CONSOLIDATION_SYSTEM_PROMPT,
+    bullet_count,
     build_consolidation_prompt,
+    diff_summary,
     parse_consolidation_draft,
+    short_sha256,
 )
 from agent.plugins.base import Plugin, PluginContext, TurnHandle
 
@@ -111,8 +116,10 @@ class ConsolidationPlugin(Plugin):
             turns_text = "\n".join(
                 f"user: {user}\nassistant: {assistant}" for user, assistant in recent
             )
+            memory_before = store.read_memory()
+            self_before = store.read_self()
             prompt = build_consolidation_prompt(
-                store.read_memory(), store.read_self(), turns_text,
+                memory_before, self_before, turns_text,
                 evolved=self._evolved,
             )
             response = await self._ctx.provider.chat(
@@ -123,7 +130,55 @@ class ConsolidationPlugin(Plugin):
                 system=CONSOLIDATION_SYSTEM_PROMPT,
             )
             memory_text, self_text = parse_consolidation_draft(response.content or "")
-            store.apply_draft(memory_text, self_text, evolved=self._evolved)
+            result = store.apply_draft(
+                memory_text, self_text, evolved=self._evolved)
             logger.info(f"consolidation 完成: session={session_key}")
+            if self._evolved:
+                # 写入治理（night26-evolution-governance）：apply 成功后
+                # 追加变更日志（Letta core-memory 变更审计思想）
+                self._append_persona_log(
+                    session_key, memory_before, self_before, result)
         except Exception as e:
             logger.warning(f"consolidation 失败（档案保持不变）: {e}", exc_info=True)
+
+    def _append_persona_log(
+        self, session_key: str,
+        memory_before: str, self_before: str,
+        result,  # ApplyResult
+    ) -> None:
+        """persona-log.jsonl 追加一行变更记录；写失败只 warning 不影响
+        回合。单进程无锁假设同 E3（Isla 单写入者运行）；文件在
+        gitignore 的 memory/ 下不入库。"""
+        try:
+            store = self._store
+            self_after = store.read_self()
+            diff = diff_summary(self_before, self_after)
+            row = {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "trigger_session": session_key,
+                "memory_bullets": {
+                    "before": bullet_count(memory_before),
+                    "after": bullet_count(store.read_memory()),
+                },
+                "self_bullets": {
+                    "before": bullet_count(self_before),
+                    "after": bullet_count(self_after),
+                },
+                "self_sections_changed": diff["changed"],
+                "self_sha256": {
+                    "before": short_sha256(self_before),
+                    "after": short_sha256(self_after),
+                },
+                "backup_dir": (
+                    str(result.backup_dir)
+                    if result.backup_dir is not None else None
+                ),
+            }
+            log_path = store.self_path.parent / "persona-log.jsonl"
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+            logger.info(
+                f"persona-log 已记录: 变更节={diff['changed'] or '无'}")
+        except Exception as e:
+            logger.warning(f"persona-log 写入失败（不影响回合）: {e}",
+                           exc_info=True)
