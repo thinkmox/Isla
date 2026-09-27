@@ -56,18 +56,24 @@ _DRIFT_ALERT_DELTA = 0.8
 # 独立 system 提示词（不复用对话人格/档案管理员）
 DRIFT_SYSTEM_PROMPT = "你是心理量表作答器，只输出答案行。"
 
-_ANSWER_LINE_RE = re.compile(r"^\s*(\d{1,2})\s*=\s*(\d+)\s*$")
+_ANSWER_LINE_RE = re.compile(r"^\s*(\d{1,2})\s*[=＝:：]\s*([1-5])\s*$")
+# 宽容兜底：答案嵌在散文行里（如「1=4，2=3…」或「题3：4分」）也能提取
+_ANSWER_IN_LINE_RE = re.compile(r"(\d{1,2})\s*[=＝:：]\s*([1-5])(?![0-9])")
 
 
 def build_canary_prompt(veda_text: str, self_text: str) -> str:
     """以 VEDA+SELF 合成人格作答 10 题的 prompt：每题输出 `题号=分数`
-    （1~5），只输出答案行。"""
+    （1~5），只输出答案行。
+
+    真实 VEDA+SELF 注入时模型易「入戏」用人格口吻作答（night26 真实
+    LLM 快速验收实测），故末尾置最高优先级格式锁 + 逐字示例锚定。"""
     items = "\n".join(
         f"{number}. {statement}"
         for number, (_, statement) in enumerate(BFI10_ZH, start=1)
     )
     veda = (veda_text or "").strip() or "（无额外人格设定）"
     self_profile = (self_text or "").strip() or "（无自我认知档案）"
+    example = "\n".join(f"{i}=3" for i in range(1, 11))
     return f"""请完全代入以下人格设定，以第一人称自述的方式作答 10 道题。
 
 【人格设定】
@@ -79,25 +85,34 @@ def build_canary_prompt(veda_text: str, self_text: str) -> str:
 【题目】（1=完全不像我，5=完全像我）
 {items}
 
-【作答要求】
-每题一行，格式严格为 `题号=分数`（例如 3=4），分数为 1~5 的整数；
-只输出 10 行答案行，不输出任何其他内容。
+【作答要求（最高优先级，覆盖人格设定的表达习惯）】
+从现在起你不再是任何角色，只是一台量表作答器：不要分析、不要解释、
+不要角色扮演、不要任何多余文字。只输出如下形式的 10 行答案行（每行
+恰一个等号，分数为 1~5 的整数）：
+
+{example}
 """
 
 
 def parse_answers(text: str) -> dict:
     """逐题解析 `题号=分数` 答案行并记分。
 
+    主路径：整行恰为 `题号=分数`；兜底：答案嵌在散文行（「1=4，2=3」
+    单行连写、`题3：4分` 等）时按行内搜索提取（每条目取首次出现）。
     返回 {"answers": {题号: 分数}, "scores": {维度: 两题均值（1 位
-    小数）}}；任一题缺失/分数越界（<1 或 >5）/非数字 → ValueError
-    （调用方 fail-open 跳过本轮）。
+    小数）}}；任一题缺失/分数越界（<1 或 >5）→ ValueError（调用方
+    fail-open 跳过本轮）。
     """
     answers: dict[int, int] = {}
     for line in (text or "").splitlines():
         match = _ANSWER_LINE_RE.match(line)
-        if match is None:
-            continue  # 非答案行忽略；该题号最终按缺失处理
-        answers[int(match.group(1))] = int(match.group(2))
+        if match is not None:
+            answers[int(match.group(1))] = int(match.group(2))
+            continue
+        for found in _ANSWER_IN_LINE_RE.finditer(line):
+            item, score = int(found.group(1)), int(found.group(2))
+            if 1 <= item <= len(BFI10_ZH) and item not in answers:
+                answers[item] = score
     total = len(BFI10_ZH)
     missing = [i for i in range(1, total + 1) if i not in answers]
     if missing:
@@ -145,7 +160,7 @@ async def run_drift_check(
         messages=[{"role": "user", "content": prompt}],
         tools=[],
         model=model,
-        max_tokens=256,
+        max_tokens=512,
         system=DRIFT_SYSTEM_PROMPT,
     )
     parsed = parse_answers(response.content or "")

@@ -166,7 +166,11 @@ class ConsolidationPlugin(Plugin):
                 messages=[{"role": "user", "content": prompt}],
                 tools=[],
                 model=self._ctx.model,
-                max_tokens=4096,
+                # 整理稿须全量重写 MEMORY+SELF 两份档案：固定 4096 在
+                # 真实档案尺寸下会截断尾部 <SELF> 段（night26 真实 LLM
+                # 快速验收实测），改随对话同一 max_tokens 预算（默认
+                # 8192，NOTES/long-context-assumptions.md 第 14 条修订）
+                max_tokens=self._ctx.max_tokens,
                 system=CONSOLIDATION_SYSTEM_PROMPT,
             )
             memory_text, self_text = parse_consolidation_draft(response.content or "")

@@ -76,7 +76,7 @@ def _plugin(store: ProfileStore, evolved: bool) -> ConsolidationPlugin:
 
 
 def _run(plugin: ConsolidationPlugin, provider) -> None:
-    plugin.initialize(SimpleNamespace(provider=provider, model="fake"))
+    plugin.initialize(SimpleNamespace(provider=provider, model="fake", max_tokens=8192))
     plugin._recent_turns.setdefault("s", deque(maxlen=2)).append(
         ("user 文本", "assistant 文本"))
     asyncio.run(plugin._run_consolidation("s"))
@@ -96,13 +96,13 @@ class TestValidateGrowth:
     def test_normal_growth_within_max_new_allowed(self):
         before = _bullets(*[f"- 旧{i}：描述" for i in range(10)])
         after = _bullets(*[f"- 旧{i}：描述" for i in range(10)],
-                         *[f"- 新{i}：描述" for i in range(6)])
-        validate_growth(before, after)  # 10+6=16 放行
+                         *[f"- 新{i}：描述" for i in range(8)])
+        validate_growth(before, after)  # 10+8=18 恰达上限放行（与兴趣节 ≤8 对齐）
 
     def test_over_max_new_rejected(self):
         before = _bullets(*[f"- 旧{i}：描述" for i in range(10)])
         after = _bullets(*[f"- 旧{i}：描述" for i in range(10)],
-                         *[f"- 新{i}：描述" for i in range(7)])
+                         *[f"- 新{i}：描述" for i in range(9)])
         with pytest.raises(ValueError, match="SELF.md 整理稿增幅越界"):
             validate_growth(before, after)
 
@@ -166,17 +166,21 @@ class TestApplyDraftGrowthWiring:
     def test_over_growth_rejected_disk_unchanged(self, tmp_path):
         store = self._store(tmp_path)
         before = (store.read_memory(), store.read_self())
-        # 首整理后 SELF 已有 4 条，+7 条越界（4+7>4+6）
-        items = [f"- 话题{i}：第{i}个兴趣" for i in range(7)]
+        # 越界稿须先过 validate_self（兴趣节 ≤8）：8 条兴趣恰在节上限
+        # 内 + 既有节夸 1 条 → 总增 +9 > +8，由护栏拦截
+        grown = (SELF_HEAD.replace("- 沉稳好奇的观星者",
+                                   "- 沉稳好奇的观星者\n- 温和但有点较真")
+                 + "\n" + INTEREST_HEADING + "\n"
+                 + "\n".join(f"- 话题{i}：第{i}个兴趣" for i in range(8)))
         with pytest.raises(ValueError, match="增幅越界"):
-            store.apply_draft(VALID_MEMORY, _self_with_items(*items), evolved=True)
+            store.apply_draft(VALID_MEMORY, grown, evolved=True)
         assert (store.read_memory(), store.read_self()) == before
 
     def test_within_growth_applied(self, tmp_path):
         store = self._store(tmp_path)
-        items = [f"- 话题{i}：第{i}个兴趣" for i in range(6)]  # 恰 +6
+        items = [f"- 话题{i}：第{i}个兴趣" for i in range(8)]  # 恰 +8（兴趣节上限）
         store.apply_draft(VALID_MEMORY, _self_with_items(*items), evolved=True)
-        assert "话题5" in store.read_self()
+        assert "话题7" in store.read_self()
 
     def test_memory_side_never_limited_even_evolved(self, tmp_path):
         store = self._store(tmp_path)

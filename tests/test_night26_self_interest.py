@@ -76,7 +76,7 @@ class _FakeConsolidationProvider:
 
 
 def _run_consolidation(plugin: ConsolidationPlugin, provider) -> None:
-    plugin.initialize(SimpleNamespace(provider=provider, model="fake"))
+    plugin.initialize(SimpleNamespace(provider=provider, model="fake", max_tokens=8192))
     plugin._recent_turns.setdefault("s", deque(maxlen=2)).append(
         ("user 文本", "assistant 文本"))
     asyncio.run(plugin._run_consolidation("s"))

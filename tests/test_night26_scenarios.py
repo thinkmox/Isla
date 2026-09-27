@@ -136,7 +136,7 @@ def _build_plugin(tmp_path, *, evolved=False, watch=False,
         veda_text_provider=lambda: (tmp_path / "VEDA.md").read_text(
             encoding="utf-8"),
     )
-    plugin.initialize(SimpleNamespace(provider=provider, model="fake"))
+    plugin.initialize(SimpleNamespace(provider=provider, model="fake", max_tokens=8192))
     return plugin, store, provider
 
 
@@ -245,9 +245,12 @@ def test_scenario_c_canary_full_chain(tmp_path):
 def test_scenario_d_governance_chain(tmp_path):
     store = _seeded_store(tmp_path)
     before = (store.read_memory(), store.read_self())
-    # 增幅越界：SELF 已有 3 条，+7 > +6 上限
-    grown = SELF_SEED + "\n" + SELF_INTEREST_HEADING + "\n" + "\n".join(
-        f"- 话题{i}：第{i}个" for i in range(7))
+    # 增幅越界稿须先过 validate_self（兴趣节 ≤8）：8 条兴趣恰在节上限
+    # 内 + 既有节夸 1 条 → 总增 +9 > +8，由护栏拦截
+    grown = (SELF_SEED.replace("- 沉稳好奇的观星者",
+                               "- 沉稳好奇的观星者\n- 温和但有点较真")
+             + "\n" + SELF_INTEREST_HEADING + "\n" + "\n".join(
+                 f"- 话题{i}：第{i}个" for i in range(8)))
     with pytest.raises(ValueError, match="增幅越界"):
         store.apply_draft(MEMORY_SEED, grown, evolved=True)
     assert (store.read_memory(), store.read_self()) == before  # 盘上不变

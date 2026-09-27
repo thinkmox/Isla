@@ -62,7 +62,10 @@ class TestScaleStructure:
         for i in range(1, 11):
             assert f"{i}. " in prompt
         assert "VEDA 内容" in prompt and "SELF 内容" in prompt
-        assert "题号=分数" in prompt
+        # 真实人格注入下防「入戏」：最高优先级格式锁 + 逐字示例锚
+        assert "最高优先级" in prompt
+        assert "量表作答器" in prompt
+        assert "\n1=3\n" in prompt and "\n10=3" in prompt
 
 
 class TestParseAnswers:
@@ -75,6 +78,19 @@ class TestParseAnswers:
         assert parsed["scores"]["神经质"] == 4.5
         assert parsed["scores"]["外向性"] == 3.0  # 未给题按答案行 3
 
+    def test_lenient_prose_embedded_answers(self):
+        """模型无视格式锁用散文/单行连写作答时仍能提取（真实 LLM 实测
+        的失败模式兜底）。"""
+        text = ("好吧，作为这台机器我认真作答：1=4，2=5，3=2，4=2，"
+                "5=3，6=3，7=4，8=3，9=2，10=2。完毕。")
+        parsed = parse_answers(text)
+        assert parsed["scores"]["开放性"] == 4.5
+        assert parsed["scores"]["神经质"] == 2.0
+
+    def test_lenient_fullwidth_and_colon_separators(self):
+        text = "1＝4\n2：5\n3=2\n4=2\n5=3\n6=3\n7=4\n8=3\n9=2\n10=2"
+        assert parse_answers(text)["scores"]["尽责性"] == 2.0
+
     def test_missing_item_rejected(self):
         lines = _answers_text({}).splitlines()
         text = "\n".join(line for line in lines if not line.startswith("7="))
@@ -82,9 +98,11 @@ class TestParseAnswers:
             parse_answers(text)
 
     def test_score_zero_and_six_rejected(self):
-        with pytest.raises(ValueError, match="越界"):
+        """0/6 越界分在宽容解析下不落答案 → 该题按缺失拒绝（不静默
+        采信非法分）。"""
+        with pytest.raises(ValueError, match="缺失"):
             parse_answers(_answers_text({5: 0}))
-        with pytest.raises(ValueError, match="越界"):
+        with pytest.raises(ValueError, match="缺失"):
             parse_answers(_answers_text({5: 6}))
 
     def test_non_numeric_garbage_rejected(self):
@@ -127,7 +145,7 @@ class TestRunDriftCheck:
 
         assert provider.calls == 1
         assert provider.kwargs["system"] == DRIFT_SYSTEM_PROMPT
-        assert provider.kwargs["max_tokens"] == 256
+        assert provider.kwargs["max_tokens"] == 512
         assert provider.kwargs["tools"] == []
         assert row["baseline"] is True
         assert row["deltas"] is None
@@ -235,7 +253,7 @@ def _plugin(tmp_path, *, evolved=False, watch=False, veda=None):
 
 
 def _run(plugin, provider) -> None:
-    plugin.initialize(SimpleNamespace(provider=provider, model="fake"))
+    plugin.initialize(SimpleNamespace(provider=provider, model="fake", max_tokens=8192))
     plugin._recent_turns.setdefault("s", deque(maxlen=2)).append(
         ("user", "assistant"))
     asyncio.run(plugin._run_consolidation("s"))

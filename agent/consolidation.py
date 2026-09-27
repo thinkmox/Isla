@@ -132,10 +132,13 @@ def short_sha256(text: str) -> str:
 
 # 增幅护栏常数（night26-evolution-governance）：文献漂移警示（arXiv:
 # 2402.10962 无约束多轮 8 轮内显著漂移）下的保守刹车——单次整理 SELF
-# 最多净增 6 条、首整理（盘上为空）上限 12 条。可按观察调（假设清单
-# 落账），删减面不归护栏（仍由 validate_preserved_bullets 拒绝，职责
-# 不重叠）。
-GROWTH_MAX_NEW = 6
+# 最多净增 8 条、首整理（盘上为空）上限 12 条。max_new 与兴趣节条目
+# 上限（≤8）对齐：真实档案上模型首次合法填充整个兴趣节（≤8 条）不
+# 应被护栏误拒（night26 真实 LLM 快速验收实测后由 6 调至 8，原值见
+# PROVENANCE 移植记录；越界 embellishment 稿实测仍被正确拦截）。可
+# 按观察调（假设清单落账），删减面不归护栏（仍由
+# validate_preserved_bullets 拒绝，职责不重叠）。
+GROWTH_MAX_NEW = 8
 GROWTH_INITIAL_MAX = 12
 
 
