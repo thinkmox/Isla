@@ -1,0 +1,4 @@
+# feeds 独立服务依赖（night27）：主仓 requirements.txt 零变化纪律——
+# 本文件只进 feeds 独立 venv（部署步安装），核心依赖与脆弱爬取依赖隔离。
+httpx>=0.27
+# playwright（night27-xhs-browser 步追加；Chromium 二进制安装归 deploy 步）

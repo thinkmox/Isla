@@ -1,0 +1,24 @@
+{
+  "enabled": true,
+  "user_agent": "isla-feeds/1.0",
+  "hotlist": {
+    "enabled": true,
+    "limit": 10,
+    "interval_hours": 12
+  },
+  "search": {
+    "enabled": false,
+    "interval_hours": 12,
+    "max_queries_per_run": 2
+  },
+  "feed": {
+    "enabled": false,
+    "interval_hours": 4,
+    "limit": 15
+  },
+  "fixed_queries": [],
+  "quiet_hours": "23:00-08:00",
+  "round_quota": 20,
+  "history_path": "data/feeds-query-history.json",
+  "circuit_hours": 24
+}
