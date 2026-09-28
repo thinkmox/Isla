@@ -217,6 +217,22 @@ class TestLogin:
             [{"name": "z_c0", "value": "2|1:0|10:..."}], "zhihu") is True
         assert login_mod.logged_in([], "zhihu") is False
 
+    def test_logged_in_baseline_change_semantics(self):
+        """night27 上线当晚实测修复：小红书匿名访客也发 web_session
+        （38 字符追踪会话）——真实登录判据=值相对基线变化，基线判据
+        对知乎（匿名无 z_c0）天然兼容。"""
+        anon = [{"name": "web_session", "value": "anon123"}]
+        # 匿名值等于基线：不算登录（旧判定在此误报 True）
+        assert login_mod.logged_in(anon, "xhs",
+                                   baseline_value="anon123") is False
+        # 扫码后值变化：登录
+        assert login_mod.logged_in(anon, "xhs",
+                                   baseline_value="old456") is True
+        # 知乎基线为空串：z_c0 出现即登录（兼容）
+        assert login_mod.logged_in(
+            [{"name": "z_c0", "value": "2|1:0|10:..."}], "zhihu",
+            baseline_value="") is True
+
     def test_logged_in_unknown_platform_fails_loud(self):
         with pytest.raises(ValueError):
             login_mod.logged_in([], "weibo")

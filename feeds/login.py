@@ -46,14 +46,24 @@ POLL_INTERVAL_S = 3.0
 DEFAULT_TIMEOUT_S = 180.0
 
 
-def logged_in(cookies: list[dict], platform: str) -> bool:
-    """cookie 列表 → 是否已登录（含登录标记 cookie 且非空值）。"""
+def logged_in(cookies: list[dict], platform: str,
+              baseline_value: str = "") -> bool:
+    """cookie 列表 → 是否已登录（含登录标记 cookie 且非空值）。
+
+    baseline_value：登录前采集的标记 cookie 值（run 启动页加载后采
+    集）。小红书对匿名访客也发 web_session（38 字符追踪会话）——只
+    判「存在且非空」会把匿名态误报为已登录（night27 上线当晚实测踩
+    坑），真实登录的判据是**值相对基线发生变化**。知乎 z_c0 匿名态
+    不存在（基线为空串），基线判据天然兼容两平台。
+    """
     marker = LOGIN_COOKIE_MARKERS.get(platform)
     if not marker:
         raise ValueError(f"未知平台: {platform!r}（须为 {PLATFORMS}）")
     for cookie in cookies or []:
-        if str(cookie.get("name") or "") == marker \
-                and str(cookie.get("value") or "").strip():
+        if str(cookie.get("name") or "") != marker:
+            continue
+        value = str(cookie.get("value") or "").strip()
+        if value and value != str(baseline_value or "").strip():
             return True
     return False
 
@@ -87,13 +97,22 @@ def run(platform: str, profile: str | Path | None = None,
         page.goto(LOGIN_URLS[platform], timeout=30000,
                   wait_until="domcontentloaded")
         page.wait_for_timeout(2500)
+        # 基线在出码前采集：登录判据=标记 cookie 值相对基线变化
+        # （小红书匿名访客也发 web_session，只判存在会误报——night27
+        # 上线当晚实测踩坑后修复）
+        baseline = next(
+            (str(c.get("value") or "")
+             for c in page.context.cookies()
+             if str(c.get("name") or "")
+             == LOGIN_COOKIE_MARKERS[platform]), "")
         page.screenshot(path=str(screenshot), full_page=True)
         print(f"[login] QR 截图已落盘：{screenshot}")
         print(f"[login] 请用 owner 手机扫码完成登录"
               f"（平台={platform}，轮询窗口 {timeout_s:.0f}s）")
         try:
             while time.monotonic() < deadline:
-                if logged_in(page.context.cookies(), platform):
+                if logged_in(page.context.cookies(), platform,
+                             baseline_value=baseline):
                     print(f"[login] 登录成功：cookie 已落 profile "
                           f"{profile_path}")
                     return True
