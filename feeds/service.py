@@ -48,7 +48,8 @@ DEFAULT_CONFIG: dict = {
     "user_agent": "isla-feeds/1.0",
     "hotlist": {"enabled": True, "limit": 10, "interval_hours": 12},
     "search": {"enabled": False, "interval_hours": 12,
-               "max_queries_per_run": 2},
+               "max_queries_per_run": 2,
+               "zhihu": {"enabled": True}, "xhs": {"enabled": False}},
     "feed": {"enabled": False, "interval_hours": 4, "limit": 15},
     "fixed_queries": [],
     "quiet_hours": "23:00-08:00",
@@ -258,7 +259,11 @@ class FeedsService:
     # ── 适配器接线（search 归 step2 查询词源；feed 归 step3） ────
 
     def _adapters(self) -> dict:
-        """已接线模式表（enabled 配置过滤）。"""
+        """已接线模式表（enabled 配置过滤）。四个内部适配器键对应三
+        个访问模式（热榜/主动搜/随机刷——主动搜在知乎与小红书两平台
+        各自独立熔断键，单源熔断语义更准）：hotlist（知乎热榜）/
+        search（知乎搜索）/xhs_search（小红书搜索，查询词源同知乎）/
+        feed（小红书随机刷）。"""
         adapters: dict = {}
         if not self._config.get("enabled", True):
             return adapters
@@ -267,11 +272,21 @@ class FeedsService:
             adapters["hotlist"] = self._run_hotlist
         search_cfg = dict(self._config.get("search") or {})
         if search_cfg.get("enabled", False):
-            adapters["search"] = self._run_search
+            if dict(search_cfg.get("zhihu") or {}).get("enabled", True):
+                adapters["search"] = self._run_search
+            if dict(search_cfg.get("xhs") or {}).get("enabled", False):
+                adapters["xhs_search"] = self._run_xhs_search
         feed_cfg = dict(self._config.get("feed") or {})
         if feed_cfg.get("enabled", False):
-            adapters["feed"] = self._run_feed  # step3 实现
+            adapters["feed"] = self._run_feed
         return adapters
+
+    def _profile_dir(self, platform: str) -> Path:
+        """平台持久化 profile 目录（cookie 跨重启复用；gitignore 面）。"""
+        import feeds.xhs
+        root = self._config.get("profile_root")
+        return feeds.xhs.profile_dir(
+            platform, root=root if root else None)
 
     def _run_hotlist(self, now: float, budget: int) -> list:
         limit = int((self._config.get("hotlist") or {}).get("limit",
@@ -279,9 +294,23 @@ class FeedsService:
         return feeds.zhihu.hotlist_entries(now=now, limit=limit)
 
     def _run_search(self, now: float, budget: int) -> list:
-        """搜索一路：查询词生成（兴趣节+固定词，去近期已搜）→ 逐词
-        搜索 → 合并条目（各自携带 query 字段）。词表空 → 本轮跳过
-        （fetched=0 非失败，不触发熔断计数）。"""
+        """知乎搜索一路：查询词生成（兴趣节+固定词，去近期已搜）→
+        逐词搜索 → 合并条目（各自携带 query 字段）。词表空 → 本轮
+        跳过（fetched=0 非失败，不触发熔断计数）。"""
+        return self._search_round(feeds.zhihu.search_entries, now,
+                                  zhihu_platform=True)
+
+    def _run_xhs_search(self, now: float, budget: int) -> list:
+        """小红书搜索一路：查询词源同知乎 feeds/queries.py。"""
+        import feeds.xhs
+        profile = self._profile_dir("xhs")
+        return self._search_round(
+            lambda query, now: feeds.xhs.search_entries(query, profile),
+            now, zhihu_platform=False)
+
+    def _search_round(self, search_fn, now: float,
+                      zhihu_platform: bool) -> list:
+        """查询词生成 + 逐词搜索共用骨架（两平台同词源同去重账本）。"""
         from feeds.queries import QueryHistory, queries_for_search
         search_cfg = dict(self._config.get("search") or {})
         max_queries = int(search_cfg.get("max_queries_per_run", 2) or 2)
@@ -295,11 +324,21 @@ class FeedsService:
             self._rng, max_count=max_queries)
         entries: list[dict] = []
         for query in queries:
-            entries.extend(feeds.zhihu.search_entries(query, now=now))
+            if zhihu_platform:
+                entries.extend(search_fn(query, now=now))
+            else:
+                entries.extend(search_fn(query, now))
         return entries
 
     def _run_feed(self, now: float, budget: int) -> list:
-        raise RuntimeError("随机刷适配器归 night27-xhs-browser（step3）")
+        """小红书随机刷一路：探索 feed 取卡 + 前几条详情+高赞评论
+        enrich（limit 承载 10~20 条语义；风控信号经 RiskControlSignal
+        立即熔断该源）。"""
+        import feeds.xhs
+        feed_cfg = dict(self._config.get("feed") or {})
+        limit = min(20, max(10, int(feed_cfg.get("limit", 15) or 15)))
+        # 10~20 条语义在 service 面夹紧（配置越界只靠向区间端点）
+        return feeds.xhs.browse_feed(self._profile_dir("xhs"), limit=limit)
 
     # ── 常驻调度循环 ─────────────────────────────────────────────
 
@@ -309,10 +348,10 @@ class FeedsService:
         return quota if quota > 0 else 10 ** 9
 
     def _interval_seconds(self, mode: str) -> float:
-        cfg = dict(self._config.get(mode) or {})
-        hours = float(cfg.get("interval_hours",
-                              DEFAULT_CONFIG.get(mode, {}).get(
-                                  "interval_hours", 12)) or 12)
+        key = "search" if mode == "xhs_search" else mode  # 随主动搜节奏
+        cfg = dict(self._config.get(key) or {}) \
+            or dict(DEFAULT_CONFIG.get(key) or {})
+        hours = float(cfg.get("interval_hours") or 12)
         base = hours * 3600
         jitter = self._rng.uniform(-0.2, 0.2)  # ±20% 抖动防固定节拍
         return base * (1.0 + jitter)

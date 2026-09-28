@@ -9,7 +9,9 @@
   "search": {
     "enabled": false,
     "interval_hours": 12,
-    "max_queries_per_run": 2
+    "max_queries_per_run": 2,
+    "zhihu": { "enabled": true },
+    "xhs": { "enabled": false }
   },
   "feed": {
     "enabled": false,
