@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import uuid
 from datetime import datetime
@@ -110,6 +111,7 @@ _SCHEMA = [
         created_at TEXT NOT NULL,
         last_reviewed_at TEXT,
         share_decision TEXT,
+        proposal_json TEXT,
         UNIQUE (origin, question_key, created_at)
     )
     """,
@@ -234,6 +236,8 @@ class ExplorationStore:
         intent = dict(row)
         intent["related_memory_ids"] = json.loads(
             intent.get("related_memory_ids") or "[]")
+        intent["proposal"] = (json.loads(intent["proposal_json"])
+                              if intent.get("proposal_json") else None)
         return intent
 
     def _get_intent_row(self, intent_id: str):
@@ -273,10 +277,14 @@ class ExplorationStore:
                       why_now: str, related_memory_ids=None,
                       importance: float | None = None,
                       uncertainty: float | None = None,
+                      proposal: dict | None = None,
                       now: float | None = None) -> dict:
         """创建探索意图（proposed）。字段校验 fail-loud；幂等：同
         origin+归一化 question 在活跃窗口内且既有意图活跃 → 返回原
-        意图（dedup=True，零插入）。"""
+        意图（dedup=True，零插入）。proposal 为提案产物
+        （parse_intent_proposal 输出——initial_belief/stop_condition/
+        worth_telling/priority 溯源落库，可追溯链路的「为什么想了解」
+        一环）。"""
         if track not in TRACKS:
             raise ValueError(f"track 非法: {track!r}（合法: {TRACKS}）")
         if origin not in ORIGINS:
@@ -307,12 +315,14 @@ class ExplorationStore:
         self._conn.execute(
             "INSERT INTO exploration_intents (intent_id, track, origin,"
             " question, question_key, why_now, related_memory_ids,"
-            " importance, uncertainty, status, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'proposed', ?)",
+            " importance, uncertainty, status, created_at, proposal_json)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'proposed', ?, ?)",
             (intent_id, track, origin, question, qkey, why_now,
              json.dumps([str(m) for m in (related_memory_ids or [])],
                         ensure_ascii=False),
-             importance, uncertainty, now_iso))
+             importance, uncertainty, now_iso,
+             json.dumps(proposal, ensure_ascii=False)
+             if proposal is not None else None))
         self._conn.commit()
         return {"intent_id": intent_id, "status": "proposed",
                 "dedup": False}
@@ -539,3 +549,167 @@ class ExplorationStore:
         sql += " ORDER BY created_at, candidate_id"
         return [dict(r) for r in
                 self._conn.execute(sql, params).fetchall()]
+
+
+# ── 意图提案面（night28-intent-proposal）────────────────────────
+# 独立 system 提示词（night26 drift canary 先例：插件内结构化任务不
+# 入戏、不带 VEDA 人格）。LLM 只出结构化块；解析+字段校验 fail-closed
+# ——解析失败/字段缺/枚举非法=无意图（None），绝不静默采信、绝不强
+# 行创建（宁缺毋滥）。
+
+INTENT_PROPOSAL_SYSTEM = (
+    "你是探索决策器，负责判断当前是否产生了值得探索的问题。"
+    "只依据给出的材料判断：没有明确问题时必须如实输出无意图标记，"
+    "绝不强行编造问题、绝不为了探索而探索。"
+    "只输出一个 <exploration_proposal> 结构化块，不输出任何其他内容。"
+    "块内每行一个字段（键后跟冒号），字段值写在同一行。"
+)
+
+_PROPOSAL_BLOCK_RE = re.compile(
+    r"<exploration_proposal>(.*?)</exploration_proposal>", re.DOTALL)
+
+def build_intent_proposal_prompt(
+        *, conversation_summary: str, related_memory: str = "",
+        unfinished_explorations: str = "",
+        self_interests: str = "",
+        last_reflection: str = "") -> str:
+    """提案 prompt：输入=当前对话摘要+相关记忆+未完成探索+SELF 长期
+    关注+上次反思（读端全部装配闭包注入，缺段标注留空）。要求输出：
+    question/why_now/track/initial_belief/stop_condition/worth_telling
+    ——无明确问题时显式输出 has_intent: no。"""
+    sections = [
+        ("当前对话摘要", conversation_summary),
+        ("相关长期记忆", related_memory),
+        ("未完成的探索", unfinished_explorations),
+        ("SELF 中的长期关注", self_interests),
+        ("上一次探索的反思", last_reflection),
+    ]
+    material = "\n".join(
+        f"【{name}】\n{(text or '').strip() or '（无）'}"
+        for name, text in sections)
+    return (
+        f"{material}\n\n"
+        "判断当前是否产生了值得探索的问题。如果有，只提出一个问题，"
+        "并按以下格式输出：\n"
+        "<exploration_proposal>\n"
+        "has_intent: yes\n"
+        "question: 要探索的问题（一句话）\n"
+        "why_now: 为什么现在值得探索\n"
+        "track: relationship 或 independent（relationship=与用户/共同"
+        "经历/用户项目/长期对话主题相关；independent=自有关注）\n"
+        "initial_belief: 搜索前的初始判断（你目前倾向怎么认为）\n"
+        "stop_condition: 需要什么证据才能停止探索\n"
+        "worth_telling: yes 或 no（是否值得之后告诉用户）\n"
+        "</exploration_proposal>\n"
+        "没有明确问题时输出同样的块但第一行为 has_intent: no，"
+        "其余字段留空。优先级参考（无需输出）：用户当前明确关切 > "
+        "用户长期项目未解决问题 > 过往对话矛盾/未知/反复主题 > "
+        "你自己的长期兴趣 > 低兴趣随机探索。"
+    )
+
+
+def _parse_key_values(block: str) -> dict:
+    """键值行解析：键后跟半角冒号或全角冒号，值取该行剩余部分。"""
+    fields: dict = {}
+    for line in block.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        for sep in (":", "："):
+            if sep in line:
+                key, _, value = line.partition(sep)
+                key = key.strip()
+                if key and " " not in key:
+                    fields[key] = value.strip()
+                break
+    return fields
+
+
+def parse_intent_proposal(text: str) -> dict | None:
+    """提案结构化解析（fail-closed）：块缺失/has_intent 非 yes/
+    question/why_now/stop_condition 空/track 非法 → None（=无意图，
+    绝不强行创建）。initial_belief/worth_telling 宽容（缺省空串/no
+    ——校验清单只锁定前四项硬字段）。"""
+    raw = str(text or "")
+    m = _PROPOSAL_BLOCK_RE.search(raw)
+    if m is None:
+        return None
+    fields = _parse_key_values(m.group(1))
+    if fields.get("has_intent", "").strip().lower() != "yes":
+        return None  # 显式无意图标记（或其他值一律按无意图处理）
+    question = fields.get("question", "").strip()
+    why_now = fields.get("why_now", "").strip()
+    stop_condition = fields.get("stop_condition", "").strip()
+    track = fields.get("track", "").strip()
+    if not question or not why_now or not stop_condition:
+        return None
+    if track not in TRACKS:
+        return None
+    return {
+        "question": question,
+        "why_now": why_now,
+        "track": track,
+        "initial_belief": fields.get("initial_belief", "").strip(),
+        "stop_condition": stop_condition,
+        "worth_telling": (
+            "yes" if fields.get("worth_telling", "").strip().lower()
+            == "yes" else "no"),
+    }
+
+
+# ── 探索选择面（五档优先级 + 四行动决策）────────────────────────
+
+# 五档选择优先级（PLAN-subjective-exploration §2；档位由调用方依
+# origin/上下文给定——排序纯函数不感知来源细节）：
+PRIORITY_TIERS = (
+    "user_current_concern",        # 1 用户当前明确关切
+    "user_project_unresolved",     # 2 用户长期项目未解决问题
+    "past_contradiction_recurring",  # 3 过往矛盾/未知/反复主题
+    "isla_long_term_interest",     # 4 Isla 长期兴趣
+    "low_interest_random",         # 5 低兴趣随机探索
+)
+
+
+def select_proposal(candidates: list) -> dict | None:
+    """每轮最多批准一个：按五档优先级取最高档候选（同档取先到者，
+    稳定排序）。candidates 元素={"proposal": 提案 dict, "priority":
+    档位}；空表 → None；非法档位 ValueError fail-loud。"""
+    best = None
+    best_rank = len(PRIORITY_TIERS)
+    for candidate in candidates or []:
+        priority = candidate.get("priority")
+        if priority not in PRIORITY_TIERS:
+            raise ValueError(
+                f"探索优先级非法: {priority!r}（合法: {PRIORITY_TIERS}）")
+        rank = PRIORITY_TIERS.index(priority)
+        if best is None or rank < best_rank:
+            best = candidate
+            best_rank = rank
+    return best
+
+
+# 四行动决策（§2 探索代理必须能选）：映射意图状态迁移——搜索=approved
+# 进队列/暂缓=deferred/继续观察=proposed 保持（零迁移）/放弃=abandoned。
+INTENT_ACTIONS = ("search", "defer", "observe", "abandon")
+ACTION_TO_STATUS = {
+    "search": "approved",
+    "defer": "deferred",
+    "observe": None,        # 保持 proposed（不迁移）
+    "abandon": "abandoned",
+}
+
+
+def apply_intent_action(store: ExplorationStore, intent_id: str,
+                        action: str, *, now: float | None = None) -> dict:
+    """四行动决策落地：search/defer/abandon 经状态机迁移（非法路径
+    由状态机 fail-loud），observe 保持 proposed 原样返回。"""
+    if action not in INTENT_ACTIONS:
+        raise ValueError(
+            f"探索行动非法: {action!r}（合法: {INTENT_ACTIONS}）")
+    target = ACTION_TO_STATUS[action]
+    if target is None:
+        intent = store.get_intent(intent_id)
+        if intent is None:
+            raise ValueError(f"意图不存在: {intent_id}")
+        return intent
+    return store.set_intent_status(intent_id, target, now=now)
