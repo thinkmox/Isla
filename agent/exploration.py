@@ -951,3 +951,81 @@ def finalize_reflection(parsed: dict, *, evidence: list,
         "share_suggestion": parsed.get("share_suggestion", "background"),
         "gates": gates,
     }
+
+
+# ── 分享决策面（night28-share）──────────────────────────────────
+# 把「分享」从「探索完成」中拆开（§4）：探索完成后单独决策——share/
+# audience/timeliness/reason/opening/confidence 结构化输出+校验；
+# 低置信度/纯随机兴趣/未完成探索强制后台（强制逻辑归插件，此处只
+# 出契约面）。决策照记（share=False 同样入 share_decisions 表）。
+
+SHARE_DECISION_SYSTEM = (
+    "你是分享决策器，负责判断一次探索的发现是否值得主动告诉用户。"
+    "只依据给出的探索记录判断：不值得打扰就如实决定不分享，绝不为了"
+    "分享而分享。只输出一个 <exploration_share> 结构化块，不输出任何"
+    "其他内容。块内每行一个字段（键后跟冒号），字段值写在同一行。"
+)
+
+_SHARE_BLOCK_RE = re.compile(
+    r"<exploration_share>(.*?)</exploration_share>", re.DOTALL)
+
+
+def build_share_prompt(intent: dict, finalized: dict) -> str:
+    """分享决策 prompt：探索记录（问题/初始判断/判断变化/看到了什么/
+    剩余未知/复盘建议）→ 六字段决策。要求说明与用户、共同主题或
+    Isla 长期关注的关系（§4：探索分享可不依赖用户刚发消息，但必须
+    说明关系）。"""
+    proposal = intent.get("proposal") or {}
+    return (
+        f"【探索问题】{intent.get('question') or ''}\n"
+        f"【轨】{intent.get('track') or ''}（relationship=与用户/共同"
+        f"主题相关；independent=自有关注）\n"
+        f"【我原来以为】{finalized.get('initial_belief') or '（无）'}\n"
+        f"【后来看到】{finalized.get('observed') or '（无）'}\n"
+        f"【判断是否改变】{finalized.get('belief_change') or '（无）'}\n"
+        f"【仍然未知】{finalized.get('remaining_uncertainty') or '（无）'}\n"
+        f"【复盘建议】{finalized.get('share_suggestion') or 'background'}\n\n"
+        "决定是否主动分享：\n"
+        "<exploration_share>\n"
+        "share: yes|no\n"
+        "audience: user|session|internal\n"
+        "timeliness: now|later（是否现在分享）\n"
+        "reason: 为什么此时值得（或不值得）打扰——须说明与用户、共同"
+        "主题或长期关注的关系\n"
+        "opening: 用什么自然方式引入（一句话）\n"
+        "confidence: high|medium|low（证据是否足够）\n"
+        "</exploration_share>\n"
+        "纪律：低置信度、纯随机兴趣（低优先档来源）和未完成的探索"
+        "只应决定后台记录，不应打扰用户。"
+    )
+
+
+def parse_share_decision(text: str) -> dict | None:
+    """分享决策结构化解析（fail-closed）：块缺失/share 字段缺失/
+    audience/timeliness/confidence 枚举外 → None（=不分享，绝不静默
+    采信）。reason/opening 宽容（缺省空串）。"""
+    raw = str(text or "")
+    m = _SHARE_BLOCK_RE.search(raw)
+    if m is None:
+        return None
+    fields = _parse_key_values(m.group(1))
+    share_raw = fields.get("share", "").strip().lower()
+    if share_raw not in ("yes", "no"):
+        return None
+    audience = fields.get("audience", "").strip()
+    timeliness = fields.get("timeliness", "").strip()
+    confidence = fields.get("confidence", "").strip()
+    if audience not in AUDIENCES:
+        return None
+    if timeliness not in TIMELINESS:
+        return None
+    if confidence not in CONFIDENCE_LEVELS:
+        return None
+    return {
+        "share": share_raw == "yes",
+        "audience": audience,
+        "timeliness": timeliness,
+        "reason": fields.get("reason", "").strip(),
+        "opening": fields.get("opening", "").strip(),
+        "confidence": confidence,
+    }

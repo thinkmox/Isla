@@ -35,13 +35,16 @@ from typing import Callable, Optional
 from agent.exploration import (
     INTENT_PROPOSAL_SYSTEM,
     REFLECTION_SYSTEM,
+    SHARE_DECISION_SYSTEM,
     ExplorationStore,
     apply_intent_action,
     build_intent_proposal_prompt,
     build_reflection_prompt,
+    build_share_prompt,
     finalize_reflection,
     parse_intent_proposal,
     parse_reflection,
+    parse_share_decision,
 )
 from agent.plugins.base import Plugin, PluginContext, TurnHandle
 from agent.plugins.builtin.wake_plugin import (
@@ -49,6 +52,7 @@ from agent.plugins.builtin.wake_plugin import (
     WakePlugin,
 )
 from agent.proactive_governance import ProactiveGovernance
+from bus.events import InboundMessage
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +81,26 @@ CYCLE_REVIEWING = "reviewing"
 CYCLE_NO_REVIEW = "no_review"
 CYCLE_REFLECTION_UNAVAILABLE = "reflection_unavailable"
 CYCLE_REFLECTED = "reflected"
+# 分享结果常量（night28-share）
+CYCLE_SHARED = "shared"
+
+# 探索主体性分享模板（PLAN-subjective-exploration §4 三句式骨架参数
+# 化；措辞从 wake 的「主动分享任务」任务化模板改为探索主体性——
+# 断言不含「主动分享任务」，测试钉住）：
+# 我刚才在继续想我们之前提到的 X。我原本以为 Y，后来查到 Z，发现
+# 这个判断可能不完整。这件事未必现在有用，但我觉得值得告诉你。
+SHARE_TEMPLATE = (
+    "我刚才在继续想我们之前提到的{topic}。"
+    "我原本以为{initial_belief}，后来查到{observed}，"
+    "发现这个判断可能不完整。"
+    "这件事未必现在有用，但我觉得值得告诉你。"
+)
+
+# 分享消息 metadata 必带五键（system-generated 不伪装用户对话——
+# 整理器凭 programmatic/source_kind 识别系统生成）：
+# programmatic / source_kind / intent_id / exploration_track /
+# share_reason
+SHARE_SOURCE_KIND = "exploration"
 
 # 每轮每意图证据落库上限（条目多于预算时按序截断——证据是复盘原料
 # 不是全集，min_evidence 门槛管下限、本预算管上限）
@@ -458,7 +482,148 @@ class ExplorationPlugin(Plugin):
             "[exploration] 意图 %s 复盘完成（next=%s kind=%s 闸=%s）",
             intent["intent_id"], finalized["next_action"],
             finalized["result_kind"], finalized["gates"] or "无")
-        return CYCLE_REFLECTED
+        # 分享决策（night28-share）：探索完成后单独决策——completed
+        # 意图才有积极分享资格；deferred（未完成）/abandoned 一律后台
+        refreshed = store.get_intent(intent["intent_id"])
+        decision = await self._decide_and_share(refreshed, finalized, now)
+        return CYCLE_SHARED if decision == "shared" else CYCLE_REFLECTED
+
+    # ── share：分享决策与治理接线（night28-share）─────────────────
+
+    @staticmethod
+    def _priority_tier(proposal: dict) -> str:
+        """结构化档位推导（选择优先级五档的插件面映射；select_
+        proposal 仍是排序权威，此处供分享治理判定「纯随机兴趣」）：
+        relationship+worth_telling=yes→user_current_concern /
+        relationship+no→past_contradiction_recurring /
+        independent+yes→isla_long_term_interest /
+        independent+no→low_interest_random（纯随机兴趣——分享强制
+        后台）。"""
+        proposal = proposal or {}
+        track = proposal.get("track") or ""
+        worth = (proposal.get("worth_telling") or "no") == "yes"
+        if track == "relationship":
+            return "user_current_concern" if worth \
+                else "past_contradiction_recurring"
+        return "isla_long_term_interest" if worth \
+            else "low_interest_random"
+
+    def _share_target(self) -> tuple:
+        """分享目标：白名单第一项（wake 同款主通道语义）。"""
+        targets = self._governance.targets
+        if not targets:
+            raise ValueError("探索分享目标未配置（schedule_targets 空）")
+        channel, _, chat_id = str(targets[0]).partition(":")
+        if not channel or not chat_id:
+            raise ValueError(
+                f"探索分享目标格式非法: {targets[0]!r}")
+        return channel, chat_id
+
+    def _force_background_reasons(self, decision: dict,
+                                  intent_status: str, tier: str) -> list:
+        """强制后台清单（全部满足才允许积极分享）：低置信度/纯随机
+        兴趣（independent 低优先档来源）/未完成探索。"""
+        reasons = []
+        if decision.get("confidence") == "low":
+            reasons.append("低置信度")
+        if tier == "low_interest_random":
+            reasons.append("纯随机兴趣（低优先档来源）")
+        if intent_status != "completed":
+            reasons.append(f"未完成探索（{intent_status}）")
+        return reasons
+
+    async def _decide_and_share(self, intent: dict, finalized: dict,
+                                now: float) -> str:
+        """分享决策 + 推送 + 治理记账。决策照记（share_decisions 表
+        含 share=False 后台记录）；推送面走 wake 同款 programmatic
+        注入（完整 _process 管线进记忆），metadata 必带五键。"""
+        store = self.store
+        intent_id = intent["intent_id"]
+        tier = self._priority_tier(intent.get("proposal") or {})
+        decision = None
+        if self._ctx is not None:
+            prompt = build_share_prompt(intent, finalized)
+            response = await self._ctx.provider.chat(
+                messages=[{"role": "user", "content": prompt}],
+                tools=[], model=self._ctx.model,
+                max_tokens=self._ctx.max_tokens,
+                system=SHARE_DECISION_SYSTEM)
+            decision = parse_share_decision(response.content or "")
+        if decision is None:
+            # 解析失败=不分享（绝不静默采信），照记后台
+            decision = {"share": False, "audience": "internal",
+                        "timeliness": "later",
+                        "reason": "分享决策解析失败，按不分享处理",
+                        "opening": "", "confidence": "low"}
+        forced = self._force_background_reasons(decision,
+                                                intent.get("status", ""),
+                                                tier)
+        if forced:
+            decision = dict(decision, share=False, timeliness="later",
+                            reason="；".join(
+                                [decision["reason"]]
+                                + [f"强制后台：{r}" for r in forced]))
+        gate_note = ""
+        push_allowed = bool(decision["share"]) \
+            and self._share_mode == "active"
+        if push_allowed:
+            # 治理闸（继承全部主动消息治理）：探索独立日上限 + 全局
+            # 每日上限 + 全局冷却（静音窗已在周期入口拦截）
+            today = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
+            if 0 < self._daily_cap <= self._share_counts.get(today, 0):
+                push_allowed = False
+                gate_note = (f"gated: 探索日上限 "
+                             f"{self._share_counts.get(today, 0)}/"
+                             f"{self._daily_cap}")
+            elif self._governance.daily_cap_active(now):
+                push_allowed = False
+                gate_note = (f"gated: 全局日上限 "
+                             f"{self._governance.pushes_today(now)}/"
+                             f"{self._governance.daily_cap}")
+            elif self._governance.cooldown_active(now):
+                push_allowed = False
+                gate_note = "gated: 全局冷却"
+        if push_allowed:
+            channel, chat_id = self._share_target()
+            content = SHARE_TEMPLATE.format(
+                topic=intent.get("question") or "之前的话题",
+                initial_belief=finalized.get("initial_belief") or "不太确定",
+                observed=finalized.get("observed") or "一些新的资料")
+            await self._ctx.bus.publish_inbound(InboundMessage(
+                channel=channel, sender="exploration", chat_id=chat_id,
+                content=content,
+                metadata={
+                    "programmatic": True,
+                    "source_kind": SHARE_SOURCE_KIND,
+                    "intent_id": intent_id,
+                    "exploration_track": intent.get("track") or "",
+                    "share_reason": decision["reason"] or gate_note,
+                },
+            ))
+            self._governance.mark_pushed(now)  # 共账本（全局冷却+全局日上限）
+            self._share_counts[today] = \
+                self._share_counts.get(today, 0) + 1  # 独立日计数
+            logger.info("[exploration] 意图 %s 主动分享（%s 轨，%s）",
+                        intent_id, intent.get("track"), decision["reason"])
+        else:
+            if decision["share"] and not gate_note \
+                    and self._share_mode != "active":
+                gate_note = f"passive 模式后台记录（{self._share_mode}）"
+            logger.info("[exploration] 意图 %s 后台记录（share=%s %s）",
+                        intent_id, decision["share"],
+                        gate_note or decision["reason"])
+        store.record_share_decision(
+            intent_id, share=decision["share"],
+            audience=decision["audience"],
+            timeliness=("later" if (gate_note or not decision["share"])
+                        else decision["timeliness"]),
+            reason="；".join(x for x in (decision["reason"], gate_note)
+                             if x),
+            opening=decision["opening"],
+            confidence=decision["confidence"], now=now)
+        return "shared" if (decision["share"] and
+                            self._share_mode == "active" and not gate_note
+                            and not forced) else "background"
 
     def _same_focus_count(self, intent: dict) -> int:
         """同关注独立探索数（四条件①）：同归一化问题的意图总数
