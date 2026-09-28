@@ -338,15 +338,20 @@ def test_scenario_f_contract_inspect():
     assert defaults["drift_log_path"] is None
     assert defaults["veda_text_provider"] is None
 
-    # WakePlugin：旧参序不变，keywords_provider 追加且默认 None
+    # WakePlugin：旧参序不变，keywords_provider 追加且默认 None；
+    # night27-wake-anti-echo 尾部追加 serendipity_every（默认 3，
+    # 0/负=关——构造面契约演进，计划内 sanction，NOTES 登记）
     wake_params = list(inspect.signature(WakePlugin.__init__).parameters)
     assert wake_params[1:8] == [
         "targets", "governance", "wake_state", "eventmail", "clock",
         "daily_cap", "quiet_hours",
     ]
-    assert wake_params[8:] == ["keywords", "keywords_provider"]
+    assert wake_params[8:] == ["keywords", "keywords_provider",
+                               "serendipity_every"]
     assert inspect.signature(
         WakePlugin.__init__).parameters["keywords_provider"].default is None
+    assert inspect.signature(
+        WakePlugin.__init__).parameters["serendipity_every"].default == 3
 
     # 新模块均为纯函数/工具面，非插件
     import agent.persona_drift as pd

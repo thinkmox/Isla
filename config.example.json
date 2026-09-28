@@ -77,6 +77,7 @@
   "wake_daily_cap": 1,
   "wake_quiet_hours": "",
   "wake_interest_keywords": [],
+  "wake_serendipity_every": 3,
   "thinking_enabled": false,
   "show_thinking": false,
   "vision_enabled": false,

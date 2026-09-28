@@ -307,6 +307,7 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
                 quiet_hours=config.wake_quiet_hours,
                 keywords=config.wake_interest_keywords,
                 keywords_provider=keywords_provider,
+                serendipity_every=config.wake_serendipity_every,
             ))
 
     # 技能目录（night23-skills-loader）：skills.enabled 显式开启才装配

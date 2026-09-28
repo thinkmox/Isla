@@ -94,6 +94,11 @@ class Config:
     wake_daily_cap: int = 1
     wake_quiet_hours: str = ""
     wake_interest_keywords: list = field(default_factory=list)
+    # 反回音配额（night27-wake-anti-echo）：每 N 次分享强制 1 条随机
+    # 刷低兴趣匹配"意外发现"（回音壁防御，Pariser 2011/Sunstein）。
+    # 0/负 = 不启用（校验特例同 wake_daily_cap）；反回音只改分享选
+    # 品（选哪个），兴趣三档打分/池阈值/24h 滞留/每日上限/冷却全不动
+    wake_serendipity_every: int = 3
     # compaction（长对话压缩）：均有默认，数值参考
     context_window_tokens: int = 32768
     compaction_soft_limit_ratio: float = 0.74
@@ -259,6 +264,7 @@ class Config:
             wake_daily_cap=data.get("wake_daily_cap", 1),
             wake_quiet_hours=data.get("wake_quiet_hours", ""),
             wake_interest_keywords=list(data.get("wake_interest_keywords", [])),
+            wake_serendipity_every=data.get("wake_serendipity_every", 3),
             context_window_tokens=data.get("context_window_tokens", 32768),
             compaction_soft_limit_ratio=data.get("compaction_soft_limit_ratio", 0.74),
             compaction_keep_recent_tokens=data.get("compaction_keep_recent_tokens", 20000),
@@ -335,8 +341,9 @@ _BOOL_KEYS = (
     "persona_evolution_enabled", "persona_drift_watch_enabled",
 )
 # 正整数键（consolidation_every_turns / wake_daily_cap /
-# schedule_cooldown_seconds / schedule_daily_cap 除外：
-# 0/负数 = 不触发/不设上限/关闭冷却，见字段注释）
+# wake_serendipity_every / schedule_cooldown_seconds /
+# schedule_daily_cap 除外：0/负数 = 不触发/不设上限/关闭反回音/
+# 关闭冷却，见字段注释）
 _INT_KEYS = (
     "max_tokens", "max_iterations", "embedding_dimensions",
     "telegram_poll_timeout", "web_port", "context_window_tokens",
@@ -344,6 +351,7 @@ _INT_KEYS = (
     "consolidation_every_turns", "delivery_delta_bytes",
     "schedule_cooldown_seconds", "schedule_daily_cap", "wake_daily_cap",
     "subagent_max_active", "context_pressure_window_tokens",
+    "wake_serendipity_every",
 )
 _LIST_KEYS = (
     "telegram_allow_from", "telegram_allow_groups", "qq_allow_from",
@@ -380,6 +388,7 @@ def _validate(data: dict) -> None:
                 errors.append(
                     f"config.{key} 期望 int，实际 {type(v).__name__}")
             elif (key not in ("consolidation_every_turns", "wake_daily_cap",
+                              "wake_serendipity_every",
                               "schedule_cooldown_seconds",
                               "schedule_daily_cap")
                   and v <= 0):

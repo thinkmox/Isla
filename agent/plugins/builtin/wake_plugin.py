@@ -67,6 +67,16 @@ _INTEREST_HIT = 0.8
 _INTEREST_MISS = 0.3
 _INTEREST_NEUTRAL = 0.5
 
+# 反回音随机刷条目判定（night27-wake-anti-echo）：source 前缀 =
+# feeds 随机刷面（feeds:xhs_feed 等）→ mode=feed 语义。条目 mode
+# 字段不进 unsettled_content 消费面（payload 全量在信封里，wake 只
+# 读投影子集）——source 命名契约即判定位。
+FEED_SOURCE_PREFIX = "feeds:xhs_feed"
+
+
+def _is_feed_mode(source_id) -> bool:
+    return str(source_id or "").startswith(FEED_SOURCE_PREFIX)
+
 # programmatic 注入模板：LLM 复核揉进生成回合的授权语（对照偏离）。
 # night21 soft-tools-policy：分享从"凭摘要想象"升级为"读过再说"——
 # 结尾放开只读工具（web_fetch 读原文/inbox），推送与调度四件照剔。
@@ -96,7 +106,8 @@ class WakePlugin(Plugin):
                  clock: Callable[[], float] = time.time,
                  daily_cap: int = 1, quiet_hours: str = "",
                  keywords=None,
-                 keywords_provider: Optional[Callable[[], list]] = None) -> None:
+                 keywords_provider: Optional[Callable[[], list]] = None,
+                 serendipity_every: int = 3) -> None:
         # 共享治理（night14 wake14-governance）：与 SchedulerPlugin
         # 注入同一实例；未注入时自建（targets 白名单，冷却默认 3600s）
         self._governance = (
@@ -113,6 +124,11 @@ class WakePlugin(Plugin):
         # 默认 None 行为逐位不变；provider 存在时 _interest 取词优先走
         # provider，异常回退静态表（fail-open）。
         self._keywords_provider = keywords_provider
+        # 反回音配额（night27-wake-anti-echo）：每 N 次分享 1 次随机
+        # 刷低兴趣匹配"意外发现"；0/负=关闭（选品逐位同旧）。计数为
+        # 分享序列号（进程内存，重启归零）。
+        self._serendipity_every = max(0, int(serendipity_every))
+        self._share_seq = 0
         # 每日本地日期 → 已分享条数（进程内存计数；重启清零 = 宽松上
         # 限，池阈值/滞留/去重仍兜底）
         self._push_counts: dict = {}
@@ -294,10 +310,12 @@ class WakePlugin(Plugin):
             # 5. keyword 兴趣 → 一次性打分 → measure_pool
             events = []
             scores = []
+            interest_by_id: dict = {}
             for item in eligible:
+                interest = self._interest(item)
+                interest_by_id[item["mail_id"]] = interest
                 initial = build_initial_score(
-                    self._interest(item),
-                    has_published_at=True, wake_eligible=True)
+                    interest, has_published_at=True, wake_eligible=True)
                 events.append({
                     "id": item["mail_id"],
                     "source_id": item.get("source_id") or "unknown",
@@ -317,29 +335,54 @@ class WakePlugin(Plugin):
                     "[wake] 池不足（pool_mass=%.3f <= %.1f），继续攒料",
                     result.pool_mass, result.threshold)
                 return 0
-            # 6. 开口：rank top-1 → programmatic 注入（完整 _process）
-            ranked = rank_events(events, now=now_dt)
-            top = ranked[0]
-            source_item = next(
-                (i for i in eligible if i["mail_id"] == top["id"]), None)
+            # 6. 开口选品（night27-wake-anti-echo）：每 N 次分享 1 次
+            # 随机刷低兴趣匹配"意外发现"——回音壁防御只改"选哪个"，
+            # 不改"何时开口、开口几次"（池阈值/滞留/每日上限/冷却全不
+            # 动）；该批无随机刷条目 → 回退常规 top-1 且配额计数不推
+            # 进（名额顺延）。
+            slot = (self._serendipity_every > 0
+                    and (self._share_seq + 1) % self._serendipity_every
+                    == 0)
+            slot_used = False
+            source_item = None
+            if slot:
+                feed_items = [i for i in eligible
+                              if _is_feed_mode(i.get("source_id"))]
+                if feed_items:
+                    source_item = min(
+                        feed_items,
+                        key=lambda i: interest_by_id.get(i["mail_id"],
+                                                         1.0))
+                    slot_used = True
+            if source_item is None:
+                ranked = rank_events(events, now=now_dt)
+                top = ranked[0]
+                source_item = next(
+                    (i for i in eligible if i["mail_id"] == top["id"]),
+                    None)
             summary = (source_item.get("summary") or "").strip() or "（无摘要）"
+            item_id = source_item["mail_id"]
             channel, chat_id = self._share_target()
             await self._ctx.bus.publish_inbound(InboundMessage(
                 channel=channel, sender="wake", chat_id=chat_id,
                 content=_WAKE_TEMPLATE.format(
-                    title=source_item.get("title") or top["id"],
+                    title=source_item.get("title") or item_id,
                     summary=summary,
                     source=source_item.get("source_id") or "unknown"),
                 metadata={"programmatic": True,
-                          "job_id": f"wake:{top['id']}"},
+                          "job_id": f"wake:{item_id}"},
             ))
             # 7. 去重标记 + 全局冷却记账（scheduler 据此 defer）+ 结算
-            state.mark_seen(top["id"])
+            # + 反回音序列号（意外发现与常规分享各 +1；名额空放不推进）
+            state.mark_seen(item_id)
             self._governance.mark_pushed(now)
             state.finish_attempt("shared", now)
             self._push_counts[today] = self._push_counts.get(today, 0) + 1
-            logger.info("[wake] 分享 1 条（driver=%s pool_mass=%.3f）",
-                        result.driver_item_id, result.pool_mass)
+            if slot_used or not slot:
+                self._share_seq += 1
+            logger.info("[wake] 分享 1 条（driver=%s pool_mass=%.3f%s）",
+                        result.driver_item_id, result.pool_mass,
+                        " serendipity" if slot_used else "")
             return 1
         except Exception:
             state.finish_attempt("failed", now)
