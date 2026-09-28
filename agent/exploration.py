@@ -475,6 +475,15 @@ class ExplorationStore:
                                if reflection.get(key) else None)
         return reflection
 
+    def latest_reflection(self) -> dict | None:
+        """全局最近一次复盘（跨意图；提案 prompt「上次反思」读端）。"""
+        row = self._conn.execute(
+            "SELECT intent_id FROM exploration_reflections"
+            " ORDER BY reflection_id DESC LIMIT 1").fetchone()
+        if row is None:
+            return None
+        return self.get_reflection(row["intent_id"])
+
     # ── 分享决策 ─────────────────────────────────────────────────
 
     def record_share_decision(self, intent_id: str, *, share: bool,

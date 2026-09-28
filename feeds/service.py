@@ -340,6 +340,66 @@ class FeedsService:
         # 10~20 条语义在 service 面夹紧（配置越界只靠向区间端点）
         return feeds.xhs.browse_feed(self._profile_dir("xhs"), limit=limit)
 
+    # ── 按意图搜索入口（night28-exploration-plugin）──────────────
+
+    def execute_intent_search(self, query: str, limit: int = 5) -> dict:
+        """按已批准意图执行搜索：查询词由探索代理经 LLM 从意图生成
+        （intent_id/query/reason 萺探索面），本入口只执行——zhihu+xhs
+        按 enabled 配置，熔断语义复用（search/xhs_search 同键，与定时
+        抓取共账）。结果只返回给探索面落 exploration_evidence，**不进
+        eventmail 候选池**（兼容模式定时抓取的供池语义零改）。
+
+        返回 {"ok": bool, "entries": [...], "errors": [...]}——单平台
+        失败不拖另一平台（run_once 单源失败语义）；ok=是否拿到条目
+        （探索面空手而归也走复盘证据不足路径，不算异常）。"""
+        text = " ".join(str(query or "").split())
+        if not text:
+            return {"ok": False, "entries": [], "errors": ["空查询词"]}
+        limit = max(1, int(limit))
+        now = float(self._clock())
+        entries: list = []
+        errors: list = []
+
+        def _run(mode: str, fn) -> None:
+            if self._circuit.is_open(mode, now):
+                errors.append(
+                    f"{mode}: circuit_open {self._circuit.reason(mode)}")
+                return
+            try:
+                got = list(fn())[:limit]
+                self._circuit.record_success(mode)
+                entries.extend(got)
+            except RiskControlSignal as e:  # 风控：立即熔断不硬闯
+                self._circuit.record_failure(mode, now, str(e)[:200],
+                                             risk=True)
+                errors.append(f"{mode}: RiskControlSignal: {e}"[:200])
+            except Exception as e:  # 爬取面腐坏：连续失败达阈值熔断
+                self._circuit.record_failure(
+                    mode, now, f"{type(e).__name__}: {e}"[:200])
+                errors.append(f"{mode}: {type(e).__name__}: {e}"[:200])
+
+        search_cfg = dict(self._config.get("search") or {})
+        enabled_any = False
+        if self._config.get("enabled", True) and search_cfg.get(
+                "enabled", False):
+            if dict(search_cfg.get("zhihu") or {}).get("enabled", True):
+                enabled_any = True
+                _run("search", lambda: feeds.zhihu.search_entries(
+                    text, now=now))
+            if dict(search_cfg.get("xhs") or {}).get("enabled", False):
+                enabled_any = True
+
+                def _xhs():
+                    import feeds.xhs
+                    return feeds.xhs.search_entries(
+                        text, self._profile_dir("xhs"))
+
+                _run("xhs_search", _xhs)
+        if not enabled_any:
+            return {"ok": False, "entries": [],
+                    "errors": ["search 未启用（feeds 配置）"]}
+        return {"ok": bool(entries), "entries": entries, "errors": errors}
+
     # ── 常驻调度循环 ─────────────────────────────────────────────
 
     def _round_quota(self) -> int:

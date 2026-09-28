@@ -310,6 +310,51 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
                 serendipity_every=config.wake_serendipity_every,
             ))
 
+        # 探索闭环（night28-exploration-plugin）：exploration_enabled
+        # 且 schedule_targets 非空才装配（默认关零回归——纯新增模块
+        # 不注册不建库）。governance 共享同一实例（scheduler/wake/
+        # exploration 三消费者同账本）；记忆/SELF 读端经装配闭包注入
+        # （night26 keywords_provider 先例——agent/memory 与 loop 零
+        # 触碰）；查询历史与 feeds 定时抓取同一账本文件；feeds 服务
+        # 复用现有 eventmail 实例进料。静音窗复用 wake_quiet_hours
+        # 同值（装配点传递，不加新键）。
+        if config.exploration_enabled:
+            from agent.exploration import ExplorationStore
+            from agent.plugins.builtin.exploration_plugin import (
+                ExplorationPlugin,
+            )
+            from feeds.queries import DEFAULT_HISTORY_PATH, QueryHistory
+            from feeds.service import FeedsService, load_config
+            from feeds.store import FeedStore
+
+            feeds_cfg, _feeds_from = load_config()
+            history_path = feeds_cfg.get("history_path") \
+                or DEFAULT_HISTORY_PATH
+            if not Path(history_path).is_absolute():
+                history_path = WORKSPACE / history_path
+
+            def _memory_reader() -> str:
+                return profile_store.read_memory() or ""
+
+            def _self_reader() -> str:
+                return profile_store.read_self() or ""
+
+            loop.register_plugin(ExplorationPlugin(
+                store=ExplorationStore(WORKSPACE /
+                                       config.exploration_db_path),
+                service=FeedsService(feeds_cfg, FeedStore(eventmail)),
+                governance=governance,
+                memory_reader=_memory_reader,
+                self_reader=_self_reader,
+                query_history=QueryHistory(history_path),
+                daily_cap=config.exploration_daily_cap,
+                quiet_hours=config.wake_quiet_hours,
+                share_mode=config.exploration_share_mode,
+                independent_enabled=(
+                    config.exploration_independent_interest_enabled),
+                min_evidence=config.exploration_min_evidence,
+            ))
+
     # 技能目录（night23-skills-loader）：skills.enabled 显式开启才装配
     # （enable_shell_tool 先例——无小节/未开启时零工具零 prompt block，
     # 行为逐位不变）；builtin_dir/workspace_dir 可选覆盖默认目录。
