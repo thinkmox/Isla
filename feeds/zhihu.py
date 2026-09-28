@@ -1,11 +1,12 @@
-"""知乎适配器（night27-feed-kernel：热榜；搜索归 night27-zhihu-search）。
+"""知乎适配器（night27-feed-kernel：热榜；night27-zhihu-search：搜索）。
 
 接口细节隔离在本模块内（爬取面工程现实：签名/接口必然腐坏，坏了
 快修不拖全局——PLAN-night27 第 0.1）。httpx 延迟 import（依赖只在
 feeds 独立 venv；主 venv 离线 pytest 经注入 fetcher 走 fixture）。
-解析为纯函数零 LLM，机械提取标题/热度/链接/摘录。
+解析为纯函数零 LLM，机械提取标题/热度/链接/摘录/高赞评论。
 
-只读不互动红线：本模块绝不实现点赞/评论/关注/发布/私信。
+只读不互动红线：本模块绝不实现点赞/评论/关注/发布/私信（评论面
+只读抓取，绝不发评）。
 """
 from __future__ import annotations
 
@@ -15,12 +16,18 @@ from feeds.normalize import normalize_item
 
 # source 命名契约：feeds:<platform>_<mode>
 HOTLIST_SOURCE = "feeds:zhihu_hot"
+SEARCH_SOURCE = "feeds:zhihu_search"
 
-# 热榜默认取前 N 条（远低于人类活跃度，风控压力最小化）
+# 热榜/搜索默认取前 N 条（远低于人类活跃度，风控压力最小化）
 HOTLIST_LIMIT = 10
+SEARCH_LIMIT = 10
+# 单条回答高赞评论抓取上限（赞序截取归 normalize top N）
+COMMENTS_LIMIT = 5
 
 # 公开接口（以实际可用为准；腐坏→熔断语义见 service，适配器只抛异常）
 HOTLIST_URL = "https://api.zhihu.com/topstory/hot-list"
+SEARCH_URL = "https://www.zhihu.com/api/v4/search_v3"
+COMMENTS_URL = "https://api.zhihu.com/answers/{id}/comments"
 
 _UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
        "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
@@ -96,3 +103,106 @@ def hotlist_entries(fetcher=http_get, now: float | None = None,
     data = fetcher(HOTLIST_URL)
     items = parse_hotlist(data)[:limit]
     return [normalize_item(item, now=now) for item in items]
+
+
+# ── 搜索（night27-zhihu-search） ─────────────────────────────────
+
+def parse_comments(data) -> list[dict]:
+    """回答评论 JSON → 原始评论（{author, likes, text}，未排序未截
+    断——排序与预算归 normalize）。响应缺失/形态异常上抛（调用方
+    fail-open 决策）。"""
+    payload = json.loads(data.decode("utf-8")) \
+        if isinstance(data, (bytes, bytearray, str)) else data
+    rows = payload.get("data") if isinstance(payload, dict) else payload
+    if not isinstance(rows, list):
+        raise ValueError(f"评论响应形态异常：{type(payload).__name__}")
+    comments: list[dict] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        author = row.get("author")
+        comments.append({
+            "author": (author or {}).get("name", "")
+            if isinstance(author, dict) else str(author or ""),
+            "likes": row.get("like_count") or 0,
+            "text": row.get("content") or "",
+        })
+    return comments
+
+
+def comments_for(answer_id: str, fetcher=http_get,
+                 limit: int = COMMENTS_LIMIT) -> list[dict]:
+    """单条回答高赞评论（只读抓取；失败上抛，调用方 fail-open）。"""
+    url = COMMENTS_URL.format(id=answer_id) + f"?limit={limit}&order=agree"
+    return parse_comments(fetcher(url))
+
+
+def parse_search(data) -> list[dict]:
+    """搜索 v3 JSON → 原始条目列表（schema 同热榜；query 由调用方
+    附上）。条目形态：{data: [{object: {title, excerpt, id, type}}]}。
+
+    object.type 为 search_result_answer 时 id 是回答 id——链接用
+    /answer/{id}（高赞评论挂回答面）；question 类型链接 /question/
+    {id}（问题本体无评论面）。"""
+    payload = json.loads(data.decode("utf-8")) \
+        if isinstance(data, (bytes, bytearray, str)) else data
+    rows = payload.get("data") if isinstance(payload, dict) else payload
+    if not isinstance(rows, list):
+        raise ValueError(f"搜索响应形态异常：{type(payload).__name__}")
+
+    items: list[dict] = []
+    for row in rows:
+        obj = row.get("object") if isinstance(row, dict) else None
+        if not isinstance(obj, dict):
+            continue
+        title = " ".join(str(obj.get("title") or "").split())
+        if not title:
+            continue
+        obj_type = str(obj.get("type") or "")
+        oid = str(obj.get("id") or "").strip()
+        url = ""
+        if oid:
+            if obj_type == "search_result_answer":
+                url = f"https://www.zhihu.com/answer/{oid}"
+            else:
+                url = f"https://www.zhihu.com/question/{oid}"
+        items.append({
+            "source": SEARCH_SOURCE,
+            "mode": "search",
+            "title": title,
+            "content": obj.get("excerpt") or "",
+            "comments": [],
+            "url": url,
+            "stats": {"obj_type": obj_type},
+            "_answer_id": oid if obj_type == "search_result_answer" else "",
+        })
+        if len(items) >= SEARCH_LIMIT:
+            break
+    return items
+
+
+def search_entries(query: str, fetcher=http_get, now: float | None = None,
+                   limit: int = SEARCH_LIMIT,
+                   comments_fetcher=None) -> list[dict]:
+    """关键词搜索一路（mode=search，条目携带 query 字段）。query 空
+    → 跳过搜索返回 []（词表全空不打无的之矢）。回答条目高赞评论
+    fail-open（comments_fetcher 注入可测；评论面腐坏不影响正文进料，
+    该路记 debug 日志——正文已保住，不为此触熔断）。"""
+    query = " ".join(str(query or "").split())
+    if not query:
+        return []
+    url = f"{SEARCH_URL}?t=general&q={query}&correlation=0&limit={limit}"
+    items = parse_search(fetcher(url))[:limit]
+    entries: list[dict] = []
+    for item in items:
+        answer_id = item.pop("_answer_id", "")
+        if answer_id and comments_fetcher is not None:
+            try:
+                item["comments"] = comments_fetcher(answer_id)
+            except Exception as e:  # 评论面腐坏：fail-open 只记日志
+                import logging
+                logging.getLogger(__name__).debug(
+                    "zhihu 评论抓取失败（fail-open）answer=%s: %s",
+                    answer_id, e)
+        entries.append(normalize_item(dict(item, query=query), now=now))
+    return entries
