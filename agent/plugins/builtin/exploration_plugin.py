@@ -34,10 +34,14 @@ from typing import Callable, Optional
 
 from agent.exploration import (
     INTENT_PROPOSAL_SYSTEM,
+    REFLECTION_SYSTEM,
     ExplorationStore,
     apply_intent_action,
     build_intent_proposal_prompt,
+    build_reflection_prompt,
+    finalize_reflection,
     parse_intent_proposal,
+    parse_reflection,
 )
 from agent.plugins.base import Plugin, PluginContext, TurnHandle
 from agent.plugins.builtin.wake_plugin import (
@@ -69,6 +73,10 @@ CYCLE_NO_DUE = "no_due"
 CYCLE_QUERY_UNAVAILABLE = "query_unavailable"
 CYCLE_SEARCH_FAILED = "search_failed"
 CYCLE_REVIEWING = "reviewing"
+# 复盘周期结果常量（night28-reflection）
+CYCLE_NO_REVIEW = "no_review"
+CYCLE_REFLECTION_UNAVAILABLE = "reflection_unavailable"
+CYCLE_REFLECTED = "reflected"
 
 # 每轮每意图证据落库上限（条目多于预算时按序截断——证据是复盘原料
 # 不是全集，min_evidence 门槛管下限、本预算管上限）
@@ -325,6 +333,12 @@ class ExplorationPlugin(Plugin):
                     logger.warning(
                         "[exploration] 唤醒周期异常（循环继续）: %s",
                         e, exc_info=True)
+                try:
+                    await self.review_cycle(now)
+                except Exception as e:
+                    logger.warning(
+                        "[exploration] 复盘周期异常（循环继续）: %s",
+                        e, exc_info=True)
                 await asyncio.sleep(self._loop_interval_s)
         except asyncio.CancelledError:
             logger.info("[exploration] 唤醒循环停止")
@@ -383,6 +397,79 @@ class ExplorationPlugin(Plugin):
             "[exploration] 意图 %s 搜索完成（query=%r 证据 %d 条）→ "
             "reviewing", intent["intent_id"], query_plan["query"], recorded)
         return CYCLE_REVIEWING
+
+    # ── review：证据复盘（night28-reflection）─────────────────────
+
+    async def review_cycle(self, now: float) -> str:
+        """单次复盘周期（公开方法：测试直调 + 循环体）：取最老
+        reviewing 意图 → 六问复盘 LLM → 语义闸（min_evidence/三类
+        结果/四条件）→ complete_reflection 落库+状态迁移。解析失败=
+        无复盘（绝不静默采信）：意图留在 reviewing 下轮再试。"""
+        if self._terminated:
+            return "terminated"
+        if self._in_quiet_window(now):
+            return CYCLE_QUIET
+        store = self.store
+        reviewing = store.list_intents(status="reviewing")
+        if not reviewing:
+            return CYCLE_NO_REVIEW
+        intent = reviewing[0]
+        evidence = store.list_evidence(intent["intent_id"])
+        parsed = None
+        if self._ctx is not None:
+            prompt = build_reflection_prompt(intent, evidence,
+                                             self._min_evidence)
+            response = await self._ctx.provider.chat(
+                messages=[{"role": "user", "content": prompt}],
+                tools=[], model=self._ctx.model,
+                max_tokens=self._ctx.max_tokens,
+                system=REFLECTION_SYSTEM)
+            parsed = parse_reflection(response.content or "")
+        if parsed is None:
+            logger.warning(
+                "[exploration] 复盘解析失败（意图 %s 留在 reviewing "
+                "下轮再试，绝不静默采信）", intent["intent_id"])
+            return CYCLE_REFLECTION_UNAVAILABLE
+        finalized = finalize_reflection(
+            parsed, evidence=evidence, min_evidence=self._min_evidence,
+            user_statement_present=False,  # v1 复盘无用户在场：用户理
+            # 解类候选只可能来自用户本人在对话中的明确表达，无表达即
+            # 丢弃（外部文章不得推断用户偏好——语义闸机械执行）
+            same_focus_explorations=self._same_focus_count(intent),
+            selected_actively=intent.get("origin") != "serendipity",
+            # v1 无后续观察窗：reappeared_after 恒 False——「长期观察
+            # 后才影响人格」的第一版落地，四条件机制在位、晋升器轮再开
+            reappeared_after=False,
+            no_user_negative=True)
+        store.complete_reflection(
+            intent["intent_id"],
+            initial_belief=finalized["initial_belief"],
+            next_action=finalized["next_action"],
+            new_evidence=finalized["observed"],
+            belief_change=finalized["belief_change"],
+            remaining_uncertainty=finalized["remaining_uncertainty"],
+            memory_candidate=finalized["memory_candidate"],
+            persona_candidate=finalized["persona_candidate"],
+            share_suggestion={
+                "share": finalized["share_suggestion"] == "share",
+            },
+            now=now)
+        logger.info(
+            "[exploration] 意图 %s 复盘完成（next=%s kind=%s 闸=%s）",
+            intent["intent_id"], finalized["next_action"],
+            finalized["result_kind"], finalized["gates"] or "无")
+        return CYCLE_REFLECTED
+
+    def _same_focus_count(self, intent: dict) -> int:
+        """同关注独立探索数（四条件①）：同归一化问题的意图总数
+        （含自身；幂等键同源）。"""
+        from agent.exploration import normalize_question
+        qkey = normalize_question(intent.get("question") or "")
+        if not qkey:
+            return 1
+        return sum(
+            1 for row in self.store.list_intents()
+            if normalize_question(row.get("question") or "") == qkey)
 
     async def _generate_query(self, intent: dict) -> dict | None:
         """查询生成：intent(question/initial_belief) → LLM → 历史去重。

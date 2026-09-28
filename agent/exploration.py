@@ -722,3 +722,232 @@ def apply_intent_action(store: ExplorationStore, intent_id: str,
             raise ValueError(f"意图不存在: {intent_id}")
         return intent
     return store.set_intent_status(intent_id, target, now=now)
+
+
+# ── 证据复盘面（night28-reflection）─────────────────────────────
+# 六问复盘 + 三类结果分类（世界知识/对用户的理解/Isla 自我认识）+
+# min_evidence 门槛 + persona 四条件。复盘是 night27 防投毒第二道的
+# 执行位：证据在此被判断后才可能成为候选，外部材料永远只是证据
+# （source_kind=external），永不直接成为 Isla 的人格事实。
+
+REFLECTION_SYSTEM = (
+    "你是探索复盘器，负责对一次探索做诚实的证据复盘。只依据给出的"
+    "探索问题与证据列表回答，不编造证据、不夸大结论；证据不足就"
+    "如实说证据不足。只输出一个 <exploration_reflection> 结构化块，"
+    "不输出任何其他内容。块内每行一个字段（键后跟冒号），字段值写"
+    "在同一行。"
+)
+
+# 三类结果（§3）：
+RESULT_KINDS = ("world_knowledge", "user_understanding", "self_insight",
+                "none")
+
+_REFLECTION_BLOCK_RE = re.compile(
+    r"<exploration_reflection>(.*?)</exploration_reflection>", re.DOTALL)
+
+
+def build_reflection_prompt(intent: dict, evidence_rows: list,
+                            min_evidence: int = 2) -> str:
+    """复盘 prompt（六问 + 分享建议位）：原来认为怎样/搜索看到了什么/
+    哪些证据可信/判断是否改变/哪些仍未知/下一步 + 是否主动分享（建
+    议位——分享决策本体归 step5）。附三类结果语义红线。"""
+    proposal = intent.get("proposal") or {}
+    lines = [
+        f"【探索问题】{intent.get('question') or ''}",
+        f"【搜索前的初始判断】"
+        f"{str(proposal.get('initial_belief') or '').strip() or '（无）'}",
+        f"【停止条件】"
+        f"{str(proposal.get('stop_condition') or '').strip() or '（无）'}",
+        f"【收集到的证据】共 {len(evidence_rows)} 条"
+        f"（复盘产出候选结论最低需要 {min_evidence} 条）：",
+    ]
+    for i, ev in enumerate(evidence_rows, 1):
+        excerpt = " ".join(str(ev.get("excerpt") or "").split())[:200]
+        lines.append(
+            f"{i}. {ev.get('title') or '（无标题）'}"
+            f"（source_kind={ev.get('source_kind') or 'external'}"
+            f"{'，url=' + ev['url'] if ev.get('url') else ''}）{excerpt}")
+    lines.append(
+        "\n按六问复盘：我原来认为怎样/搜索看到了什么/哪些证据可信/"
+        "我的判断是否改变/哪些地方仍然未知/下一步（continue_or_"
+        "observe 继续搜索或观察|remember_fact 记住事实|wait_user_"
+        "feedback 等待用户反馈|abandon 放弃），并给出是否主动分享的"
+        "建议（share|background，仅建议）。输出格式：\n"
+        "<exploration_reflection>\n"
+        "initial_belief: 我原来认为怎样\n"
+        "observed: 搜索看到了什么\n"
+        "trust_assessment: 哪些证据可信、为什么\n"
+        "belief_change: 我的判断是否改变（不变也要说明）\n"
+        "remaining_uncertainty: 哪些地方仍然未知\n"
+        "next_action: continue_or_observe|remember_fact|"
+        "wait_user_feedback|abandon\n"
+        "result_kind: world_knowledge|user_understanding|self_insight|"
+        "none\n"
+        "memory_candidate: （世界知识类才填一句事实，否则留空）\n"
+        "persona_candidate: （自我认识类才填一句，否则留空）\n"
+        "share_suggestion: share|background\n"
+        "</exploration_reflection>\n"
+        "语义红线：世界知识必须来自上面的外部证据；对用户的理解只能"
+        "来自用户本人在对话中的明确表达，外部文章不得推断用户偏好；"
+        "Isla 的自我认识只有在多次独立探索表现出相同关注、主动选择、"
+        "后续再次出现、无用户负反馈四条件满足时才成立——第一版默认"
+        "留空（只记录不晋升）。"
+    )
+    return "\n".join(lines)
+
+
+def parse_reflection(text: str) -> dict | None:
+    """复盘结构化解析（fail-closed）：块缺失/initial_belief 空/
+    observed 空/next_action 或 result_kind 枚举外 → None（=无复盘，
+    绝不静默采信）。trust_assessment/belief_change/remaining_
+    uncertainty 宽容（缺省空串）。"""
+    raw = str(text or "")
+    m = _REFLECTION_BLOCK_RE.search(raw)
+    if m is None:
+        return None
+    fields = _parse_key_values(m.group(1))
+    initial_belief = fields.get("initial_belief", "").strip()
+    observed = fields.get("observed", "").strip()
+    next_action = fields.get("next_action", "").strip()
+    result_kind = fields.get("result_kind", "").strip()
+    if not initial_belief or not observed:
+        return None
+    if next_action not in NEXT_ACTIONS:
+        return None
+    if result_kind not in RESULT_KINDS:
+        return None
+    memory_candidate = fields.get("memory_candidate", "").strip()
+    persona_candidate = fields.get("persona_candidate", "").strip()
+    share_suggestion = (fields.get("share_suggestion", "").strip()
+                        .lower())
+    return {
+        "initial_belief": initial_belief,
+        "observed": observed,
+        "trust_assessment": fields.get("trust_assessment", "").strip(),
+        "belief_change": fields.get("belief_change", "").strip(),
+        "remaining_uncertainty": fields.get("remaining_uncertainty",
+                                            "").strip(),
+        "next_action": next_action,
+        "result_kind": result_kind,
+        "memory_candidate": memory_candidate or None,
+        "persona_candidate": persona_candidate or None,
+        "share_suggestion": ("share" if share_suggestion == "share"
+                             else "background"),
+    }
+
+
+def persona_candidate_conditions_met(
+        *, same_focus_explorations: int, selected_actively: bool,
+        reappeared_after: bool, no_user_negative: bool) -> dict:
+    """自我认识四条件判定（§3；全满足才可产出候选）：①至少两次独
+    立探索表现出相同关注；②探索过程有明确的主动选择（非定时器随机
+    分配）；③该关注在后续对话或行动中再次出现；④没有与用户明确反
+    馈冲突。返回 {"met": bool, "conditions": 逐条}（可审计落候选）。"""
+    conditions = {
+        "same_focus_explorations_ge_2": int(same_focus_explorations) >= 2,
+        "selected_actively": bool(selected_actively),
+        "reappeared_after": bool(reappeared_after),
+        "no_user_negative": bool(no_user_negative),
+    }
+    return {"met": all(conditions.values()), "conditions": conditions}
+
+
+def finalize_reflection(parsed: dict, *, evidence: list,
+                        min_evidence: int = 2,
+                        user_statement_present: bool = False,
+                        same_focus_explorations: int = 1,
+                        selected_actively: bool = True,
+                        reappeared_after: bool = False,
+                        no_user_negative: bool = True) -> dict:
+    """复盘语义闸（fail-closed，全部机械可测）：
+
+    - **min_evidence 门槛**：证据不足 → 不产出候选结论（memory/
+      persona 候选清空、result_kind 归 none），next_action 只能
+      continue_or_observe/abandon（remember_fact/wait_user_feedback
+      强制收敛为 continue_or_observe——向观察收敛，绝不放行结论）。
+    - **世界知识**：memory_candidate 只在外部证据在位时保留，且自动
+      附外部来源标注（source_kind=external + 首条外部证据的
+      evidence_id/url——链接证据行）；无外部证据 → 候选丢弃。
+    - **对用户的理解**：user_understanding 候选只有
+      user_statement_present=True（用户本人在对话中的明确表达）才
+      保留；否则丢弃（外部文章不得推断用户偏好）。
+    - **自我认识**：persona_candidate 只在四条件全满足时保留并附
+      条件明细；任一不满足 → 丢弃。
+
+    返回 dict：next_action/memory_candidate/persona_candidate/
+    share_suggestion/gates（闸位留痕，测试与审计断言用）。"""
+    evidence = list(evidence or [])
+    memory_candidate = None
+    persona_candidate = None
+    result_kind = parsed.get("result_kind", "none")
+    next_action = parsed.get("next_action", "continue_or_observe")
+    gates: dict = {}
+
+    # ① min_evidence 门槛（候选结论闸）
+    if len(evidence) < max(1, int(min_evidence)):
+        gates["min_evidence"] = (
+            f"evidence {len(evidence)} < {min_evidence}：不产出候选结论")
+        memory_candidate = None
+        persona_candidate = None
+        result_kind = "none"
+        if next_action not in ("continue_or_observe", "abandon"):
+            next_action = "continue_or_observe"
+    else:
+        # ②/③ 三类结果分派（result_kind 声明优先）
+        if result_kind == "user_understanding":
+            # 对用户的理解：只有用户本人在对话中的明确表达才算候选
+            # （外部文章不得推断用户偏好）
+            if user_statement_present:
+                fact = parsed.get("memory_candidate") \
+                    or parsed.get("observed", "")
+                memory_candidate = {"fact": fact,
+                                    "source_kind": "conversation"}
+            else:
+                gates["user_understanding"] = (
+                    "无用户本人在对话中的明确表达：候选丢弃"
+                    "（外部文章不得推断用户偏好）")
+                result_kind = "none"
+        elif parsed.get("memory_candidate"):
+            # 世界知识：外部来源标注必带（链接证据行）
+            external = next((e for e in evidence
+                             if e.get("source_kind") == "external"), None)
+            if external is None:
+                gates["world_knowledge"] = "无外部证据：候选丢弃"
+            else:
+                memory_candidate = {
+                    "fact": parsed["memory_candidate"],
+                    "source_kind": "external",
+                    "evidence_id": external.get("evidence_id"),
+                    "url": external.get("url") or "",
+                }
+        # ④ 自我认识：四条件全满足才产出
+        if parsed.get("persona_candidate"):
+            verdict = persona_candidate_conditions_met(
+                same_focus_explorations=same_focus_explorations,
+                selected_actively=selected_actively,
+                reappeared_after=reappeared_after,
+                no_user_negative=no_user_negative)
+            if verdict["met"]:
+                persona_candidate = {
+                    "content": parsed["persona_candidate"],
+                    "conditions": verdict["conditions"],
+                }
+            else:
+                gates["self_insight"] = (
+                    f"四条件未全满足：{verdict['conditions']}")
+                if result_kind == "self_insight":
+                    result_kind = "none"
+
+    return {
+        "initial_belief": parsed.get("initial_belief", ""),
+        "observed": parsed.get("observed", ""),
+        "trust_assessment": parsed.get("trust_assessment", ""),
+        "belief_change": parsed.get("belief_change", ""),
+        "remaining_uncertainty": parsed.get("remaining_uncertainty", ""),
+        "next_action": next_action,
+        "result_kind": result_kind,
+        "memory_candidate": memory_candidate,
+        "persona_candidate": persona_candidate,
+        "share_suggestion": parsed.get("share_suggestion", "background"),
+        "gates": gates,
+    }
