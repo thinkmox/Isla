@@ -1,0 +1,39 @@
+# Isla feeds 供池服务（night27 主动上网供池轮）：三访问模式抓取
+# （知乎热榜/知乎搜索/小红书随机刷+搜索）→ 条目机械正常化零 LLM →
+# eventmail 进料 → wake 既有消费面分享。逻辑见 feeds/service.py。
+#
+# 常驻循环（非 timer）的理由（留痕）：调度语义在进程内——三模式独立
+# 间隔+±20% 随机抖动+夜间静默窗+每轮总量配额+单源熔断（连续失败/
+# 风控信号停 24h）均为内存状态，timer 逐次拉起会丢失熔断与节拍语义
+# 且每次拉起即试探一轮（风控面更差）；SIGTERM 优雅退出。
+#
+# 安装（服务器上执行；单元文件入库）：
+#   sudo cp /opt/isla/systemd/isla-feeds.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   # 首次启用前先完成 owner 配合点（NOTES/agent-core-assumptions
+#   # night27 小节）：①扫码登录（python -m feeds.login）②feeds/
+#   # config.json 按 example 填频率/静默窗/固定查询词；
+#   sudo systemctl enable --now isla-feeds
+# 查看日志：journalctl -u isla-feeds -f（结构化单行 JSON：每轮条数/
+#   失败/熔断状态）
+# 回滚/断供池：sudo systemctl disable --now isla-feeds
+#   （只断外部内容供给，人格面与 isla-qqbot 不受影响）
+
+[Unit]
+Description=Isla feeds supply pool (zhihu+xhs -> eventmail content)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/isla
+# feeds 独立 venv（httpx/playwright 与核心依赖隔离；主仓
+# requirements.txt 零变化纪律）。cookie/profile 在
+# /opt/isla/data/feeds-profile/<platform>（gitignore 面）。
+ExecStart=/opt/isla/.venv-feeds/bin/python -m feeds.service
+Restart=on-failure
+RestartSec=30
+# SIGTERM → stop_event 优雅退出（run_forever 分片睡眠即醒）
+
+[Install]
+WantedBy=multi-user.target
