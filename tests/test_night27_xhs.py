@@ -36,20 +36,29 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 FEED_HTML = """
 <html><body>
-<section class="note-item">
-  <a href="/explore/abc123">
-    <div class="title">观星入门笔记</div><span class="like">1.2万</span>
-  </a>
+<section class="note-item" data-note-id="abc123">
+  <div>
+    <a href="/explore/abc123" style="display: none;"></a>
+    <a class="cover mask ld" href="/explore/abc123"><img src="c.jpg"></a>
+    <a class="title" href="/explore/abc123?xsec_token=T1">
+      <span>观星入门笔记</span></a>
+    <div class="author-wrapper">
+      <a><span class="name">甲</span></a>
+      <span class="like-wrapper like-active">
+        <span class="count">1.2万</span></span>
+    </div>
+  </div>
 </section>
-<section class="note-item">
-  <a href="/explore/def456">
-    <div class="title">  折叠  空格 标题 </div><span class="like">856</span>
-  </a>
+<section class="note-item" data-note-id="def456">
+  <div>
+    <a class="title" href="/explore/def456?xsec_token=T2">
+      <span>  折叠  空格 标题 </span></a>
+    <span class="like-wrapper"><span class="count">856</span></span>
+  </div>
 </section>
-<section class="note-item">
-  <a href="/discovery/item/0f9e8d">
-    <div class="title">另一个笔记</div><span class="like">2,300赞</span>
-  </a>
+<section class="note-item" data-note-id="0f9e8d">
+  <a class="title" href="/discovery/item/0f9e8d"><span>另一个笔记</span></a>
+  <span class="like-wrapper"><span class="count">2,300赞</span></span>
 </section>
 </body></html>
 """
@@ -134,6 +143,12 @@ class TestParsers:
         total = len(first["content_excerpt"]) + sum(
             len(c["text"]) for c in first["top_comments"])
         assert total <= CONTENT_TOTAL_BUDGET
+
+    def test_card_entries_skips_titleless_cards(self):
+        cards = [{"note_id": "vid1", "title": "", "likes": 5},
+                 {"note_id": "abc123", "title": "有标题", "likes": 1}]
+        entries = card_entries(cards, {}, {}, now=1759000000.0)
+        assert [e["title"] for e in entries] == ["有标题"]
 
     def test_search_result_entries_naming_and_query(self):
         items = [{"note_id": "abc123", "title": "搜索命中",

@@ -88,61 +88,57 @@ def parse_cn_count(text) -> int:
 # ── 解析纯函数（HTML fixture 驱动，stdlib HTMLParser） ────────────
 
 class _CardCollector(HTMLParser):
-    """探索 feed 卡片：<a href="/explore/{id}"> 内 <div class="title">
-    文本 + <span class="like"> 赞数。"""
+    """探索 feed 卡片（2026-09-29 对真实 DOM 校准——上线实测 fixture
+    形态失配，见 NOTES）：<section class="note-item" data-note-id=
+    "{id}"> 承载卡片；标题在 <a class="title"><span>文本</span></a>；
+    赞数在 like-wrapper 内 <span class="count">数字</span>。字段与
+    id 是 section 内兄弟/嵌套节点（旧版按 a 内嵌假设全空）。"""
 
     def __init__(self) -> None:
         super().__init__()
         self.cards: list[dict] = []
         self._note_id = ""
-        self._field = ""      # "title" | "like"
+        self._title = ""
+        self._likes = 0
+        self._field = ""
         self._buffer: list[str] = []
+
+    def _emit(self) -> None:
+        if self._note_id:
+            self.cards.append({"note_id": self._note_id,
+                               "title": self._title,
+                               "likes": self._likes})
+        self._note_id = ""
 
     def handle_starttag(self, tag, attrs):
         attrs_d = dict(attrs)
-        if tag == "a":
-            href = attrs_d.get("href", "")
-            m = re.search(r"/(?:explore|discovery/item)/([0-9a-f]+)",
-                          href)
-            if m:
-                self._note_id = m.group(1)
-        elif self._note_id:
-            cls = attrs_d.get("class", "")
-            if tag == "div" and "title" in cls:
-                self._field, self._buffer = "title", []
-            elif tag == "span" and "like" in cls:
-                self._field, self._buffer = "like", []
+        cls = attrs_d.get("class", "")
+        if tag == "section" and "note-item" in cls:
+            self._emit()  # 未闭合 section 容错：先落上一张
+            self._note_id = attrs_d.get("data-note-id", "")
+            self._title, self._likes = "", 0
+            return
+        if not self._note_id:
+            return
+        if tag == "a" and "title" in cls:
+            self._field, self._buffer = "title", []
+        elif tag == "span" and "count" in cls:
+            self._field, self._buffer = "like", []
 
     def handle_data(self, data):
         if self._field:
             self._buffer.append(data)
 
     def handle_endtag(self, tag):
-        if self._field and tag in ("div", "span"):
+        if self._field and tag in ("a", "span"):
             text = " ".join("".join(self._buffer).split())
             if self._field == "title":
                 self._title = text
             else:
                 self._likes = parse_cn_count(text)
             self._field, self._buffer = "", []
-        if tag == "a" and self._note_id:
-            self.cards.append({
-                "note_id": self._note_id,
-                "title": getattr(self, "_title", ""),
-                "likes": getattr(self, "_likes", 0),
-            })
-            self._note_id = ""
-
-    def close(self):
-        super().close()
-        # 容错：未闭合 <a> 收尾（截断 fixture 也要能出卡）
-        if self._note_id:
-            self.cards.append({
-                "note_id": self._note_id,
-                "title": getattr(self, "_title", ""),
-                "likes": getattr(self, "_likes", 0),
-            })
-            self._note_id = ""
+        elif tag == "section" and self._note_id:
+            self._emit()
 
 
 class _DetailCollector(HTMLParser):
@@ -269,13 +265,17 @@ def profile_dir(platform: str, root: str | Path | None = None) -> Path:
 def card_entries(cards: list[dict], details: dict[str, dict] | None = None,
                  comments: dict[str, list] | None = None,
                  now: float | None = None) -> list[dict]:
-    """feed 卡片（+可选详情/评论 enrich）→ 规范条目（mode=feed）。"""
+    """feed 卡片（+可选详情/评论 enrich）→ 规范条目（mode=feed）。
+    无标题卡（视频卡等）跳过——normalize title 非空契约，单卡缺标题
+    不炸整轮（2026-09-29 实测校准补强）。"""
     details = details or {}
     comments = comments or {}
     entries: list[dict] = []
     for card in cards:
         detail = details.get(card["note_id"], {})
         title = detail.get("title") or card.get("title") or ""
+        if not " ".join(str(title).split()):
+            continue
         entries.append(normalize_item({
             "source": FEED_SOURCE,
             "mode": "feed",
