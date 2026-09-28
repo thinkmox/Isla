@@ -350,6 +350,10 @@ class ExplorationStore:
             " last_reviewed_at = ? WHERE intent_id = ?",
             (new_status, _iso(now), intent_id))
         self._conn.commit()
+        # 撤销隔离（night28-persona-candidates）：探索 abandoned →
+        # 关联候选自动 retired（不再参与任何人格更新）
+        if new_status == "abandoned":
+            self.retire_candidates_for_intent(intent_id, now=now)
         return self.get_intent(intent_id)
 
     def claim_next_intent(self, *, now: float | None = None) -> dict | None:
@@ -542,6 +546,125 @@ class ExplorationStore:
                 self._conn.execute(sql, params).fetchall()]
 
     # ── 人格候选（只记录不晋升——晋升器不存在） ───────────────────
+
+    # 候选状态机（§5；接线=night28-persona-candidates）：proposed 起
+    # 点（复盘产出即 proposed，晋升不存在故 v1 无自动 supported）；
+    # supported=后续验证再现；conflicted=反例或用户负反馈；
+    # retired=撤销或关联探索 abandoned（不再参与任何人格更新——删除
+    # 隔离语义）；retired 终态零出边。
+    _CANDIDATE_TRANSITIONS = {
+        "proposed": frozenset({"supported", "conflicted", "retired"}),
+        "supported": frozenset({"conflicted", "retired"}),
+        "conflicted": frozenset({"supported", "retired"}),
+        "retired": frozenset(),
+    }
+
+    def create_persona_candidate(self, *, content: str,
+                                 intent_id: str, conversation_id: str = "",
+                                 conflicts: str = "",
+                                 now: float | None = None) -> dict:
+        """人格候选创建（**只能由复盘产出**——意图须存在且已有复盘
+        记录，否则 ValueError；六要素必全：候选内容/支持探索 ID/支持
+        对话 ID/反例冲突/首现时间/最近验证时间+状态）。候选落 proposed
+        ——晋升器不存在，v1 无任何自动 supported 路径。abandoned 意
+        图拒绝创建（撤销隔离）。"""
+        content = str(content or "").strip()
+        if not content:
+            raise ValueError("候选内容不能为空")
+        intent_id = str(intent_id or "").strip()
+        if not intent_id:
+            raise ValueError("候选必须携带支持探索 ID（只能由复盘产出）")
+        intent = self.get_intent(intent_id)
+        if intent is None:
+            raise ValueError(f"意图不存在: {intent_id}")
+        if self.get_reflection(intent_id) is None:
+            raise ValueError(
+                f"意图 {intent_id} 无复盘记录——候选只能由复盘产出")
+        if intent["status"] == "abandoned":
+            raise ValueError(
+                f"意图 {intent_id} 已撤销（abandoned）——拒绝创建候选")
+        now_iso = _iso(now)
+        candidate_id = f"pcand_{uuid.uuid4().hex[:12]}"
+        self._conn.execute(
+            "INSERT INTO persona_candidates (candidate_id, content,"
+            " intent_id, conversation_id, conflicts, first_seen_at,"
+            " last_verified_at, status, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, 'proposed', ?)",
+            (candidate_id, content, intent_id, str(conversation_id or ""),
+             str(conflicts or ""), now_iso, now_iso, now_iso))
+        self._conn.commit()
+        return {"candidate_id": candidate_id, "status": "proposed"}
+
+    def set_persona_candidate_status(self, candidate_id: str,
+                                     new_status: str, *,
+                                     now: float | None = None) -> dict:
+        """候选状态迁移（白名单外 ValueError fail-loud）；supported/
+        conflicted 迁移即验证触点，同步 last_verified_at。"""
+        if new_status not in CANDIDATE_STATUSES:
+            raise ValueError(
+                f"未知候选状态: {new_status!r}（合法: {CANDIDATE_STATUSES}）")
+        row = self._conn.execute(
+            "SELECT * FROM persona_candidates WHERE candidate_id = ?",
+            (candidate_id,)).fetchone()
+        if row is None:
+            raise ValueError(f"候选不存在: {candidate_id}")
+        current = row["status"]
+        if new_status == current:
+            return dict(row)
+        if new_status not in self._CANDIDATE_TRANSITIONS[current]:
+            raise ValueError(
+                f"非法候选状态迁移: {current} → {new_status}"
+                f"（candidate={candidate_id}；{current} 可迁往 "
+                f"{sorted(self._CANDIDATE_TRANSITIONS[current]) or '无（终态）'}）")
+        self._conn.execute(
+            "UPDATE persona_candidates SET status = ?,"
+            " last_verified_at = ? WHERE candidate_id = ?",
+            (new_status, _iso(now), candidate_id))
+        self._conn.commit()
+        return self.get_persona_candidate(candidate_id)
+
+    def get_persona_candidate(self, candidate_id: str) -> dict | None:
+        row = self._conn.execute(
+            "SELECT * FROM persona_candidates WHERE candidate_id = ?",
+            (candidate_id,)).fetchone()
+        return dict(row) if row is not None else None
+
+    def retire_candidates_for_intent(self, intent_id: str, *,
+                                     reason: str = "",
+                                     now: float | None = None) -> int:
+        """撤销隔离：某意图的全部未 retired 候选置 retired（不再参与
+        任何人格更新）。返回退役数量。set_intent_status 迁移到
+        abandoned 时自动调用（删除隔离语义）。"""
+        rows = self._conn.execute(
+            "SELECT candidate_id FROM persona_candidates"
+            " WHERE intent_id = ? AND status != 'retired'",
+            (intent_id,)).fetchall()
+        for row in rows:
+            self._conn.execute(
+                "UPDATE persona_candidates SET status = 'retired',"
+                " last_verified_at = ? WHERE candidate_id = ?",
+                (_iso(now), row["candidate_id"]))
+        if rows:
+            self._conn.commit()
+        return len(rows)
+
+    def trace_persona_candidate(self, candidate_id: str) -> dict | None:
+        """溯源查询（审计面）：候选→探索→证据全链可查（含复盘与分
+        享决策——§8 验收链路「是否形成长期候选」的反向审计）。"""
+        candidate = self.get_persona_candidate(candidate_id)
+        if candidate is None:
+            return None
+        intent_id = candidate.get("intent_id")
+        return {
+            "candidate": candidate,
+            "intent": self.get_intent(intent_id) if intent_id else None,
+            "evidence": (self.list_evidence(intent_id)
+                         if intent_id else []),
+            "reflection": (self.get_reflection(intent_id)
+                           if intent_id else None),
+            "share_decisions": (self.list_share_decisions(intent_id)
+                                if intent_id else []),
+        }
 
     def list_persona_candidates(self, *, status: str | None = None
                                 ) -> list[dict]:
