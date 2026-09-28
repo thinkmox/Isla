@@ -215,6 +215,25 @@ class Config:
     # 演化只发生在 memory/SELF.md。
     persona_evolution_enabled: bool = False
     persona_drift_watch_enabled: bool = False
+    # 探索闭环（night28-exploration-kernel）：默认关——探索属高权能力，
+    # owner 生产显式开（persona_evolution_enabled/enable_shell_tool 先
+    # 例）；关态零装配零回归（main 装配门）。exploration_db_path 为
+    # 独立 sqlite（不与 eventmail.db 混用）；exploration_daily_cap 为
+    # 探索分享独立每日上限（0/负=不设上限，校验特例同 wake_daily_cap；
+    # 与 schedule_daily_cap 全局共账本并存，两层各自计数）；
+    # exploration_share_mode ∈ {active, passive}——active=积极分享
+    # （继承全部主动消息治理），passive=全部后台记录只进候选池（运行
+    # 期值校验归插件 fail-loud）；exploration_independent_interest_
+    # enabled=自有兴趣轨开关（默认开，低频单独记录不直接改人格）；
+    # exploration_min_evidence=复盘产出候选结论的最低证据条数（默认
+    # 2；须正整数——0/负=关证据门槛，违背「证据不足不产出候选结论」
+    # 语义，校验拒绝 fail-loud）。
+    exploration_enabled: bool = False
+    exploration_db_path: str = "data/exploration.db"
+    exploration_daily_cap: int = 2
+    exploration_share_mode: str = "active"
+    exploration_independent_interest_enabled: bool = True
+    exploration_min_evidence: int = 2
 
     @classmethod
     def load(cls, path: str | Path = "config.json") -> Config:
@@ -316,6 +335,13 @@ class Config:
             memes_dir=data.get("memes_dir", ""),
             persona_evolution_enabled=data.get("persona_evolution_enabled", False),
             persona_drift_watch_enabled=data.get("persona_drift_watch_enabled", False),
+            exploration_enabled=data.get("exploration_enabled", False),
+            exploration_db_path=data.get("exploration_db_path", "data/exploration.db"),
+            exploration_daily_cap=data.get("exploration_daily_cap", 2),
+            exploration_share_mode=data.get("exploration_share_mode", "active"),
+            exploration_independent_interest_enabled=data.get(
+                "exploration_independent_interest_enabled", True),
+            exploration_min_evidence=data.get("exploration_min_evidence", 2),
         )
 
 
@@ -339,11 +365,12 @@ _BOOL_KEYS = (
     "shell_safety_enabled", "shell_restore_enabled", "commands_enabled",
     "subagent_enabled", "context_pressure_enabled", "meme_enabled",
     "persona_evolution_enabled", "persona_drift_watch_enabled",
+    "exploration_enabled", "exploration_independent_interest_enabled",
 )
 # 正整数键（consolidation_every_turns / wake_daily_cap /
 # wake_serendipity_every / schedule_cooldown_seconds /
-# schedule_daily_cap 除外：0/负数 = 不触发/不设上限/关闭反回音/
-# 关闭冷却，见字段注释）
+# schedule_daily_cap / exploration_daily_cap 除外：0/负数 =
+# 不触发/不设上限/关闭反回音/关闭冷却/探索分享不设上限，见字段注释）
 _INT_KEYS = (
     "max_tokens", "max_iterations", "embedding_dimensions",
     "telegram_poll_timeout", "web_port", "context_window_tokens",
@@ -351,7 +378,8 @@ _INT_KEYS = (
     "consolidation_every_turns", "delivery_delta_bytes",
     "schedule_cooldown_seconds", "schedule_daily_cap", "wake_daily_cap",
     "subagent_max_active", "context_pressure_window_tokens",
-    "wake_serendipity_every",
+    "wake_serendipity_every", "exploration_daily_cap",
+    "exploration_min_evidence",
 )
 _LIST_KEYS = (
     "telegram_allow_from", "telegram_allow_groups", "qq_allow_from",
@@ -365,6 +393,7 @@ _STR_KEYS = (
     "qq_ws_url", "qq_access_token", "qq_bot_uin", "alarm_channel",
     "alarm_chat_id", "plugins_dir", "schedule_db_path",
     "wake_quiet_hours", "shell_restore_dir", "memes_dir",
+    "exploration_db_path", "exploration_share_mode",
 )
 _FLOAT_KEYS = ("telegram_send_interval_s",)
 
@@ -390,7 +419,8 @@ def _validate(data: dict) -> None:
             elif (key not in ("consolidation_every_turns", "wake_daily_cap",
                               "wake_serendipity_every",
                               "schedule_cooldown_seconds",
-                              "schedule_daily_cap")
+                              "schedule_daily_cap",
+                              "exploration_daily_cap")
                   and v <= 0):
                 errors.append(f"config.{key} 期望正整数，实际 {v!r}")
 
