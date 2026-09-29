@@ -104,6 +104,43 @@ def _valid_content_parts(content) -> bool:
     )
 
 
+def _repair_tool_pairing(history: list[dict]) -> list[dict]:
+    """tool 配对修复（2026-09-29 400 热修，终闸第二层）：role=tool 必
+    须紧随其 assistant(tool_calls) 且同组数量一致——孤儿 tool 剔除、
+    配对不完整的 assistant 降级为普通 assistant 消息（content 空则占
+    位）。返回**新列表**不动入参：live history 与平行 seqs 的对齐不
+    被破坏，修复只作用于本次 provider 请求（内存里的脏消息无害——
+    每次请求都重修；tool 消息不落事件存储，重启即清）。"""
+    repaired: list[dict] = []
+    i = 0
+    n = len(history)
+    while i < n:
+        message = history[i]
+        tool_calls = message.get("tool_calls")
+        if message.get("role") == "assistant" and tool_calls:
+            group = history[i + 1: i + 1 + len(tool_calls)]
+            if (len(group) == len(tool_calls)
+                    and all(g.get("role") == "tool" for g in group)):
+                repaired.append(message)
+                repaired.extend(group)
+                i += 1 + len(tool_calls)
+                continue
+            # 配对不完整（中断/清洗路径产生）：剥 tool_calls 降级，
+            # 该 assistant 之后原组的 tool 消息走孤儿剔除
+            degraded = dict(message, tool_calls=None)
+            if not _nonempty_content(degraded.get("content")):
+                degraded["content"] = _EMPTY_REPLY_PLACEHOLDER
+            repaired.append(degraded)
+            i += 1
+            continue
+        if message.get("role") == "tool":
+            i += 1  # 孤儿 tool（前置非 assistant(tool_calls)）→ 剔除
+            continue
+        repaired.append(message)
+        i += 1
+    return repaired
+
+
 class AgentLoop:
     """
     主循环：从 MessageBus 消费 InboundMessage，
@@ -559,13 +596,17 @@ class AgentLoop:
         tools=None 时用注册表全量 schema；programmatic 回合传过滤后
         的子集（night13 防套娃围栏），主/备两次调用同集。"""
         # 发送前终闸（night11 r11-history-hygiene）：每次 provider 调用
-        # 前就地清洗历史——无论脏消息从哪条路径进来，出口前必然合法
+        # 前就地清洗历史——无论脏消息从哪条路径进来，出口前必然合法。
+        # 2026-09-29 400 热修：终闸第二层 _repair_tool_pairing 出站副
+        # 本修复 tool 配对（compaction 切点等路径产生的孤儿 tool 消息
+        # 不再到达 provider——内存脏消息无害，每次请求都重修）。
         _sanitize_history(history)
+        messages = _repair_tool_pairing(history)
         if tools is None:
             tools = self.tools.get_schemas()
         try:
             return await self.provider.chat(
-                messages=history,
+                messages=messages,
                 tools=tools,
                 model=self.model,
                 max_tokens=self.max_tokens,
@@ -581,7 +622,7 @@ class AgentLoop:
                 f"{fallback_model} 重试: {primary_exc}")
             try:
                 return await fallback_provider.chat(
-                    messages=history,
+                    messages=messages,
                     tools=tools,
                     model=fallback_model,
                     max_tokens=self.max_tokens,

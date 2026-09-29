@@ -83,6 +83,9 @@ CYCLE_REFLECTION_UNAVAILABLE = "reflection_unavailable"
 CYCLE_REFLECTED = "reflected"
 # 分享结果常量（night28-share）
 CYCLE_SHARED = "shared"
+# 搜索不可用放弃常量（2026-09-29 热修）：feeds search 未启用属持久
+# 配置态非瞬态失败——重试无意义，意图 abandoned 终态
+CYCLE_INTENT_ABANDONED = "intent_abandoned"
 
 # 探索主体性分享模板（PLAN-subjective-exploration §4 三句式骨架参数
 # 化；措辞从 wake 的「主动分享任务」任务化模板改为探索主体性——
@@ -396,11 +399,24 @@ class ExplorationPlugin(Plugin):
                                     now=now)
             return CYCLE_SEARCH_FAILED
         if not result.get("ok"):
+            errors = [str(e) for e in (result.get("errors") or [])]
+            if any("未启用" in e for e in errors):
+                # 持久配置态（feeds search 未启用）非瞬态失败：重试无
+                # 意义（此前每 5min 空转重试同一意图）——意图 abandoned
+                # 终态，换探索方向；owner 开启 feeds search 后新意图
+                # 即可正常搜索
+                store.set_intent_status(intent["intent_id"], "abandoned",
+                                        now=now)
+                logger.warning(
+                    "[exploration] feeds search 未启用（%s），意图 %s "
+                    "放弃——开启 feeds search 后新意图可正常搜索",
+                    errors, intent["intent_id"])
+                return CYCLE_INTENT_ABANDONED
             store.set_intent_status(intent["intent_id"], "approved",
                                     now=now)
             logger.warning(
                 "[exploration] 搜索失败（意图 %s 回队列可再试）: %s",
-                intent["intent_id"], result.get("errors"))
+                intent["intent_id"], errors)
             return CYCLE_SEARCH_FAILED
         recorded = 0
         for entry in (result.get("entries") or [])[:MAX_EVIDENCE_PER_CYCLE]:

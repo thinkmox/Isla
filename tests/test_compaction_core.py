@@ -5,6 +5,7 @@ from __future__ import annotations
 from agent.compaction import (
     SUMMARY_HEADINGS,
     CompactionConfig,
+    CompactionManager,
     CompactionStore,
     CompactionCheckpoint,
     estimate_messages_tokens,
@@ -136,3 +137,59 @@ class TestSummarizeMessages:
         assert "user: 你好，我想聊聊星空灯塔" in prompt
         assert "assistant: 好啊，星空灯塔在南方天空。" in prompt
         assert "user: 记一下我的名字叫小岛" in prompt
+
+
+# ── tool 配对保护（2026-09-29 400 热修）：切点不得落在 tool 上 ────
+
+class TestKeepCountToolPairing:
+    def _manager(self) -> CompactionManager:
+        return CompactionManager(CompactionStore(":memory:"), CompactionConfig(
+            context_window_tokens=1000, soft_limit_ratio=0.5,
+            keep_recent_tokens=30,
+        ))
+
+    def test_cut_landing_on_tool_pulls_back_to_owner_assistant(self):
+        manager = self._manager()
+        history = [
+            {"role": "user", "content": "旧" * 500},       # ~500 tokens
+            {"role": "assistant", "content": "",
+             "tool_calls": [{"id": "c1", "type": "function",
+                             "function": {"name": "web_fetch",
+                                          "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c1",
+             "content": "网页内容" * 50},                   # ~202 tokens
+            {"role": "user", "content": "新问题"},
+            {"role": "assistant", "content": "new reply"},  # 尾部小消息
+        ]
+        keep_count = manager._keep_count(history)
+        first_kept = len(history) - keep_count
+        # 预算切点落在 tool 消息上时，回退到所属 assistant(tool_calls)
+        assert history[first_kept]["role"] == "assistant"
+        assert history[first_kept].get("tool_calls")
+
+    def test_compacted_tail_never_starts_with_orphan_tool(self):
+        import asyncio
+
+        class _Fake:
+            async def __call__(self, prompt_text: str) -> str:
+                return "## 用户画像\n- 摘要"
+
+        manager = self._manager()
+        history = [
+            {"role": "user", "content": "旧" * 500},
+            {"role": "assistant", "content": "",
+             "tool_calls": [{"id": "c1", "type": "function",
+                             "function": {"name": "web_fetch",
+                                          "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c1",
+             "content": "网页内容" * 50},
+            {"role": "user", "content": "新问题"},
+            {"role": "assistant", "content": "new reply"},
+        ]
+        result = asyncio.run(manager.compact_if_needed(
+            "cli:c", history, _Fake()))
+        # 保留尾部（摘要前置消息之后的第一条）绝不是孤儿 tool
+        assert result[0]["role"] == "user"  # 摘要前置
+        tail = result[1:]
+        assert tail[0]["role"] == "assistant" and tail[0].get("tool_calls")
+        assert tail[1]["role"] == "tool"

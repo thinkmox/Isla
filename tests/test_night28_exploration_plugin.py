@@ -323,6 +323,21 @@ class TestWakeCycle:
         assert store.list_persona_candidates() == []
         assert store.list_share_decisions() == []
 
+    def test_search_not_enabled_abandons_intent(self, tmp_path):
+        # 2026-09-29 热修：feeds search 未启用属持久配置态非瞬态失败
+        # ——意图 abandoned 终态，不再每 5min 空转重试同一意图
+        provider = FakeProvider([_GOOD_QUERY])
+        service = FakeService(results=[
+            {"ok": False, "entries": [],
+             "errors": ["search 未启用（feeds 配置）"]}])
+        plugin, store, _gov = _plugin(tmp_path, provider, service=service)
+        intent_id = _approved_intent(store)
+        result = asyncio.run(plugin.wake_cycle(BASE))
+        assert result == "intent_abandoned"
+        assert store.get_intent(intent_id)["status"] == "abandoned"
+        # abandoned 后不再被认领（唤醒循环零空转）
+        assert asyncio.run(plugin.wake_cycle(BASE)) == CYCLE_NO_DUE
+
     def test_search_exception_returns_to_approved(self, tmp_path):
         provider = FakeProvider([_GOOD_QUERY])
         service = FakeService(exc=RuntimeError("service 炸了"))

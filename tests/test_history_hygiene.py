@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from agent.loop import (
     _EMPTY_REPLY_PLACEHOLDER,
     _MAX_TRACKED_SESSIONS,
+    _repair_tool_pairing,
     AgentLoop,
 )
 from agent.session_store import SessionStore
@@ -130,3 +131,85 @@ def test_no_eviction_under_limit(tmp_path):
         store.close()
 
     asyncio.run(flow())
+
+
+# ── tool 配对修复（2026-09-29 400 热修：终闸第二层出站副本） ──────
+
+def test_repair_drops_orphan_tool_keeps_live_history():
+    history = [
+        {"role": "user", "content": "早"},
+        {"role": "assistant", "content": "早"},
+        {"role": "tool", "tool_call_id": "x", "content": "孤儿结果"},
+    ]
+    repaired = _repair_tool_pairing(history)
+    assert [m["role"] for m in repaired] == ["user", "assistant"]
+    # 副本语义：入参不被改动（live history 与平行 seqs 对齐不破坏）
+    assert len(history) == 3
+    assert history[2]["role"] == "tool"
+
+
+def test_repair_keeps_complete_group():
+    history = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": None,
+         "tool_calls": [{"id": "1", "type": "function",
+                         "function": {"name": "web_fetch",
+                                      "arguments": "{}"}},
+                        {"id": "2", "type": "function",
+                         "function": {"name": "web_fetch",
+                                      "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "1", "content": "r1"},
+        {"role": "tool", "tool_call_id": "2", "content": "r2"},
+        {"role": "assistant", "content": "答"},
+    ]
+    repaired = _repair_tool_pairing(history)
+    assert len(repaired) == 5
+    assert repaired[1]["tool_calls"]
+    assert [m["role"] for m in repaired] == [
+        "user", "assistant", "tool", "tool", "assistant"]
+
+
+def test_repair_degrades_incomplete_group():
+    # 中断路径产生：assistant 带 2 个 tool_calls 但只有 1 个结果，
+    # 后面直接是 user——降级为普通 assistant（占位）+孤儿 tool 剔除
+    history = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "",
+         "tool_calls": [{"id": "1", "type": "function",
+                         "function": {"name": "web_fetch",
+                                      "arguments": "{}"}},
+                        {"id": "2", "type": "function",
+                         "function": {"name": "web_fetch",
+                                      "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "1", "content": "r1"},
+        {"role": "user", "content": "下一句"},
+    ]
+    repaired = _repair_tool_pairing(history)
+    assert [m["role"] for m in repaired] == ["user", "assistant", "user"]
+    assert repaired[1]["tool_calls"] is None
+    assert repaired[1]["content"] == _EMPTY_REPLY_PLACEHOLDER
+
+
+def test_orphan_tool_never_reaches_provider(tmp_path):
+    async def flow():
+        bus = MessageBus()
+        provider = CapturingProvider()
+        loop = AgentLoop(bus=bus, provider=provider, tools=ToolRegistry())
+        # 模拟生产事故形态：内存历史以孤儿 tool 消息挂在正常消息后
+        loop._history["cli:c"] = [
+            {"role": "user", "content": "早"},
+            {"role": "assistant", "content": "早"},
+            {"role": "tool", "tool_call_id": "x", "content": "孤儿"},
+        ]
+        await loop.handle_message(InboundMessage(
+            channel="cli", sender="u", chat_id="c", content="在吗"))
+        bus.stop()
+        return provider
+
+    provider = asyncio.run(flow())
+    msgs = provider.calls[0]
+    # 出站消息序列中不存在孤儿 tool（400 根因消除——请求必然合法）
+    for i, m in enumerate(msgs):
+        if m["role"] == "tool":
+            prev = msgs[i - 1]
+            assert prev.get("role") == "assistant" and prev.get("tool_calls")

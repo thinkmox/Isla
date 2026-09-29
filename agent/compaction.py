@@ -233,7 +233,16 @@ class CompactionManager:
             keep_count += 1
             if kept_tokens >= self.config.keep_recent_tokens:
                 break
-        return keep_count
+        # tool 配对保护（2026-09-29 400 热修）：切点不得落在 role=tool
+        # 消息上——否则保留尾部以孤儿 tool 开头（其 assistant
+        # tool_calls 已被摘要），provider 直接 400（「tool must follow
+        # tool_calls」）。切点向更旧方向回退到该组 tool 所属的
+        # assistant(tool_calls)，随保留尾部一并带上（代价：本次压缩
+        # 少摘一段；正确性优先）。
+        first_kept = len(history) - keep_count
+        while first_kept > 0 and history[first_kept].get("role") == "tool":
+            first_kept -= 1
+        return len(history) - first_kept
 
     async def compact_if_needed(
         self,
