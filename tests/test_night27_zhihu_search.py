@@ -487,3 +487,54 @@ class TestRunOnceRound:
         service.run_once()  # 同 url 重灌：信封水位幂等
         assert len(calls) == 2
         assert em.envelope_count() == 2  # 零重复信封
+
+
+# ── 搜索登录态（owner 控频轮 2026-09-29 接线）────────────────────
+
+class TestSearchCookieWiring:
+    def test_headers_anonymous_without_cookie_file(self, tmp_path):
+        headers = zhihu._search_headers(tmp_path / "nope.json")
+        assert headers["User-Agent"]
+        assert "Cookie" not in headers  # 缺失 fail-open 匿名回退
+
+    def test_headers_attach_zc0_when_present(self, tmp_path):
+        cookie_file = tmp_path / "zhihu-cookies.json"
+        cookie_file.write_text(json.dumps({"z_c0": "1:xxx=="}),
+                               encoding="utf-8")
+        headers = zhihu._search_headers(cookie_file)
+        assert headers["Cookie"] == "z_c0=1:xxx=="
+        assert headers["Referer"].endswith("/search")
+
+    def test_corrupt_cookie_file_fail_open(self, tmp_path):
+        cookie_file = tmp_path / "zhihu-cookies.json"
+        cookie_file.write_text("不是json", encoding="utf-8")
+        assert zhihu._search_headers(tmp_path / "broken2.json")[
+            "Cookie" if False else "Referer"]  # 另一文件缺失
+        assert "Cookie" not in zhihu._search_headers(cookie_file)
+        cookie_file.write_text('{"other": "x"}', encoding="utf-8")
+        assert "Cookie" not in zhihu._search_headers(cookie_file)
+
+    def test_default_fetcher_is_search_fetcher(self, tmp_path, monkeypatch):
+        # search_entries fetcher 缺省走 http_get_search（z_c0 登录态）
+        import inspect
+        seen: list[str] = []
+
+        def fake_search_fetcher(url: str) -> bytes:
+            seen.append(url)
+            return json.dumps({"data": []}).encode("utf-8")
+
+        monkeypatch.setattr(zhihu, "http_get_search", fake_search_fetcher)
+        entries = zhihu.search_entries("查询词", now=1759000000.0)
+        assert entries == []
+        assert len(seen) == 1
+        assert "search_v3" in seen[0]
+        # 默认参确实是新 fetcher（签名缺省值断言）
+        default = inspect.signature(
+            zhihu.search_entries).parameters["fetcher"].default
+        assert default is None
+
+    def test_hotlist_stays_anonymous_http_get(self):
+        # 热榜匿名可用：http_get 不动、不带 Cookie（行为零变化）
+        import inspect
+        src = inspect.getsource(zhihu.http_get)
+        assert "Cookie" not in src

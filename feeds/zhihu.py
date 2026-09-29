@@ -11,6 +11,7 @@ feeds 独立 venv；主 venv 离线 pytest 经注入 fetcher 走 fixture）。
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 from feeds.normalize import normalize_item
 
@@ -29,6 +30,13 @@ HOTLIST_URL = "https://api.zhihu.com/topstory/hot-list"
 SEARCH_URL = "https://www.zhihu.com/api/v4/search_v3"
 COMMENTS_URL = "https://api.zhihu.com/answers/{id}/comments"
 
+# 搜索登录态（owner 控频轮 2026-09-29 接线）：搜索接口匿名 403（热
+# 榜接口匿名可用）——z_c0 经扫码登录 profile 导出的 cookie 文件供给
+# （zhihu-cookies.json，凭据纪律：gitignore 面、零打印零入库；缺失
+# /损坏 fail-open 匿名回退，熔断语义兜底）
+REPO = Path(__file__).resolve().parents[1]
+DEFAULT_COOKIE_PATH = REPO / "data" / "feeds-profile" / "zhihu-cookies.json"
+
 _UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
        "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
 
@@ -40,6 +48,42 @@ def http_get(url: str, timeout: float = 30.0) -> bytes:
         "User-Agent": _UA,
         "Referer": "https://www.zhihu.com/hot",
     }, follow_redirects=True)
+    resp.raise_for_status()
+    return resp.content
+
+
+def _load_search_cookie(cookie_path: str | Path | None = None) -> str:
+    """搜索登录态读取：z_c0 cookie 文件（zhihu-cookies.json，格式
+    {"z_c0": "..."}——Playwright 扫码 profile 导出产物）。缺失/损坏
+    /字段缺失 → 空串（匿名回退 fail-open，凭据零打印零日志）。"""
+    path = Path(cookie_path) if cookie_path else DEFAULT_COOKIE_PATH
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    value = data.get("z_c0") if isinstance(data, dict) else None
+    return str(value).strip() if value else ""
+
+
+def _search_headers(cookie_path: str | Path | None = None) -> dict:
+    """搜索请求头：UA+Referer 基础上，z_c0 在位时附 Cookie（登录态）。
+    纯函数（cookie 路径可注入），测试全离线。"""
+    headers = {
+        "User-Agent": _UA,
+        "Referer": "https://www.zhihu.com/search",
+    }
+    cookie = _load_search_cookie(cookie_path)
+    if cookie:
+        headers["Cookie"] = f"z_c0={cookie}"
+    return headers
+
+
+def http_get_search(url: str, timeout: float = 30.0) -> bytes:
+    """搜索拉取实现（http_get 的搜索专用版：带 z_c0 登录态——搜索
+    接口匿名 403）。httpx 延迟 import 同款。"""
+    import httpx  # noqa: PLC0415 — feeds 独立 venv 依赖，主仓零新增
+    resp = httpx.get(url, timeout=timeout,
+                     headers=_search_headers(), follow_redirects=True)
     resp.raise_for_status()
     return resp.content
 
@@ -181,16 +225,20 @@ def parse_search(data) -> list[dict]:
     return items
 
 
-def search_entries(query: str, fetcher=http_get, now: float | None = None,
+def search_entries(query: str, fetcher=None, now: float | None = None,
                    limit: int = SEARCH_LIMIT,
                    comments_fetcher=None) -> list[dict]:
     """关键词搜索一路（mode=search，条目携带 query 字段）。query 空
-    → 跳过搜索返回 []（词表全空不打无的之矢）。回答条目高赞评论
-    fail-open（comments_fetcher 注入可测；评论面腐坏不影响正文进料，
-    该路记 debug 日志——正文已保住，不为此触熔断）。"""
+    → 跳过搜索返回 []（词表全空不打无的之矢）。fetcher 缺省用
+    http_get_search（z_c0 登录态——搜索接口匿名 403；测试注入 fetcher
+    替换）。回答条目高赞评论 fail-open（comments_fetcher 注入可测；
+    评论面腐坏不影响正文进料，该路记 debug 日志——正文已保住，不为
+    此触熔断）。"""
     query = " ".join(str(query or "").split())
     if not query:
         return []
+    if fetcher is None:
+        fetcher = http_get_search
     url = f"{SEARCH_URL}?t=general&q={query}&correlation=0&limit={limit}"
     items = parse_search(fetcher(url))[:limit]
     entries: list[dict] = []
