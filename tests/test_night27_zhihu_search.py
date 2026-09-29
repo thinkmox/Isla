@@ -502,8 +502,18 @@ class TestSearchCookieWiring:
         cookie_file.write_text(json.dumps({"z_c0": "1:xxx=="}),
                                encoding="utf-8")
         headers = zhihu._search_headers(cookie_file)
-        assert headers["Cookie"] == "z_c0=1:xxx=="
+        assert headers["Cookie"] == "z_c0=1:xxx=="  # 单键兼容格式
         assert headers["Referer"].endswith("/search")
+
+    def test_headers_raw_jar_format_preferred(self, tmp_path):
+        # 完整 cookie 罐格式（{"raw": …}——搜索接口实测需 d_c0 全套，
+        # 单 z_c0 400）：raw 键优先原样上送
+        cookie_file = tmp_path / "zhihu-cookies.json"
+        cookie_file.write_text(json.dumps(
+            {"raw": "z_c0=1:xxx==; d_c0=did; q_c1=q"}, ensure_ascii=False),
+            encoding="utf-8")
+        headers = zhihu._search_headers(cookie_file)
+        assert headers["Cookie"] == "z_c0=1:xxx==; d_c0=did; q_c1=q"
 
     def test_corrupt_cookie_file_fail_open(self, tmp_path):
         cookie_file = tmp_path / "zhihu-cookies.json"

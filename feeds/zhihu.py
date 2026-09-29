@@ -53,28 +53,35 @@ def http_get(url: str, timeout: float = 30.0) -> bytes:
 
 
 def _load_search_cookie(cookie_path: str | Path | None = None) -> str:
-    """搜索登录态读取：z_c0 cookie 文件（zhihu-cookies.json，格式
-    {"z_c0": "..."}——Playwright 扫码 profile 导出产物）。缺失/损坏
-    /字段缺失 → 空串（匿名回退 fail-open，凭据零打印零日志）。"""
+    """搜索登录态读取：cookie 文件（zhihu-cookies.json，Playwright
+    persistent profile 导出产物）。两种格式：{"raw": "k=v; …"}（完整
+    cookie 罐串——搜索接口实测需 d_c0 全套，单 z_c0 400）或
+    {"z_c0": …}（单键兼容）。缺失/损坏/为空 → 空串（匿名回退
+    fail-open，凭据零打印零日志）。"""
     path = Path(cookie_path) if cookie_path else DEFAULT_COOKIE_PATH
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return ""
-    value = data.get("z_c0") if isinstance(data, dict) else None
-    return str(value).strip() if value else ""
+    if not isinstance(data, dict):
+        return ""
+    raw = str(data.get("raw") or "").strip()
+    if raw:
+        return raw
+    z = str(data.get("z_c0") or "").strip()
+    return f"z_c0={z}" if z else ""
 
 
 def _search_headers(cookie_path: str | Path | None = None) -> dict:
-    """搜索请求头：UA+Referer 基础上，z_c0 在位时附 Cookie（登录态）。
-    纯函数（cookie 路径可注入），测试全离线。"""
+    """搜索请求头：UA+Referer 基础上，cookie 在位时附 Cookie（登录
+    态整罐）。纯函数（cookie 路径可注入），测试全离线。"""
     headers = {
         "User-Agent": _UA,
         "Referer": "https://www.zhihu.com/search",
     }
     cookie = _load_search_cookie(cookie_path)
     if cookie:
-        headers["Cookie"] = f"z_c0={cookie}"
+        headers["Cookie"] = cookie
     return headers
 
 
