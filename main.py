@@ -354,6 +354,8 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
                 independent_enabled=(
                     config.exploration_independent_interest_enabled),
                 min_evidence=config.exploration_min_evidence,
+                search_min_interval_minutes=(
+                    config.exploration_search_min_interval_minutes),
             ))
 
     # 技能目录（night23-skills-loader）：skills.enabled 显式开启才装配

@@ -239,6 +239,11 @@ class Config:
     exploration_share_mode: str = "active"
     exploration_independent_interest_enabled: bool = True
     exploration_min_evidence: int = 2
+    # 探索搜索节流（owner 2026-09-29 控频）：两次探索搜索（意图驱动
+    # 经 execute_intent_search 的抓取）之间的最小间隔分钟数；0/负=
+    # 不限（校验特例同 wake_daily_cap）。进程内存计时重启归零如实
+    # 声明；与 feeds 定时搜索共查询历史账本与熔断器（search 键）。
+    exploration_search_min_interval_minutes: int = 30
 
     @classmethod
     def load(cls, path: str | Path = "config.json") -> Config:
@@ -348,6 +353,8 @@ class Config:
             exploration_independent_interest_enabled=data.get(
                 "exploration_independent_interest_enabled", True),
             exploration_min_evidence=data.get("exploration_min_evidence", 2),
+            exploration_search_min_interval_minutes=data.get(
+                "exploration_search_min_interval_minutes", 30),
         )
 
 
@@ -375,9 +382,10 @@ _BOOL_KEYS = (
 )
 # 正整数键（consolidation_every_turns / wake_daily_cap /
 # wake_serendipity_every / schedule_cooldown_seconds /
-# schedule_daily_cap / exploration_daily_cap / wake_residence_hours
-# 除外：0/负数 = 不触发/不设上限/关闭反回音/关闭冷却/探索分享不设
-# 上限/不滞留，见字段注释）
+# schedule_daily_cap / exploration_daily_cap / wake_residence_hours /
+# exploration_search_min_interval_minutes 除外：0/负数 = 不触发/不设
+# 上限/关闭反回音/关闭冷却/探索分享不设上限/不滞留/探索搜索不限速，
+# 见字段注释）
 _INT_KEYS = (
     "max_tokens", "max_iterations", "embedding_dimensions",
     "telegram_poll_timeout", "web_port", "context_window_tokens",
@@ -387,6 +395,7 @@ _INT_KEYS = (
     "subagent_max_active", "context_pressure_window_tokens",
     "wake_serendipity_every", "exploration_daily_cap",
     "exploration_min_evidence", "wake_residence_hours",
+    "exploration_search_min_interval_minutes",
 )
 _LIST_KEYS = (
     "telegram_allow_from", "telegram_allow_groups", "qq_allow_from",
@@ -428,7 +437,8 @@ def _validate(data: dict) -> None:
                               "schedule_cooldown_seconds",
                               "schedule_daily_cap",
                               "exploration_daily_cap",
-                              "wake_residence_hours")
+                              "wake_residence_hours",
+                              "exploration_search_min_interval_minutes")
                   and v <= 0):
                 errors.append(f"config.{key} 期望正整数，实际 {v!r}")
 

@@ -538,6 +538,7 @@ class TestConfigKeys:
         assert config.exploration_share_mode == "active"
         assert config.exploration_independent_interest_enabled is True
         assert config.exploration_min_evidence == 2
+        assert config.exploration_search_min_interval_minutes == 30
 
     def test_load_maps_values(self, tmp_path):
         cfg_file = tmp_path / "config.json"
@@ -549,6 +550,7 @@ class TestConfigKeys:
             "exploration_share_mode": "passive",
             "exploration_independent_interest_enabled": False,
             "exploration_min_evidence": 3,
+            "exploration_search_min_interval_minutes": 45,
         }, ensure_ascii=False), encoding="utf-8")
         config = Config.load(cfg_file)
         assert config.exploration_enabled is True
@@ -557,6 +559,7 @@ class TestConfigKeys:
         assert config.exploration_share_mode == "passive"
         assert config.exploration_independent_interest_enabled is False
         assert config.exploration_min_evidence == 3
+        assert config.exploration_search_min_interval_minutes == 45
 
     def _load_raw(self, tmp_path, extra) -> None:
         cfg_file = tmp_path / "config.json"
@@ -581,6 +584,10 @@ class TestConfigKeys:
                 tmp_path, {"exploration_independent_interest_enabled": 1})
         with pytest.raises(ValueError, match="exploration_share_mode"):
             self._load_raw(tmp_path, {"exploration_share_mode": ["active"]})
+        with pytest.raises(ValueError,
+                           match="exploration_search_min_interval_minutes"):
+            self._load_raw(
+                tmp_path, {"exploration_search_min_interval_minutes": "30"})
 
     def test_daily_cap_zero_means_unlimited_min_evidence_rejects_zero(
             self, tmp_path):
@@ -592,6 +599,11 @@ class TestConfigKeys:
             self._load_raw(tmp_path, {"exploration_min_evidence": 0})
         with pytest.raises(ValueError, match="exploration_min_evidence"):
             self._load_raw(tmp_path, {"exploration_min_evidence": -2})
+        # 搜索节流 0/负 = 不限速（合法，特例同 wake_daily_cap）
+        self._load_raw(
+            tmp_path, {"exploration_search_min_interval_minutes": 0})
+        self._load_raw(
+            tmp_path, {"exploration_search_min_interval_minutes": -5})
 
     def test_example_json_in_sync_with_config(self):
         example = json.loads(
@@ -604,6 +616,7 @@ class TestConfigKeys:
             ("exploration_share_mode", "active"),
             ("exploration_independent_interest_enabled", True),
             ("exploration_min_evidence", 2),
+            ("exploration_search_min_interval_minutes", 30),
         ):
             assert key in example, key
             assert example[key] == default, key

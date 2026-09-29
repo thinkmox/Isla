@@ -134,7 +134,9 @@ def _turn(history=None):
 
 
 def _plugin(tmp_path, replies, *, service=None, daily_cap=2,
-            quiet_hours="", share_mode="active", governance=None):
+            quiet_hours="", share_mode="active", governance=None,
+            search_min_interval_minutes=0):  # 场景默认关节流（节流语义
+    # 有专属单测；场景套件专注 §8 原十五场景）
     store = ExplorationStore(tmp_path / "exploration.db")
     gov = governance or ProactiveGovernance(
         targets=[TARGET], cooldown_seconds=3600, clock=lambda: BASE)
@@ -145,7 +147,8 @@ def _plugin(tmp_path, replies, *, service=None, daily_cap=2,
         self_reader=lambda: "## 我的兴趣与关注\n- 推荐系统：好奇",
         query_history=QueryHistory(tmp_path / "history.json"),
         daily_cap=daily_cap, quiet_hours=quiet_hours,
-        share_mode=share_mode, min_evidence=2)
+        share_mode=share_mode, min_evidence=2,
+        search_min_interval_minutes=search_min_interval_minutes)
     plugin.initialize(SimpleNamespace(bus=FakeBus(), provider=FakeProvider(
         replies), model="fake-model", max_tokens=512))
     return plugin, store, gov

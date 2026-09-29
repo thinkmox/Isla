@@ -86,6 +86,8 @@ CYCLE_SHARED = "shared"
 # 搜索不可用放弃常量（2026-09-29 热修）：feeds search 未启用属持久
 # 配置态非瞬态失败——重试无意义，意图 abandoned 终态
 CYCLE_INTENT_ABANDONED = "intent_abandoned"
+# 搜索节流常量（owner 2026-09-29 控频）：距上次探索搜索不足最小间隔
+CYCLE_SEARCH_THROTTLED = "search_throttled"
 
 # 探索主体性分享模板（PLAN-subjective-exploration §4 三句式骨架参数
 # 化；措辞从 wake 的「主动分享任务」任务化模板改为探索主体性——
@@ -168,7 +170,8 @@ class ExplorationPlugin(Plugin):
                  daily_cap: int = 2, quiet_hours: str = "",
                  share_mode: str = "active",
                  independent_enabled: bool = True,
-                 min_evidence: int = 2) -> None:
+                 min_evidence: int = 2,
+                 search_min_interval_minutes: int = 30) -> None:
         if share_mode not in ("active", "passive"):
             raise ValueError(
                 f"exploration_share_mode 非法: {share_mode!r}"
@@ -195,6 +198,11 @@ class ExplorationPlugin(Plugin):
         self._independent_enabled = bool(independent_enabled)
         self._min_evidence = max(1, int(min_evidence))
         self._share_counts: dict = {}  # 探索分享独立每日计数（进程内存）
+        # 搜索节流（owner 2026-09-29 控频）：两次探索搜索的最小间隔；
+        # 0/负=不限。计时进程内存（last_search_at 重启归零如实声明）
+        self._search_min_interval_s = max(
+            0.0, float(search_min_interval_minutes) * 60)
+        self._last_search_at: Optional[float] = None
         self._ctx: PluginContext | None = None
         self._task: asyncio.Task | None = None
         self._terminated = False
@@ -380,6 +388,12 @@ class ExplorationPlugin(Plugin):
         # 同款纪律；分享治理在 step5 同窗复用）
         if self._in_quiet_window(now):
             return CYCLE_QUIET
+        # 搜索节流（owner 控频）：距上次探索搜索不足最小间隔 → 本轮
+        # 不搜索（意图保持 approved 原样，零认领零查询生成零请求）
+        if (self._search_min_interval_s > 0
+                and self._last_search_at is not None
+                and now - self._last_search_at < self._search_min_interval_s):
+            return CYCLE_SEARCH_THROTTLED
         store = self.store
         intent = store.claim_next_intent(now=now)  # approved → searching
         if intent is None:
@@ -392,6 +406,7 @@ class ExplorationPlugin(Plugin):
                                     now=now)
             return CYCLE_QUERY_UNAVAILABLE
         try:
+            self._last_search_at = float(now)  # 尝试即计频（风险面=请求）
             result = self._execute_search(query_plan["query"])
         except Exception as e:
             logger.warning("[exploration] 搜索异常（意图回队列）: %s", e)

@@ -91,5 +91,6 @@
   "exploration_daily_cap": 2,
   "exploration_share_mode": "active",
   "exploration_independent_interest_enabled": true,
-  "exploration_min_evidence": 2
+  "exploration_min_evidence": 2,
+  "exploration_search_min_interval_minutes": 30
 }

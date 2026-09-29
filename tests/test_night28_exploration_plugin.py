@@ -28,6 +28,7 @@ from agent.plugins.builtin.exploration_plugin import (
     CYCLE_QUERY_UNAVAILABLE,
     CYCLE_REVIEWING,
     CYCLE_SEARCH_FAILED,
+    CYCLE_SEARCH_THROTTLED,
     MAX_EVIDENCE_PER_CYCLE,
     ExplorationPlugin,
     build_query_prompt,
@@ -115,6 +116,12 @@ _GOOD_QUERY = (
     "reason: 直接对准问题\n"
     "</exploration_query>")
 
+_GOOD_QUERY_2 = (
+    "<exploration_query>\n"
+    "query: 实验数据版本不一致\n"
+    "reason: 换个角度验证\n"
+    "</exploration_query>")
+
 
 def _turn(history=None) -> TurnHandle:
     return TurnHandle(
@@ -131,7 +138,7 @@ def _ctx(provider) -> SimpleNamespace:
 
 def _plugin(tmp_path, provider, *, service=None, quiet_hours="",
             independent_enabled=True, clock=None, config=None,
-            history=None):
+            history=None, search_min_interval_minutes=None):
     store = ExplorationStore(tmp_path / "exploration.db")
     gov = ProactiveGovernance(targets=[TARGET], clock=lambda: BASE)
     plugin = ExplorationPlugin(
@@ -142,7 +149,9 @@ def _plugin(tmp_path, provider, *, service=None, quiet_hours="",
         query_history=history or QueryHistory(tmp_path / "history.json"),
         daily_cap=2, quiet_hours=quiet_hours,
         share_mode="active", independent_enabled=independent_enabled,
-        min_evidence=2)
+        min_evidence=2,
+        **({"search_min_interval_minutes": search_min_interval_minutes}
+           if search_min_interval_minutes is not None else {}))
     plugin.initialize(_ctx(provider))
     return plugin, store, gov
 
@@ -323,6 +332,55 @@ class TestWakeCycle:
         assert store.list_persona_candidates() == []
         assert store.list_share_decisions() == []
 
+    def test_search_throttle_within_interval(self, tmp_path):
+        # owner 控频（2026-09-29）：两次探索搜索最小间隔内，第二轮不
+        # 认领不生成查询不请求（意图保持 approved 原样）
+        class TickClock:
+            def __init__(self, t):
+                self.now = t
+
+            def __call__(self):
+                return self.now
+
+        clock = TickClock(BASE)
+        provider = FakeProvider([_GOOD_QUERY, _GOOD_QUERY_2])
+        service = FakeService(results=[
+            {"ok": True, "entries": [_entry(1)], "errors": []},
+            {"ok": True, "entries": [_entry(2)], "errors": []}])
+        plugin, store, _gov = _plugin(
+            tmp_path, provider, service=service, clock=clock,
+            search_min_interval_minutes=30)
+        first = _approved_intent(store, question="问题一")
+        assert asyncio.run(plugin.wake_cycle(BASE)) == CYCLE_REVIEWING
+        assert service.queries == ["论文实验数据对不上 原因"]
+        # 10 分钟后第二个 approved 意图 → 节流，意图原样、零请求
+        clock.now = BASE + 10 * 60
+        second = _approved_intent(store, question="问题二")
+        result = asyncio.run(plugin.wake_cycle(clock.now))
+        assert result == CYCLE_SEARCH_THROTTLED
+        assert store.get_intent(second)["status"] == "approved"
+        assert service.queries == ["论文实验数据对不上 原因"]  # 零新请求
+        # 超过间隔 → 正常搜索
+        clock.now = BASE + 31 * 60
+        result = asyncio.run(plugin.wake_cycle(clock.now))
+        assert result == CYCLE_REVIEWING
+        assert len(service.queries) == 2
+
+    def test_search_throttle_zero_disables(self, tmp_path):
+        # 0 = 不限速：背靠背两轮都可搜索
+        provider = FakeProvider([_GOOD_QUERY, _GOOD_QUERY_2])
+        service = FakeService(results=[
+            {"ok": True, "entries": [_entry(1)], "errors": []},
+            {"ok": True, "entries": [_entry(2)], "errors": []}])
+        plugin, store, _gov = _plugin(
+            tmp_path, provider, service=service,
+            search_min_interval_minutes=0)
+        _approved_intent(store, question="问题一")
+        assert asyncio.run(plugin.wake_cycle(BASE)) == CYCLE_REVIEWING
+        _approved_intent(store, question="问题二")
+        assert asyncio.run(plugin.wake_cycle(BASE)) == CYCLE_REVIEWING
+        assert len(service.queries) == 2
+
     def test_search_not_enabled_abandons_intent(self, tmp_path):
         # 2026-09-29 热修：feeds search 未启用属持久配置态非瞬态失败
         # ——意图 abandoned 终态，不再每 5min 空转重试同一意图
@@ -330,7 +388,9 @@ class TestWakeCycle:
         service = FakeService(results=[
             {"ok": False, "entries": [],
              "errors": ["search 未启用（feeds 配置）"]}])
-        plugin, store, _gov = _plugin(tmp_path, provider, service=service)
+        plugin, store, _gov = _plugin(
+            tmp_path, provider, service=service,
+            search_min_interval_minutes=0)
         intent_id = _approved_intent(store)
         result = asyncio.run(plugin.wake_cycle(BASE))
         assert result == "intent_abandoned"
