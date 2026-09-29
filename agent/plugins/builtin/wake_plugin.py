@@ -107,7 +107,8 @@ class WakePlugin(Plugin):
                  daily_cap: int = 1, quiet_hours: str = "",
                  keywords=None,
                  keywords_provider: Optional[Callable[[], list]] = None,
-                 serendipity_every: int = 3) -> None:
+                 serendipity_every: int = 3,
+                 residence_hours: float = CONTENT_MIN_RESIDENCE_HOURS) -> None:
         # 共享治理（night14 wake14-governance）：与 SchedulerPlugin
         # 注入同一实例；未注入时自建（targets 白名单，冷却默认 3600s）
         self._governance = (
@@ -129,6 +130,10 @@ class WakePlugin(Plugin):
         # 分享序列号（进程内存，重启归零）。
         self._serendipity_every = max(0, int(serendipity_every))
         self._share_seq = 0
+        # 滞留门槛（owner 轮后调整 2026-09-29 键化）：内容入箱后须滞
+        # 留满 N 小时才可被分享（冲动抑制）；0/负=不滞留；默认取
+        # CONTENT_MIN_RESIDENCE_HOURS=24 与原语义一致（零回归）。
+        self._residence_hours = max(0.0, float(residence_hours))
         # 每日本地日期 → 已分享条数（进程内存计数；重启清零 = 宽松上
         # 限，池阈值/滞留/去重仍兜底）
         self._push_counts: dict = {}
@@ -293,7 +298,8 @@ class WakePlugin(Plugin):
         state.begin_attempt(f"wake-{int(now)}", now)
         state.note_evaluation(now)
         try:
-            # 4. unsettled 过滤 seen + 滞留（<24h 不合格）
+            # 4. unsettled 过滤 seen + 滞留（age < residence_hours
+            # 不合格；0=不滞留，键化见构造参 residence_hours）
             seen_filtered = [i for i in self._eventmail.unsettled_content()
                              if not state.is_seen(i["mail_id"])]
             now_dt = datetime.fromtimestamp(now)
@@ -302,7 +308,7 @@ class WakePlugin(Plugin):
                 first_seen = _parse_iso(item.get("created_at"))
                 age_hours = ((now_dt - first_seen).total_seconds() / 3600
                              if first_seen is not None else 0.0)
-                if age_hours >= CONTENT_MIN_RESIDENCE_HOURS:
+                if age_hours >= self._residence_hours:
                     eligible.append(item)
             if not eligible:
                 state.finish_attempt("no_due", now)

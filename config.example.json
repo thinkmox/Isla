@@ -78,6 +78,7 @@
   "wake_quiet_hours": "",
   "wake_interest_keywords": [],
   "wake_serendipity_every": 3,
+  "wake_residence_hours": 24,
   "thinking_enabled": false,
   "show_thinking": false,
   "vision_enabled": false,

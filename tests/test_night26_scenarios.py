@@ -37,6 +37,7 @@ from agent.consolidation import (
     build_consolidation_prompt,
     validate_self,
 )
+from agent.wake import CONTENT_MIN_RESIDENCE_HOURS
 from agent.persona_drift import DRIFT_SYSTEM_PROMPT
 from agent.persona_interests import merge_keywords, parse_interest_keywords
 from agent.plugins.base import Plugin
@@ -340,18 +341,22 @@ def test_scenario_f_contract_inspect():
 
     # WakePlugin：旧参序不变，keywords_provider 追加且默认 None；
     # night27-wake-anti-echo 尾部追加 serendipity_every（默认 3，
-    # 0/负=关——构造面契约演进，计划内 sanction，NOTES 登记）
+    # 0/负=关）；owner 轮后调整（2026-09-29）尾部追加 residence_hours
+    # （默认 24=原常数，0/负=不滞留）——构造面契约演进（尾部追加式，
+    # [1:8] 旧参序断言零放松，owner 指示 sanction，NOTES 登记）
     wake_params = list(inspect.signature(WakePlugin.__init__).parameters)
     assert wake_params[1:8] == [
         "targets", "governance", "wake_state", "eventmail", "clock",
         "daily_cap", "quiet_hours",
     ]
     assert wake_params[8:] == ["keywords", "keywords_provider",
-                               "serendipity_every"]
+                               "serendipity_every", "residence_hours"]
     assert inspect.signature(
         WakePlugin.__init__).parameters["keywords_provider"].default is None
     assert inspect.signature(
         WakePlugin.__init__).parameters["serendipity_every"].default == 3
+    assert inspect.signature(WakePlugin.__init__).parameters[
+        "residence_hours"].default == CONTENT_MIN_RESIDENCE_HOURS
 
     # 新模块均为纯函数/工具面，非插件
     import agent.persona_drift as pd

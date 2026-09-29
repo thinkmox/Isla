@@ -308,6 +308,7 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
                 keywords=config.wake_interest_keywords,
                 keywords_provider=keywords_provider,
                 serendipity_every=config.wake_serendipity_every,
+                residence_hours=config.wake_residence_hours,
             ))
 
         # 探索闭环（night28-exploration-plugin）：exploration_enabled

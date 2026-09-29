@@ -67,7 +67,7 @@ def _item(title, summary="摘要内容"):
 
 def _plugin(tmp_path, *, bus=None, clock=lambda: BASE, cap=0,
             quiet="", keywords=None, governance=None, items=3,
-            created_at=OLD):
+            created_at=OLD, residence_hours=None):
     # 默认 3 条 25h 龄中性条目：单条质量 0.693×2^(-25/36)≈0.429，
     # 3 条 ≈1.29 恰过阈值 1.0（滞留+衰减叠加后的口径，全文件统一）
     mail = EventMailStore(tmp_path / "eventmail.db")
@@ -79,10 +79,12 @@ def _plugin(tmp_path, *, bus=None, clock=lambda: BASE, cap=0,
     state = WakeState(tmp_path / "wake.db")
     gov = governance or ProactiveGovernance(
         targets=[TARGET], cooldown_seconds=3600, clock=clock)
+    extra = ({"residence_hours": residence_hours}
+             if residence_hours is not None else {})
     plugin = WakePlugin(
         targets=[TARGET], governance=gov, wake_state=state,
         eventmail=mail, clock=clock, daily_cap=cap,
-        quiet_hours=quiet, keywords=keywords)
+        quiet_hours=quiet, keywords=keywords, **extra)
     plugin.initialize(_ctx(bus or FakeBus()))
     return plugin, gov, mail, state
 
@@ -138,6 +140,25 @@ def test_residence_under_24h_not_eligible(tmp_path):
     sent = asyncio.run(plugin.tick(BASE))
     assert sent == 0  # 全部 <24h 滞留 → 不合格 → no_due
     assert plugin._ctx.bus.inbound == []
+    assert state.last_attempt()["outcome"] == "no_due"
+
+
+def test_residence_hours_zero_shares_fresh_content(tmp_path):
+    # owner 轮后调整（2026-09-29 键化）：residence_hours=0 = 不滞留，
+    # 刚入箱（0h 龄）内容立即可分享（3 条中性 0.5 新条目 × 0.693
+    # ≈2.08 > 阈值 1.0）
+    plugin, _gov, _mail, _state = _plugin(tmp_path, items=3,
+                                          created_at=BASE,
+                                          residence_hours=0)
+    assert asyncio.run(plugin.tick(BASE)) == 1
+    assert len(plugin._ctx.bus.inbound) == 1
+
+
+def test_residence_hours_default_keeps_24h_gate(tmp_path):
+    # 默认参（24h）语义零回归：0h 龄新条目仍被滞留门槛拦下
+    plugin, _gov, _mail, state = _plugin(tmp_path, items=3,
+                                         created_at=BASE)
+    assert asyncio.run(plugin.tick(BASE)) == 0
     assert state.last_attempt()["outcome"] == "no_due"
 
 

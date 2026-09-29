@@ -99,6 +99,11 @@ class Config:
     # 0/负 = 不启用（校验特例同 wake_daily_cap）；反回音只改分享选
     # 品（选哪个），兴趣三档打分/池阈值/24h 滞留/每日上限/冷却全不动
     wake_serendipity_every: int = 3
+    # 滞留门槛（owner 轮后调整 2026-09-29 键化）：内容入箱后须滞留
+    # 满 N 小时才可被 wake 分享（冲动抑制——内容至少滞留一段时间才
+    # 可能被分享）；0/负 = 不滞留（校验特例同 wake_daily_cap）；默认
+    # 24 与原常数 CONTENT_MIN_RESIDENCE_HOURS 一致（零回归）
+    wake_residence_hours: int = 24
     # compaction（长对话压缩）：均有默认，数值参考
     context_window_tokens: int = 32768
     compaction_soft_limit_ratio: float = 0.74
@@ -284,6 +289,7 @@ class Config:
             wake_quiet_hours=data.get("wake_quiet_hours", ""),
             wake_interest_keywords=list(data.get("wake_interest_keywords", [])),
             wake_serendipity_every=data.get("wake_serendipity_every", 3),
+            wake_residence_hours=data.get("wake_residence_hours", 24),
             context_window_tokens=data.get("context_window_tokens", 32768),
             compaction_soft_limit_ratio=data.get("compaction_soft_limit_ratio", 0.74),
             compaction_keep_recent_tokens=data.get("compaction_keep_recent_tokens", 20000),
@@ -369,8 +375,9 @@ _BOOL_KEYS = (
 )
 # 正整数键（consolidation_every_turns / wake_daily_cap /
 # wake_serendipity_every / schedule_cooldown_seconds /
-# schedule_daily_cap / exploration_daily_cap 除外：0/负数 =
-# 不触发/不设上限/关闭反回音/关闭冷却/探索分享不设上限，见字段注释）
+# schedule_daily_cap / exploration_daily_cap / wake_residence_hours
+# 除外：0/负数 = 不触发/不设上限/关闭反回音/关闭冷却/探索分享不设
+# 上限/不滞留，见字段注释）
 _INT_KEYS = (
     "max_tokens", "max_iterations", "embedding_dimensions",
     "telegram_poll_timeout", "web_port", "context_window_tokens",
@@ -379,7 +386,7 @@ _INT_KEYS = (
     "schedule_cooldown_seconds", "schedule_daily_cap", "wake_daily_cap",
     "subagent_max_active", "context_pressure_window_tokens",
     "wake_serendipity_every", "exploration_daily_cap",
-    "exploration_min_evidence",
+    "exploration_min_evidence", "wake_residence_hours",
 )
 _LIST_KEYS = (
     "telegram_allow_from", "telegram_allow_groups", "qq_allow_from",
@@ -420,7 +427,8 @@ def _validate(data: dict) -> None:
                               "wake_serendipity_every",
                               "schedule_cooldown_seconds",
                               "schedule_daily_cap",
-                              "exploration_daily_cap")
+                              "exploration_daily_cap",
+                              "wake_residence_hours")
                   and v <= 0):
                 errors.append(f"config.{key} 期望正整数，实际 {v!r}")
 
