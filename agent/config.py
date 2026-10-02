@@ -244,6 +244,15 @@ class Config:
     # 不限（校验特例同 wake_daily_cap）。进程内存计时重启归零如实
     # 声明；与 feeds 定时搜索共查询历史账本与熔断器（search 键）。
     exploration_search_min_interval_minutes: int = 30
+    # 心事栈（night29-concern-kernel，主动表达轮）：分享判据换轨的
+    # 机械位参数——concern_half_life_hours 为心事优先级指数衰减半衰
+    # 期（小时，须正整数，衰减数学要求）；concern_match_threshold 为
+    # 字符二元组 Jaccard 相似度命中阈值，域 (0,1]（=0 恒命中/>1 恒
+    # 不命中都违背「撞上心事才开口」语义，域校验同
+    # compaction_soft_limit_ratio 先例）。本步只登记参数，闸位接线
+    # 归 step2 wake 心事闸（expression_v2_enabled）。
+    concern_half_life_hours: int = 72
+    concern_match_threshold: float = 0.2
 
     @classmethod
     def load(cls, path: str | Path = "config.json") -> Config:
@@ -355,6 +364,8 @@ class Config:
             exploration_min_evidence=data.get("exploration_min_evidence", 2),
             exploration_search_min_interval_minutes=data.get(
                 "exploration_search_min_interval_minutes", 30),
+            concern_half_life_hours=data.get("concern_half_life_hours", 72),
+            concern_match_threshold=data.get("concern_match_threshold", 0.2),
         )
 
 
@@ -395,7 +406,7 @@ _INT_KEYS = (
     "subagent_max_active", "context_pressure_window_tokens",
     "wake_serendipity_every", "exploration_daily_cap",
     "exploration_min_evidence", "wake_residence_hours",
-    "exploration_search_min_interval_minutes",
+    "exploration_search_min_interval_minutes", "concern_half_life_hours",
 )
 _LIST_KEYS = (
     "telegram_allow_from", "telegram_allow_groups", "qq_allow_from",
@@ -411,7 +422,7 @@ _STR_KEYS = (
     "wake_quiet_hours", "shell_restore_dir", "memes_dir",
     "exploration_db_path", "exploration_share_mode",
 )
-_FLOAT_KEYS = ("telegram_send_interval_s",)
+_FLOAT_KEYS = ("telegram_send_interval_s", "concern_match_threshold")
 
 
 def _validate(data: dict) -> None:
@@ -455,6 +466,16 @@ def _validate(data: dict) -> None:
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 < v <= 1:
             errors.append(
                 "config.context_pressure_ratio 期望 0<r<=1 的 int/float，"
+                f"实际 {type(v).__name__}({v!r})")
+
+    # 心事匹配阈值域 (0,1]（night29-concern-kernel：=0 恒命中/>1 恒
+    # 不命中，都违背「撞上心事才开口」语义——域校验与类型校验分离，
+    # compaction_soft_limit_ratio 先例）
+    if "concern_match_threshold" in data:
+        v = data["concern_match_threshold"]
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 < v <= 1:
+            errors.append(
+                "config.concern_match_threshold 期望 0<t<=1 的 int/float，"
                 f"实际 {type(v).__name__}({v!r})")
 
     for key in _LIST_KEYS:
