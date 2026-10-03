@@ -98,5 +98,6 @@
   "concern_match_threshold": 0.2,
   "expression_v2_enabled": false,
   "reaction_ttl_hours": 72,
-  "affect_enabled": false
+  "affect_enabled": false,
+  "push_reply_window_hours": 24
 }

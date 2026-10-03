@@ -267,6 +267,10 @@ class Config:
     # 归）；开启即影子期（只记日志不改行为，active 归 owner 显式翻
     # 键 pace_shadow，step6）。
     affect_enabled: bool = False
+    # 回应归因窗口（night29-responsiveness）：推送后 N 小时内的真实
+    # 用户消息计为一次回应（推送注入本身与其它推送按 ε 窗 60s 排
+    # 除）。须正整数。
+    push_reply_window_hours: int = 24
 
     @classmethod
     def load(cls, path: str | Path = "config.json") -> Config:
@@ -383,6 +387,8 @@ class Config:
             expression_v2_enabled=data.get("expression_v2_enabled", False),
             reaction_ttl_hours=data.get("reaction_ttl_hours", 72),
             affect_enabled=data.get("affect_enabled", False),
+            push_reply_window_hours=data.get(
+                "push_reply_window_hours", 24),
         )
 
 
@@ -425,7 +431,7 @@ _INT_KEYS = (
     "wake_serendipity_every", "exploration_daily_cap",
     "exploration_min_evidence", "wake_residence_hours",
     "exploration_search_min_interval_minutes", "concern_half_life_hours",
-    "reaction_ttl_hours",
+    "reaction_ttl_hours", "push_reply_window_hours",
 )
 _LIST_KEYS = (
     "telegram_allow_from", "telegram_allow_groups", "qq_allow_from",

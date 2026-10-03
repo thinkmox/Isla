@@ -94,6 +94,31 @@ INCREMENT_USER_MESSAGE_ATTACHMENT = 0.4
 INCREMENT_REPLY_URGE = 0.5
 INCREMENT_REPLY_ATTACHMENT = 0.5
 
+# ── 回应归因与度量（night29-responsiveness）──────────────────────
+# ε 窗（秒）：推送注入本身与其它推送的注入按 ±ε 排除——programmatic
+# 注入在会话事件库中呈 user 事件，时间上贴着 pushed_at。
+REPLY_WINDOW_EPSILON_SECONDS = 60.0
+# 滑动窗口：最近 N 次推送的回应率（推送稀疏防陈旧全史拖累）。
+PUSH_WINDOW_SIZE = 10
+# Beta(2,2) 先验：推送稀疏时防方差爆炸（回应率向 0.5 收敛而非 0/1
+# 摆动）——先验常数显式假设，NOTES 登记。
+BETA_PRIOR_ALPHA = 2.0
+BETA_PRIOR_BETA = 2.0
+# 机械负信号硬闸：命中停止词表 → 无条件压制 48h，凌驾一切控制器
+# （控制器优化回复率，「别推了」会被学成「多推」——奖励错设经典陷
+# 阱，必须有闸外硬闸）。词表=模块常数（v1 机械匹配零成本；LLM 语义
+# 识别挂账 v2）。
+NEGATIVE_SIGNAL_WORDS = ("别推", "别发", "别吵", "闭嘴", "不要再发", "stop")
+SUPPRESSION_KIND_NEGATIVE = "negative_signal"
+SUPPRESSION_HOURS = 48.0
+
+_SUPPRESSION_SCHEMA = """
+CREATE TABLE IF NOT EXISTS suppression (
+    kind TEXT PRIMARY KEY,
+    until TEXT NOT NULL
+)
+"""
+
 
 def _iso(now: float | None) -> str:
     if now is None:
@@ -146,6 +171,79 @@ def build_reaction_prompt(*, title: str, summary: str, concern: str,
     )
 
 
+def hits_negative_signal(text: str) -> bool:
+    """机械负信号判定（纯函数）：文本 casefold 命中停止词表任一子串
+    → True（v1 机械匹配零成本；LLM 语义识别挂账 v2）。"""
+
+    folded = str(text or "").casefold()
+    return any(word in folded for word in NEGATIVE_SIGNAL_WORDS)
+
+
+def attribute_push_replies(pushes: list, user_events: list, *,
+                           now: float, window_hours: float,
+                           epsilon: float = REPLY_WINDOW_EPSILON_SECONDS
+                           ) -> list:
+    """回应归因（纯函数）：对每次推送（升序），推送后
+    (pushed_at+ε, pushed_at+window_hours] 窗口内的真实用户消息=一次
+    回应（恰在窗界算回应）；任何推送 ±ε 内的用户事件一律排除（那是
+    推送注入本身/其它推送的注入，不是用户在说话）。
+
+    pushes=[{pushed_at: epoch}]（升序），user_events=[{ts: epoch,
+    text}]。返回逐推送 [{"replied": bool, "negative": bool}]（负信号
+    判定只看归因成功的回应文本）。时间锚无法解析的推送按未回应计
+    （保守向下——宁可少算回应不可虚高）。"""
+
+    events = sorted((float(e["ts"]), str(e.get("text") or ""))
+                    for e in (user_events or []))
+    push_epochs = []
+    for push in pushes or []:
+        try:
+            push_epochs.append(float(push["pushed_at"]))
+        except (TypeError, ValueError):
+            push_epochs.append(None)
+    results = []
+    for p_ts in push_epochs:
+        if p_ts is None:
+            results.append({"replied": False, "negative": False})
+            continue
+        window_end = p_ts + float(window_hours) * 3600.0
+        replied = False
+        negative = False
+        for e_ts, text in events:
+            if e_ts <= p_ts + epsilon:
+                continue  # 自身/其它推送注入的 ε 排除由下方统一判
+            if e_ts > window_end:
+                break  # 事件升序：后续更远，窗口结束
+            if any(abs(e_ts - q_ts) <= epsilon
+                   for q_ts in push_epochs if q_ts is not None):
+                continue  # 其它推送注入的 ε 排除
+            replied = True
+            if hits_negative_signal(text):
+                negative = True
+        results.append({"replied": replied, "negative": negative})
+    return results
+
+
+def raw_reply_rate(reply_flags: list) -> float:
+    """滑动窗口最近 N=PUSH_WINDOW_SIZE 次推送的回应率；无推送 →
+    0.5（中性——与 Beta 先验均值一致）。"""
+
+    window = list(reply_flags or [])[-PUSH_WINDOW_SIZE:]
+    if not window:
+        return 0.5
+    return sum(1 for flag in window if flag) / len(window)
+
+
+def smoothed_responsiveness(reply_flags: list) -> float:
+    """Beta(α=2,β=2) 平滑后验均值：(α+hits)/(α+β+n)——推送稀疏时
+    向 0.5 收敛防方差爆炸；无推送 → 2/4=0.5（中性）。"""
+
+    window = list(reply_flags or [])[-PUSH_WINDOW_SIZE:]
+    hits = sum(1 for flag in window if flag)
+    return ((BETA_PRIOR_ALPHA + hits)
+            / (BETA_PRIOR_ALPHA + BETA_PRIOR_BETA + len(window)))
+
+
 def parse_entry_reaction(text: str) -> dict | None:
     """解析反应块（fail-closed）：块缺失/三叙述字段任一空/share_
     worthy 非 yes|no → None（=无反应=本轮不开口，绝不静默采信）。
@@ -187,6 +285,7 @@ class AffectStore:
         self._conn.execute(_PUSH_LOG_SCHEMA)
         self._conn.execute(_REACTION_INDEX)
         self._conn.execute(_EMOTION_SCHEMA)
+        self._conn.execute(_SUPPRESSION_SCHEMA)
         self._conn.commit()
 
     def close(self) -> None:
@@ -338,3 +437,104 @@ class AffectStore:
         """两维当前值一次读回（决策日志/控制器的消费形态）。"""
         return {kind: self.current_emotion(kind, now)
                 for kind in EMOTION_KINDS}
+
+    # ── 机械负信号硬闸（凌驾一切控制器，step6 消费） ─────────────
+
+    def suppress(self, kind: str, *, now: float,
+                 hours: float = SUPPRESSION_HOURS) -> str:
+        """落压制（INSERT OR REPLACE——同 kind 以最新 until 为准）；
+        默认 48h。返回 until ISO 串。"""
+
+        until = _iso(now + float(hours) * 3600.0)
+        self._conn.execute(
+            "INSERT OR REPLACE INTO suppression (kind, until) VALUES (?, ?)",
+            (str(kind), until))
+        self._conn.commit()
+        return until
+
+    def is_suppressed(self, kind: str, *, now: float) -> bool:
+        """压制期判定（until > now 即在压；无行/锚损坏 → False——宁
+        可不压制不可永久哑火？不：锚损坏按过期处理（解除），硬闸只
+        由明确命中的词表触发，误伤面最小化）。"""
+
+        row = self._conn.execute(
+            "SELECT until FROM suppression WHERE kind = ?",
+            (str(kind),)).fetchone()
+        if row is None:
+            return False
+        anchor = _parse_iso(row["until"])
+        return anchor is not None and anchor.timestamp() > now
+
+    def suppression_until(self, kind: str) -> float | None:
+        """压制截止（epoch）；无行/锚损坏 → None。"""
+        row = self._conn.execute(
+            "SELECT until FROM suppression WHERE kind = ?",
+            (str(kind),)).fetchone()
+        if row is None:
+            return None
+        anchor = _parse_iso(row["until"])
+        return anchor.timestamp() if anchor is not None else None
+
+    # ── 回应度量（归因→平滑→硬闸，编排面） ───────────────────────
+
+    def measure_responsiveness(self, user_events_readend, *, now: float,
+                               window_hours: float,
+                               suppress_on_negative: bool = True) -> dict:
+        """回应度量编排：push_log 全史 → user_events_readend(start,
+        end)（闭包注入，会话事件库**零写**）拉窗口内用户事件 → 逐推
+        送归因 → 滑窗回应率 + Beta(2,2) 平滑 → 负信号命中即压制
+        48h。无推送 → 中性 0.5（沉默是删失数据——用户没说话不等于
+        不要听，局限见 NOTES）。
+
+        返回 {rate, smoothed, replied_pushes, total_pushes,
+        negative_hit, suppressed_until(epoch|None), suppressed(bool)}。
+        """
+
+        pushes = self.list_pushes()
+        if not pushes:
+            until = self.suppression_until(SUPPRESSION_KIND_NEGATIVE)
+            return {"rate": 0.5, "smoothed": 0.5, "replied_pushes": 0,
+                    "total_pushes": 0, "negative_hit": False,
+                    "suppressed_until": until,
+                    "suppressed": (until is not None and until > now)}
+        try:
+            epochs = [(_parse_iso(p["pushed_at"]).timestamp()
+                       if _parse_iso(p["pushed_at"]) is not None else None)
+                      for p in pushes]
+        except Exception:
+            epochs = [None] * len(pushes)
+        valid = [e for e in epochs if e is not None]
+        events = []
+        if valid and user_events_readend is not None:
+            start = min(valid) - REPLY_WINDOW_EPSILON_SECONDS
+            try:
+                raw = user_events_readend(start, float(now)) or []
+            except Exception:
+                raw = []  # 读端失败=本轮零回应信息（不炸评估，fail-open）
+            for item in raw:
+                try:
+                    events.append({"ts": float(item["ts"]),
+                                   "text": str(item.get("text") or "")})
+                except (TypeError, ValueError, KeyError):
+                    continue
+        attributions = attribute_push_replies(
+            [{"pushed_at": e} for e in epochs], events, now=now,
+            window_hours=window_hours)
+        flags = [a["replied"] for a in attributions]
+        negative_hit = any(a["negative"] for a in attributions)
+        suppressed_until = self.suppression_until(SUPPRESSION_KIND_NEGATIVE)
+        if negative_hit and suppress_on_negative:
+            suppressed_until = self.suppress(
+                SUPPRESSION_KIND_NEGATIVE, now=now)
+            suppressed_until = float(
+                datetime.fromisoformat(suppressed_until).timestamp())
+        return {
+            "rate": raw_reply_rate(flags),
+            "smoothed": smoothed_responsiveness(flags),
+            "replied_pushes": sum(1 for f in flags if f),
+            "total_pushes": len(flags),
+            "negative_hit": negative_hit,
+            "suppressed_until": suppressed_until,
+            "suppressed": self.is_suppressed(
+                SUPPRESSION_KIND_NEGATIVE, now=now),
+        }
