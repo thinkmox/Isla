@@ -196,7 +196,7 @@ class TestExpressionTemplate:
         provider = ScriptedProvider()
         plugin, _gov, _mail, _state = _wake(
             tmp_path, provider=provider,
-            recall_readend=lambda: "用户上周聊过被算法困住的经历")
+            recall_readend=lambda q: "用户上周聊过被算法困住的经历")
         asyncio.run(plugin.tick(BASE))
         prompt = provider.calls[0]["prompt"]
         assert "被算法困住的经历" in prompt  # 真实 recall 才入注入

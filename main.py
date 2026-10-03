@@ -298,6 +298,81 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
                         parsed = []
                     return merge_keywords(seed_keywords, parsed)
 
+            # night29 表达 v2 读端与情感库（expression_v2 开态才构
+            # 造/注入；关态构造参逐位同旧=零回归）。读端全部装配闭包
+            # 注入（night26 keywords_provider 先例——agent/memory 与
+            # loop 零触碰）；会话事件库只读（SELECT 零写入红线）。
+            v2_expression_enabled = bool(config.expression_v2_enabled)
+            v2_concern_readend = None
+            v2_recall_readend = None
+            v2_affect_store = None
+            if v2_expression_enabled:
+                from agent.affect import AffectStore
+                from agent.concern import ConcernStack
+
+                v2_affect_store = AffectStore(
+                    WORKSPACE / "data" / "affect.db")
+
+                _exploration_read_store = None
+
+                def _v2_exploration_readend() -> list:
+                    # 活跃意图读端：探索未开启 → 空栈源；惰性建只读连
+                    # 接（与探索插件各持连接，sqlite 多读并存；读端异
+                    # 常由 ConcernStack fail-open 兜底）
+                    nonlocal _exploration_read_store
+                    if _exploration_read_store is None:
+                        from agent.exploration import ExplorationStore
+                        _exploration_read_store = ExplorationStore(
+                            WORKSPACE / config.exploration_db_path)
+                    return _exploration_read_store.list_intents(
+                        active_only=True)
+
+                def _v2_interests_readend() -> list:
+                    try:
+                        return parse_interest_keywords(
+                            profile_store.read_self() or "")
+                    except Exception as e:
+                        logger.warning(
+                            f"wake 心事兴趣读端失败（本轮跳过）: {e}")
+                        return []
+
+                def _v2_recents_readend() -> list:
+                    # 近期用户消息原文（最近 5 条；只读 SELECT，会话事
+                    # 件库零写入红线）
+                    try:
+                        rows = store._conn.execute(
+                            "SELECT content FROM events WHERE role='user'"
+                            " ORDER BY id DESC LIMIT 5").fetchall()
+                        return [str(r[0] or "") for r in rows]
+                    except Exception as e:
+                        logger.warning(
+                            f"wake 近期话题读端失败（本轮跳过）: {e}")
+                        return []
+
+                def _v2_recall_readend(query: str) -> str:
+                    # 真实 recall 钩子读端（query=命中心事文本）：记忆
+                    # 引擎召回闭包；memory 未装配/召回失败 → 空=无钩
+                    # 子（宁可没有关联，不许编造关联）
+                    if memory is None:
+                        return ""
+                    try:
+                        hits = memory.recall(str(query or ""), limit=3)
+                        return memory.context_block(hits) if hits else ""
+                    except Exception as e:
+                        logger.warning(
+                            f"wake recall 读端失败（按无钩子处理）: {e}")
+                        return ""
+
+                v2_concern_readend = lambda: ConcernStack(  # noqa: E731
+                    exploration_readend=(
+                        _v2_exploration_readend
+                        if config.exploration_enabled else None),
+                    interests_readend=_v2_interests_readend,
+                    recents_readend=_v2_recents_readend,
+                    half_life_hours=config.concern_half_life_hours,
+                )
+                v2_recall_readend = _v2_recall_readend
+
             loop.register_plugin(WakePlugin(
                 targets=config.schedule_targets,
                 governance=governance,
@@ -309,6 +384,12 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
                 keywords_provider=keywords_provider,
                 serendipity_every=config.wake_serendipity_every,
                 residence_hours=config.wake_residence_hours,
+                expression_v2_enabled=v2_expression_enabled,
+                concern_readend=v2_concern_readend,
+                recall_readend=v2_recall_readend,
+                concern_match_threshold=config.concern_match_threshold,
+                affect_store=v2_affect_store,
+                reaction_ttl_hours=config.reaction_ttl_hours,
             ))
 
         # 探索闭环（night28-exploration-plugin）：exploration_enabled

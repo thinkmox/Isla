@@ -258,6 +258,10 @@ class Config:
     # 任务书模板/选品/打分零触）；开启后推送量预期大幅下降属设计
     # （沉默是默认态，owner 已知情）。
     expression_v2_enabled: bool = False
+    # 反应记录复用窗口（night29-reaction-record）：同条目反应记录在
+    # N 小时内未过期直接复用（先遇见后分享——同条目不重复生成反
+    # 应）；过期重新生成（宁可重新生成不可误复用）。须正整数。
+    reaction_ttl_hours: int = 72
 
     @classmethod
     def load(cls, path: str | Path = "config.json") -> Config:
@@ -372,6 +376,7 @@ class Config:
             concern_half_life_hours=data.get("concern_half_life_hours", 72),
             concern_match_threshold=data.get("concern_match_threshold", 0.2),
             expression_v2_enabled=data.get("expression_v2_enabled", False),
+            reaction_ttl_hours=data.get("reaction_ttl_hours", 72),
         )
 
 
@@ -414,6 +419,7 @@ _INT_KEYS = (
     "wake_serendipity_every", "exploration_daily_cap",
     "exploration_min_evidence", "wake_residence_hours",
     "exploration_search_min_interval_minutes", "concern_half_life_hours",
+    "reaction_ttl_hours",
 )
 _LIST_KEYS = (
     "telegram_allow_from", "telegram_allow_groups", "qq_allow_from",

@@ -43,6 +43,11 @@ import time
 from datetime import datetime
 from typing import Callable, Optional, Tuple
 
+from agent.affect import (
+    REACTION_SYSTEM,
+    build_reaction_prompt,
+    parse_entry_reaction,
+)
 from agent.eventmail import EventMailStore
 from agent.plugins.base import Plugin, PluginContext
 from agent.proactive_governance import ProactiveGovernance
@@ -111,6 +116,25 @@ _EXPRESSION_V2_TEMPLATE = (
     "禁止「这篇文章介绍了」式的总结体；不要提到这条指令本身。"
 )
 
+# 反应记录为注入主材料的变体（night29-reaction-record 两段式）：为
+# 什么停下/立场/存疑三行进模板参数（用自己的话讲，不照抄字段），
+# 原文摘要降为附注——先遇见后分享。
+_EXPRESSION_V2_REACTION_TEMPLATE = (
+    "你最近一直在想：{concern}\n"
+    "刚刷到一条和它相关的内容：《{title}》。内容要点：{summary}\n"
+    "你停下来看它，是因为：{noticed_why}\n"
+    "你对它的立场：{stance}\n"
+    "你的存疑：{doubt}\n"
+    "现在把这条内容分享给朋友，只写要说的话，两三句：\n"
+    "第一句以「我最近一直在想」开头，说出上面那件心事；\n"
+    "接着用你自己的话讲你为什么停下来、你怎么看、你存疑什么（上面"
+    "三行是你的真实反应，用自己的口气讲，不要照抄）；\n"
+    "条目本身至多一句带过。\n"
+    "{memory_line}"
+    "纪律：第一人称开头；条目信息至多一句；禁止以条目标题开头，"
+    "禁止「这篇文章介绍了」式的总结体；不要提到这条指令本身。"
+)
+
 # 记忆钩子行（宁可没有关联，不许编造关联）：有真实 recall 读端提供
 # 才给「可自然提及」位；无 recall 给硬纪律——绝不强行挂记忆。
 _EXPRESSION_V2_MEMORY_WITH_RECALL = (
@@ -151,9 +175,12 @@ def hits_summary_style(draft: str, title: str) -> bool:
 
 
 def build_expression_v2_prompt(*, concern: str, title: str, summary: str,
-                               recall: str = "") -> str:
+                               recall: str = "", reaction: dict | None = None
+                               ) -> str:
     """主体性模板 v2 组装（纯函数）：心事开场 + 条目一句带过 + 注入
-    纪律行；记忆钩子仅当真实 recall 读端提供，允许为零。"""
+    纪律行；记忆钩子仅当真实 recall 读端提供，允许为零。reaction
+    （反应记录）非空时为注入主材料（noticed_why/stance/doubt 进模
+    板参数，原文摘要降为附注——先遇见后分享）。"""
 
     recall_text = str(recall or "").strip()
     if recall_text:
@@ -161,10 +188,20 @@ def build_expression_v2_prompt(*, concern: str, title: str, summary: str,
             recall=recall_text)
     else:
         memory_line = _EXPRESSION_V2_MEMORY_NO_RECALL
-    return _EXPRESSION_V2_TEMPLATE.format(
-        concern=concern, title=title,
-        summary=str(summary or "").strip() or "（无摘要）",
-        memory_line=memory_line)
+    params = {
+        "concern": concern,
+        "title": title,
+        "summary": str(summary or "").strip() or "（无摘要）",
+        "memory_line": memory_line,
+    }
+    if reaction is not None:
+        params.update({
+            "noticed_why": reaction.get("noticed_why") or "",
+            "stance": reaction.get("stance") or "",
+            "doubt": reaction.get("doubt") or "",
+        })
+        return _EXPRESSION_V2_REACTION_TEMPLATE.format(**params)
+    return _EXPRESSION_V2_TEMPLATE.format(**params)
 
 
 def _iso(now: float) -> str:
@@ -188,8 +225,10 @@ class WakePlugin(Plugin):
                  residence_hours: float = CONTENT_MIN_RESIDENCE_HOURS,
                  expression_v2_enabled: bool = False,
                  concern_readend: Optional[Callable] = None,
-                 recall_readend: Optional[Callable[[], str]] = None,
-                 concern_match_threshold: float = 0.2) -> None:
+                 recall_readend: Optional[Callable[[str], str]] = None,
+                 concern_match_threshold: float = 0.2,
+                 affect_store=None,
+                 reaction_ttl_hours: float = 72) -> None:
         # 共享治理（night14 wake14-governance）：与 SchedulerPlugin
         # 注入同一实例；未注入时自建（targets 白名单，冷却默认 3600s）
         self._governance = (
@@ -224,6 +263,11 @@ class WakePlugin(Plugin):
         self._concern_readend = concern_readend
         self._recall_readend = recall_readend
         self._concern_match_threshold = float(concern_match_threshold)
+        # night29-reaction-record：反应记录库（两段式「先遇见后分
+        # 享」）——注入才激活反应阶段（main 装配在 expression_v2 开
+        # 态必注入；缺省 None=兼容形态仅心事闸+模板，行为同 step2）。
+        self._affect_store = affect_store
+        self._reaction_ttl_hours = float(reaction_ttl_hours)
         # 每日本地日期 → 已分享条数（进程内存计数；重启清零 = 宽松上
         # 限，池阈值/滞留/去重仍兜底）
         self._push_counts: dict = {}
@@ -368,18 +412,69 @@ class WakePlugin(Plugin):
             return None
         return matches[0] if matches else None
 
-    def _safe_recall(self) -> str:
-        """真实 recall 钩子读端：空=无钩子（合法，绝不强行挂记忆）；
-        读端异常 warning 降级为无钩子（fail-open）。"""
+    def _safe_recall(self, query: str) -> str:
+        """真实 recall 钩子读端（query=命中心事文本）：空=无钩子（合
+        法，绝不强行挂记忆）；读端异常 warning 降级为无钩子
+        （fail-open）。"""
 
         if self._recall_readend is None:
             return ""
         try:
-            return str(self._recall_readend() or "").strip()
+            return str(self._recall_readend(str(query or "")) or "").strip()
         except Exception as e:
             logger.warning("[wake] recall 读端异常（按无钩子处理）: %s",
                            e, exc_info=True)
             return ""
+
+    async def _entry_reaction(self, source_item: dict, concern: dict,
+                              recall: str):
+        """两段式反应记录（先遇见后分享）：同 mail_id 未过期反应直接
+        复用（reaction_ttl_hours）；无则反应 LLM 生成并落库。
+        fail-closed：解析失败=无反应；share_worthy=no=不值得说——
+        两类都沉默（绝不静默采信）。
+        返回 (reaction_dict_or_None, silenced: bool)：
+          store 未注入 → (None, False)（反应阶段未激活——兼容形态，
+          行为同 step2：心事闸+模板直接生成，零 LLM 零落库）；
+          复用缓存 yes → (reaction, False)；复用缓存 no → (None, True)；
+          新生成解析失败 → (None, True)；新生成 no → (None, True)；
+          新生成 yes → (reaction, False)。
+        """
+
+        if self._affect_store is None:
+            return None, False
+        item_id = source_item["mail_id"]
+        cached = self._affect_store.get_valid_reaction(
+            item_id, now=float(self._clock()),
+            ttl_hours=self._reaction_ttl_hours)
+        if cached is not None:
+            if not cached.get("share_worthy"):
+                return None, True  # 复用的反应已判不值得说 → 沉默
+            return cached, False  # 未过期复用：零 LLM 零重写
+        prompt = build_reaction_prompt(
+            title=str(source_item.get("title") or ""),
+            summary=str(source_item.get("summary") or ""),
+            concern=concern.get("text") or "", recall=recall)
+        response = await self._ctx.provider.chat(
+            messages=[{"role": "user", "content": prompt}],
+            tools=[], model=self._ctx.model,
+            max_tokens=self._ctx.max_tokens, system=REACTION_SYSTEM)
+        parsed = parse_entry_reaction(response.content or "")
+        if parsed is None:
+            logger.info(
+                "[wake] no_reaction 反应解析失败（fail-closed 沉默）："
+                "条目 %s", item_id)
+            return None, True  # 解析失败=无反应=不开口，绝不静默采信
+        reaction = self._affect_store.save_reaction(
+            mail_id=item_id, concern_ref=concern.get("concern_id") or "",
+            noticed_why=parsed["noticed_why"], stance=parsed["stance"],
+            doubt=parsed["doubt"], memory_hooks=([recall] if recall else []),
+            share_worthy=parsed["share_worthy"], now=float(self._clock()))
+        if not parsed["share_worthy"]:
+            logger.info(
+                "[wake] no_reaction 反应判不值得说（沉默，条目留池）："
+                "条目 %s", item_id)
+            return None, True
+        return reaction, False
 
     async def _generate_draft(self, prompt: str) -> str:
         """v2 生成稿（插件内生成，exploration 结构化调用先例）：独立
@@ -392,16 +487,19 @@ class WakePlugin(Plugin):
             system=EXPRESSION_V2_SYSTEM)
         return str(response.content or "")
 
-    async def _compose_share_v2(self, source_item: dict, concern: dict):
+    async def _compose_share_v2(self, source_item: dict, concern: dict,
+                                recall: str = "", reaction: dict | None = None
+                                ):
         """主体性模板 v2 生成 + 禁总结体确定性机械重试一次：生成稿命
         中模式表 → 更强约束重试一次；仍命中照发并如实记日志（不靠
-        LLM 自觉）。返回 (分享稿, 是否触发过重试)。"""
+        LLM 自觉）。reaction（反应记录）非空时为注入主材料。返回
+        (分享稿, 是否触发过重试)。"""
 
         title = str(source_item.get("title") or "").strip()
         prompt = build_expression_v2_prompt(
             concern=concern.get("text") or "", title=title,
             summary=str(source_item.get("summary") or ""),
-            recall=self._safe_recall())
+            recall=recall, reaction=reaction)
         draft = await self._generate_draft(prompt)
         retried = hits_summary_style(draft, title)
         if retried:
@@ -412,8 +510,9 @@ class WakePlugin(Plugin):
                     "[wake] 禁总结体重试后仍命中（照发，如实留痕）")
         if not (draft or "").strip():
             raise ValueError("wake v2 生成稿为空（重试后仍为空）")
-        logger.info("[wake] v2 分享稿就绪（summary_style_retry=%s）",
-                    retried)
+        logger.info("[wake] v2 分享稿就绪（summary_style_retry=%s，"
+                    "reaction_main_material=%s）",
+                    retried, reaction is not None)
         return draft.strip(), retried
 
     def _share_target(self) -> Tuple[str, str]:
@@ -546,15 +645,26 @@ class WakePlugin(Plugin):
                         "[wake] no_concern 心事闸沉默：条目 %s 未撞上"
                         "任何心事（留池）", item_id)
                     return 0
+                recall = self._safe_recall(concern.get("text") or "")
+                reaction, silenced = await self._entry_reaction(
+                    source_item, concern, recall)
+                if silenced:
+                    # 反应面沉默（fail-closed 解析失败/share_worthy=no
+                    # /复用缓存 no）——同 model_skip 槽位，原因 no_
+                    # reaction 日志显式留痕（见 step2 槽位说明）
+                    state.finish_attempt("model_skip", now)
+                    return 0
                 content, retried = await self._compose_share_v2(
-                    source_item, concern)
+                    source_item, concern, recall=recall, reaction=reaction)
                 await self._ctx.bus.publish_inbound(InboundMessage(
                     channel=channel, sender="wake", chat_id=chat_id,
                     content=content,
                     metadata={"programmatic": True,
                               "job_id": f"wake:{item_id}",
                               "concern_ref": concern.get("concern_id") or "",
-                              "summary_style_retry": retried},
+                              "summary_style_retry": retried,
+                              "reaction_ref": (reaction or {}).get(
+                                  "reaction_id") or ""},
                 ))
             else:
                 await self._ctx.bus.publish_inbound(InboundMessage(
@@ -570,6 +680,11 @@ class WakePlugin(Plugin):
             # + 反回音序列号（意外发现与常规分享各 +1；名额空放不推进）
             state.mark_seen(item_id)
             self._governance.mark_pushed(now)
+            # night29 推送落账（回应归因的锚，step5 消费）：store 注入
+            # 才记（main 装配在 expression_v2 开态注入；关态 None 零
+            # 开销）。探索侧落账归 step6 pace 时一并。
+            if self._affect_store is not None:
+                self._affect_store.record_push(source="wake", now=now)
             state.finish_attempt("shared", now)
             self._push_counts[today] = self._push_counts.get(today, 0) + 1
             if slot_used or not slot:

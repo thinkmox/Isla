@@ -96,5 +96,6 @@
 
   "concern_half_life_hours": 72,
   "concern_match_threshold": 0.2,
-  "expression_v2_enabled": false
+  "expression_v2_enabled": false,
+  "reaction_ttl_hours": 72
 }
