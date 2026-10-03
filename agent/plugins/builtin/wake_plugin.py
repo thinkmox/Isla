@@ -44,6 +44,8 @@ from datetime import datetime
 from typing import Callable, Optional, Tuple
 
 from agent.affect import (
+    INCREMENT_CONCERN_HIT_URGE,
+    INCREMENT_POOL_ARRIVAL_URGE,
     REACTION_SYSTEM,
     build_reaction_prompt,
     parse_entry_reaction,
@@ -228,7 +230,8 @@ class WakePlugin(Plugin):
                  recall_readend: Optional[Callable[[str], str]] = None,
                  concern_match_threshold: float = 0.2,
                  affect_store=None,
-                 reaction_ttl_hours: float = 72) -> None:
+                 reaction_ttl_hours: float = 72,
+                 affect_enabled: bool = False) -> None:
         # 共享治理（night14 wake14-governance）：与 SchedulerPlugin
         # 注入同一实例；未注入时自建（targets 白名单，冷却默认 3600s）
         self._governance = (
@@ -268,6 +271,10 @@ class WakePlugin(Plugin):
         # 态必注入；缺省 None=兼容形态仅心事闸+模板，行为同 step2）。
         self._affect_store = affect_store
         self._reaction_ttl_hours = float(reaction_ttl_hours)
+        # night29-emotion-state：affect 总闸（情绪/度量/控制器/决策
+        # 日志共同门）——情绪埋点在 affect_enabled 开态才记（关态零
+        # 开销）；store 未注入时埋点同样无效。
+        self._affect_enabled = bool(affect_enabled)
         # 每日本地日期 → 已分享条数（进程内存计数；重启清零 = 宽松上
         # 限，池阈值/滞留/去重仍兜底）
         self._push_counts: dict = {}
@@ -392,6 +399,18 @@ class WakePlugin(Plugin):
         return _INTEREST_MISS
 
     # ── night29 表达 v2（心事驱动） ──────────────────────────────
+
+    def _record_emotion(self, kind: str, delta: float, now: float) -> None:
+        """情绪埋点（affect_enabled 开态才记，关态零开销；落库失败只
+        warning 不挡分享评估——埋点是观测面）：池到货+urge、撞心事
+        +urge（增量常数=affect 模块显式假设，NOTES 登记）。"""
+
+        if not self._affect_enabled or self._affect_store is None:
+            return
+        try:
+            self._affect_store.record_emotion(kind, delta, now=now)
+        except Exception as e:
+            logger.warning("[wake] 情绪埋点失败（不挡评估）: %s", e)
 
     def _concern_gate(self, source_item: dict):
         """心事闸（v2 开态才有）：选中条目过 concern.screen——命中返
@@ -571,6 +590,9 @@ class WakePlugin(Plugin):
             if not eligible:
                 state.finish_attempt("no_due", now)
                 return 0
+            # night29 情绪埋点：池到货 +urge（有新料入池即记；增量常
+            # 数=显式假设非真理，affect.py 模块声明+NOTES 登记）
+            self._record_emotion("urge", INCREMENT_POOL_ARRIVAL_URGE, now)
             # 5. keyword 兴趣 → 一次性打分 → measure_pool
             events = []
             scores = []
@@ -645,6 +667,9 @@ class WakePlugin(Plugin):
                         "[wake] no_concern 心事闸沉默：条目 %s 未撞上"
                         "任何心事（留池）", item_id)
                     return 0
+                # night29 情绪埋点：撞心事 +urge（v2 开态闸位命中即记）
+                self._record_emotion(
+                    "urge", INCREMENT_CONCERN_HIT_URGE, now)
                 recall = self._safe_recall(concern.get("text") or "")
                 reaction, silenced = await self._entry_reaction(
                     source_item, concern, recall)

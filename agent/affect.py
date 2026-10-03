@@ -65,6 +65,35 @@ CREATE INDEX IF NOT EXISTS idx_reactions_mail
     ON reactions (mail_id, created_at)
 """
 
+_EMOTION_SCHEMA = """
+CREATE TABLE IF NOT EXISTS emotion_events (
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL CHECK (kind IN ('urge', 'attachment')),
+    delta REAL NOT NULL,
+    created_at TEXT NOT NULL
+)
+"""
+
+# ── 情绪事件源（night29-emotion-state）──────────────────────────
+# 维度 v1 两个：urge（表达冲动）/ attachment（关切）。事件源模型：
+# 写只增事件，读时按指数衰减合成（无定期任务）。v1 情绪只调频率
+# 不进表达层（不接 prompt block——SELF/VEDA 零写入红线）。
+EMOTION_KINDS = ("urge", "attachment")
+
+# 半衰期（小时）：urge=24.0（冲动当日强、次日即淡）；attachment=
+# 72.0（关切衰减慢，与心事栈半衰期同量级——设计者拍脑的显式假设
+# 非真理，可按 shadow 观察调，night26 护栏常数先例）。
+EMOTION_HALF_LIFE_HOURS = {"urge": 24.0, "attachment": 72.0}
+
+# 增量常数（显式假设非真理，NOTES 登记可按观察调）：
+#   池到货 +0.3 urge / 撞心事 +0.5 urge / 用户消息 +0.4 attachment /
+#   推送被回应 +0.5 urge 与 +0.5 attachment（回应归因接线归 step5）。
+INCREMENT_POOL_ARRIVAL_URGE = 0.3
+INCREMENT_CONCERN_HIT_URGE = 0.5
+INCREMENT_USER_MESSAGE_ATTACHMENT = 0.4
+INCREMENT_REPLY_URGE = 0.5
+INCREMENT_REPLY_ATTACHMENT = 0.5
+
 
 def _iso(now: float | None) -> str:
     if now is None:
@@ -157,6 +186,7 @@ class AffectStore:
         self._conn.execute(_REACTION_SCHEMA)
         self._conn.execute(_PUSH_LOG_SCHEMA)
         self._conn.execute(_REACTION_INDEX)
+        self._conn.execute(_EMOTION_SCHEMA)
         self._conn.commit()
 
     def close(self) -> None:
@@ -264,3 +294,47 @@ class AffectStore:
         sql += " ORDER BY pushed_at, push_id"
         return [dict(r) for r in
                 self._conn.execute(sql, params).fetchall()]
+
+    # ── 情绪事件源（写只增事件，读时衰减合成） ───────────────────
+
+    def record_emotion(self, kind: str, delta: float,
+                       now: float | None = None) -> dict:
+        """落一条情绪增量事件（kind∈{urge,attachment} 库级 CHECK
+        fail-loud；delta 可负——预留衰减外的主动回落语义）。"""
+
+        if kind not in EMOTION_KINDS:
+            raise ValueError(
+                f"emotion kind 非法（合法: {EMOTION_KINDS}）: {kind!r}")
+        created_at = _iso(now)
+        cur = self._conn.execute(
+            "INSERT INTO emotion_events (kind, delta, created_at)"
+            " VALUES (?, ?, ?)", (kind, float(delta), created_at))
+        self._conn.commit()
+        return {"event_id": int(cur.lastrowid), "kind": kind,
+                "delta": float(delta), "created_at": created_at}
+
+    def current_emotion(self, kind: str, now: float) -> float:
+        """当前情绪值（读时合成）：Σ delta×2^(-age_hours/半衰期)——
+        无定期任务，读即算；空事件史 → 0.0。"""
+
+        if kind not in EMOTION_KINDS:
+            raise ValueError(
+                f"emotion kind 非法（合法: {EMOTION_KINDS}）: {kind!r}")
+        half = EMOTION_HALF_LIFE_HOURS[kind]
+        rows = self._conn.execute(
+            "SELECT delta, created_at FROM emotion_events WHERE kind = ?",
+            (kind,)).fetchall()
+        total = 0.0
+        for row in rows:
+            anchor = _parse_iso(row["created_at"])
+            if anchor is None:
+                continue  # 时间锚损坏按 0 贡献（宁可低估不虚高）
+            age_hours = max(0.0, (datetime.fromtimestamp(now) - anchor)
+                            .total_seconds() / 3600.0)
+            total += float(row["delta"]) * (2.0 ** (-age_hours / half))
+        return total
+
+    def current_emotions(self, now: float) -> dict:
+        """两维当前值一次读回（决策日志/控制器的消费形态）。"""
+        return {kind: self.current_emotion(kind, now)
+                for kind in EMOTION_KINDS}

@@ -262,6 +262,11 @@ class Config:
     # N 小时内未过期直接复用（先遇见后分享——同条目不重复生成反
     # 应）；过期重新生成（宁可重新生成不可误复用）。须正整数。
     reaction_ttl_hours: int = 72
+    # affect 总闸（night29-emotion-state）：情绪埋点/回应度量/自适应
+    # 控制器/统一决策日志的共同门——默认关=情绪零记录零装配（零回
+    # 归）；开启即影子期（只记日志不改行为，active 归 owner 显式翻
+    # 键 pace_shadow，step6）。
+    affect_enabled: bool = False
 
     @classmethod
     def load(cls, path: str | Path = "config.json") -> Config:
@@ -377,6 +382,7 @@ class Config:
             concern_match_threshold=data.get("concern_match_threshold", 0.2),
             expression_v2_enabled=data.get("expression_v2_enabled", False),
             reaction_ttl_hours=data.get("reaction_ttl_hours", 72),
+            affect_enabled=data.get("affect_enabled", False),
         )
 
 
@@ -401,7 +407,7 @@ _BOOL_KEYS = (
     "subagent_enabled", "context_pressure_enabled", "meme_enabled",
     "persona_evolution_enabled", "persona_drift_watch_enabled",
     "exploration_enabled", "exploration_independent_interest_enabled",
-    "expression_v2_enabled",
+    "expression_v2_enabled", "affect_enabled",
 )
 # 正整数键（consolidation_every_turns / wake_daily_cap /
 # wake_serendipity_every / schedule_cooldown_seconds /

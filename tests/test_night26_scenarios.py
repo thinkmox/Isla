@@ -347,8 +347,10 @@ def test_scenario_f_contract_inspect():
     # concern_readend/recall_readend（默认 None 行为逐位同旧）/
     # concern_match_threshold（默认 0.2）；night29-reaction-record 尾
     # 部追加 affect_store（默认 None=反应阶段未激活）/
-    # reaction_ttl_hours（默认 72）——构造面契约演进（尾部追加式，
-    # [1:8] 旧参序断言零放松，night29 sanction，NOTES 登记）
+    # reaction_ttl_hours（默认 72）；night29-emotion-state 尾部追加
+    # affect_enabled（默认 False=affect 总闸关）——构造面契约演进
+    # （尾部追加式，[1:8] 旧参序断言零放松，night29 sanction，
+    # NOTES 登记）
     wake_params = list(inspect.signature(WakePlugin.__init__).parameters)
     assert wake_params[1:8] == [
         "targets", "governance", "wake_state", "eventmail", "clock",
@@ -358,7 +360,8 @@ def test_scenario_f_contract_inspect():
                                "serendipity_every", "residence_hours",
                                "expression_v2_enabled", "concern_readend",
                                "recall_readend", "concern_match_threshold",
-                               "affect_store", "reaction_ttl_hours"]
+                               "affect_store", "reaction_ttl_hours",
+                               "affect_enabled"]
     assert inspect.signature(
         WakePlugin.__init__).parameters["keywords_provider"].default is None
     assert inspect.signature(
@@ -377,6 +380,8 @@ def test_scenario_f_contract_inspect():
         "affect_store"].default is None
     assert inspect.signature(WakePlugin.__init__).parameters[
         "reaction_ttl_hours"].default == 72
+    assert inspect.signature(WakePlugin.__init__).parameters[
+        "affect_enabled"].default is False
 
     # 新模块均为纯函数/工具面，非插件
     import agent.persona_drift as pd
