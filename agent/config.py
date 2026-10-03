@@ -253,6 +253,11 @@ class Config:
     # 归 step2 wake 心事闸（expression_v2_enabled）。
     concern_half_life_hours: int = 72
     concern_match_threshold: float = 0.2
+    # 主体性表达 v2（night29-wake-expression）：心事闸+主体性模板+
+    # 禁总结体机械重试的总开关——默认关=wake 全语义逐位零回归（既有
+    # 任务书模板/选品/打分零触）；开启后推送量预期大幅下降属设计
+    # （沉默是默认态，owner 已知情）。
+    expression_v2_enabled: bool = False
 
     @classmethod
     def load(cls, path: str | Path = "config.json") -> Config:
@@ -366,6 +371,7 @@ class Config:
                 "exploration_search_min_interval_minutes", 30),
             concern_half_life_hours=data.get("concern_half_life_hours", 72),
             concern_match_threshold=data.get("concern_match_threshold", 0.2),
+            expression_v2_enabled=data.get("expression_v2_enabled", False),
         )
 
 
@@ -390,6 +396,7 @@ _BOOL_KEYS = (
     "subagent_enabled", "context_pressure_enabled", "meme_enabled",
     "persona_evolution_enabled", "persona_drift_watch_enabled",
     "exploration_enabled", "exploration_independent_interest_enabled",
+    "expression_v2_enabled",
 )
 # 正整数键（consolidation_every_turns / wake_daily_cap /
 # wake_serendipity_every / schedule_cooldown_seconds /

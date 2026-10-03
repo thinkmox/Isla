@@ -89,6 +89,83 @@ _WAKE_TEMPLATE = (
 
 _QUIET_RE = re.compile(r"^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$")
 
+# ── night29 表达 v2（心事驱动，PLAN-subjective-expression §2）────
+# 主体性模板：心事在先、条目至多一句带过、自己的反应/存疑为主语；
+# 断言不含「主动分享任务」——注入是表达纪律不是任务书。生成在插件
+# 内完成（exploration 结构化调用先例），禁总结体走确定性机械重试。
+
+EXPRESSION_V2_SYSTEM = (
+    "你在和熟悉的朋友私聊。只输出要说的话本身：口语、两三句、"
+    "不要标题不要列表不要解释。"
+)
+
+_EXPRESSION_V2_TEMPLATE = (
+    "你最近一直在想：{concern}\n"
+    "刚刷到一条和它相关的内容：《{title}》。内容要点：{summary}\n"
+    "现在把这条内容分享给朋友，只写要说的话，两三句：\n"
+    "第一句以「我最近一直在想」开头，说出上面那件心事；\n"
+    "第二句至多一句带过这条内容（它说了什么跟心事相关的点）；\n"
+    "最后一句说你的反应，或你对它的存疑。\n"
+    "{memory_line}"
+    "纪律：第一人称开头；条目信息至多一句；禁止以条目标题开头，"
+    "禁止「这篇文章介绍了」式的总结体；不要提到这条指令本身。"
+)
+
+# 记忆钩子行（宁可没有关联，不许编造关联）：有真实 recall 读端提供
+# 才给「可自然提及」位；无 recall 给硬纪律——绝不强行挂记忆。
+_EXPRESSION_V2_MEMORY_WITH_RECALL = (
+    "若与心事真实相关、且提起来自然，可以提到这段回忆：{recall}\n"
+    "仅当真的相关才提，不自然就不提。\n"
+)
+_EXPRESSION_V2_MEMORY_NO_RECALL = (
+    "若没有真实想起的相关记忆，就完全不提过去的事"
+    "（宁可没有关联，不许编造关联）。\n"
+)
+
+# 禁总结体强约束重试行（确定性重试一次；仍命中照发并如实记日志）
+_EXPRESSION_V2_RETRY_LINE = (
+    "\n\n【重申（上一稿不合格）】必须以「我最近一直在想」的第一人称"
+    "心事句开头；不得以条目标题开头；不得出现「这篇文章」「文章介绍"
+    "了」等总结句式；条目信息只允许一句。"
+)
+
+# 禁总结体模式表（模块常数，NOTES 登记）：生成稿 casefold 后命中任
+# 一子串，或以条目标题开头 → 判为总结体（hits_summary_style）
+SUMMARY_STYLE_PATTERNS = (
+    "这篇文章", "文章介绍了", "文章讲了", "文中提到", "报道称",
+)
+
+
+def hits_summary_style(draft: str, title: str) -> bool:
+    """禁总结体机械判定（纯函数）：空稿视为命中（触发重试）；命中
+    模式表任一子串（casefold）或以条目标题开头 → True。"""
+
+    text = str(draft or "").strip()
+    if not text:
+        return True
+    t = str(title or "").strip()
+    if t and text.startswith(t):
+        return True
+    folded = text.casefold()
+    return any(pattern in folded for pattern in SUMMARY_STYLE_PATTERNS)
+
+
+def build_expression_v2_prompt(*, concern: str, title: str, summary: str,
+                               recall: str = "") -> str:
+    """主体性模板 v2 组装（纯函数）：心事开场 + 条目一句带过 + 注入
+    纪律行；记忆钩子仅当真实 recall 读端提供，允许为零。"""
+
+    recall_text = str(recall or "").strip()
+    if recall_text:
+        memory_line = _EXPRESSION_V2_MEMORY_WITH_RECALL.format(
+            recall=recall_text)
+    else:
+        memory_line = _EXPRESSION_V2_MEMORY_NO_RECALL
+    return _EXPRESSION_V2_TEMPLATE.format(
+        concern=concern, title=title,
+        summary=str(summary or "").strip() or "（无摘要）",
+        memory_line=memory_line)
+
 
 def _iso(now: float) -> str:
     return datetime.fromtimestamp(now).isoformat(timespec="seconds")
@@ -108,7 +185,11 @@ class WakePlugin(Plugin):
                  keywords=None,
                  keywords_provider: Optional[Callable[[], list]] = None,
                  serendipity_every: int = 3,
-                 residence_hours: float = CONTENT_MIN_RESIDENCE_HOURS) -> None:
+                 residence_hours: float = CONTENT_MIN_RESIDENCE_HOURS,
+                 expression_v2_enabled: bool = False,
+                 concern_readend: Optional[Callable] = None,
+                 recall_readend: Optional[Callable[[], str]] = None,
+                 concern_match_threshold: float = 0.2) -> None:
         # 共享治理（night14 wake14-governance）：与 SchedulerPlugin
         # 注入同一实例；未注入时自建（targets 白名单，冷却默认 3600s）
         self._governance = (
@@ -134,6 +215,15 @@ class WakePlugin(Plugin):
         # 留满 N 小时才可被分享（冲动抑制）；0/负=不滞留；默认取
         # CONTENT_MIN_RESIDENCE_HOURS=24 与原语义一致（零回归）。
         self._residence_hours = max(0.0, float(residence_hours))
+        # night29 表达 v2（心事驱动）：默认关=零回归（tick 逐位走旧
+        # 路径）。concern_readend 返回 ConcernStack（concern.screen 消
+        # 费），recall_readend 返回真实 recall 文本（空=无钩子，绝不
+        # 强行挂记忆）；两读端装配闭包注入（night26 keywords_provider
+        # 先例），main 接线归 step3。心事匹配阈值随构造注入。
+        self._expression_v2_enabled = bool(expression_v2_enabled)
+        self._concern_readend = concern_readend
+        self._recall_readend = recall_readend
+        self._concern_match_threshold = float(concern_match_threshold)
         # 每日本地日期 → 已分享条数（进程内存计数；重启清零 = 宽松上
         # 限，池阈值/滞留/去重仍兜底）
         self._push_counts: dict = {}
@@ -257,6 +347,75 @@ class WakePlugin(Plugin):
                 return _INTEREST_HIT
         return _INTEREST_MISS
 
+    # ── night29 表达 v2（心事驱动） ──────────────────────────────
+
+    def _concern_gate(self, source_item: dict):
+        """心事闸（v2 开态才有）：选中条目过 concern.screen——命中返
+        回栈内最高优先心事，无命中返回 None（沉默，条目留池）。读端
+        未装配/栈空/读端异常（warning fail-open）→ None：沉默是默认
+        态，宁可不开口不硬造关联。"""
+
+        if self._concern_readend is None:
+            return None
+        try:
+            stack = self._concern_readend()
+            text = (f"{source_item.get('title') or ''}\n"
+                    f"{source_item.get('summary') or ''}")
+            matches = stack.screen(text, self._concern_match_threshold)
+        except Exception as e:
+            logger.warning("[wake] 心事读端异常（按无命中沉默处理）: %s",
+                           e, exc_info=True)
+            return None
+        return matches[0] if matches else None
+
+    def _safe_recall(self) -> str:
+        """真实 recall 钩子读端：空=无钩子（合法，绝不强行挂记忆）；
+        读端异常 warning 降级为无钩子（fail-open）。"""
+
+        if self._recall_readend is None:
+            return ""
+        try:
+            return str(self._recall_readend() or "").strip()
+        except Exception as e:
+            logger.warning("[wake] recall 读端异常（按无钩子处理）: %s",
+                           e, exc_info=True)
+            return ""
+
+    async def _generate_draft(self, prompt: str) -> str:
+        """v2 生成稿（插件内生成，exploration 结构化调用先例）：独立
+        system 提示词 + 表达模板，零工具。"""
+
+        response = await self._ctx.provider.chat(
+            messages=[{"role": "user", "content": prompt}],
+            tools=[], model=self._ctx.model,
+            max_tokens=self._ctx.max_tokens,
+            system=EXPRESSION_V2_SYSTEM)
+        return str(response.content or "")
+
+    async def _compose_share_v2(self, source_item: dict, concern: dict):
+        """主体性模板 v2 生成 + 禁总结体确定性机械重试一次：生成稿命
+        中模式表 → 更强约束重试一次；仍命中照发并如实记日志（不靠
+        LLM 自觉）。返回 (分享稿, 是否触发过重试)。"""
+
+        title = str(source_item.get("title") or "").strip()
+        prompt = build_expression_v2_prompt(
+            concern=concern.get("text") or "", title=title,
+            summary=str(source_item.get("summary") or ""),
+            recall=self._safe_recall())
+        draft = await self._generate_draft(prompt)
+        retried = hits_summary_style(draft, title)
+        if retried:
+            draft = await self._generate_draft(
+                prompt + _EXPRESSION_V2_RETRY_LINE)
+            if hits_summary_style(draft, title):
+                logger.info(
+                    "[wake] 禁总结体重试后仍命中（照发，如实留痕）")
+        if not (draft or "").strip():
+            raise ValueError("wake v2 生成稿为空（重试后仍为空）")
+        logger.info("[wake] v2 分享稿就绪（summary_style_retry=%s）",
+                    retried)
+        return draft.strip(), retried
+
     def _share_target(self) -> Tuple[str, str]:
         """分享目标：白名单第一项（主通道语义；全量播报是 Alert 的
         语义，wake 单发不轰炸）。白名单空不应发生（装配门），防御
@@ -369,15 +528,44 @@ class WakePlugin(Plugin):
             summary = (source_item.get("summary") or "").strip() or "（无摘要）"
             item_id = source_item["mail_id"]
             channel, chat_id = self._share_target()
-            await self._ctx.bus.publish_inbound(InboundMessage(
-                channel=channel, sender="wake", chat_id=chat_id,
-                content=_WAKE_TEMPLATE.format(
-                    title=source_item.get("title") or item_id,
-                    summary=summary,
-                    source=source_item.get("source_id") or "unknown"),
-                metadata={"programmatic": True,
-                          "job_id": f"wake:{item_id}"},
-            ))
+            # ── night29 表达 v2（心事驱动，默认关=零回归）：选品之后
+            # 的否决位——撞不上心事栈不开口（条目留池）；命中心事 →
+            # 主体性模板生成稿（禁总结体机械重试在 _compose_share_v2
+            # 内）。心事闸在三档打分/池阈值/反回音选品全部完成之后，
+            # 只否决不开口，不动任何既有闸位。
+            # 沉默槽位说明：wake.db outcome CHECK 白名单（agent/wake
+            # .py，本轮 allow 清单外零触）无 no_concern 值——按休眠槽
+            # 位 model_skip（常规设计 LLM 复核跳过语义，Isla 从未产出）
+            # 落地，沉默原因以日志行 no_concern 显式留痕（可推演锚在
+            # step6 决策日志 outcome 字段，jsonl 自由格式）。──
+            if self._expression_v2_enabled:
+                concern = self._concern_gate(source_item)
+                if concern is None:
+                    state.finish_attempt("model_skip", now)
+                    logger.info(
+                        "[wake] no_concern 心事闸沉默：条目 %s 未撞上"
+                        "任何心事（留池）", item_id)
+                    return 0
+                content, retried = await self._compose_share_v2(
+                    source_item, concern)
+                await self._ctx.bus.publish_inbound(InboundMessage(
+                    channel=channel, sender="wake", chat_id=chat_id,
+                    content=content,
+                    metadata={"programmatic": True,
+                              "job_id": f"wake:{item_id}",
+                              "concern_ref": concern.get("concern_id") or "",
+                              "summary_style_retry": retried},
+                ))
+            else:
+                await self._ctx.bus.publish_inbound(InboundMessage(
+                    channel=channel, sender="wake", chat_id=chat_id,
+                    content=_WAKE_TEMPLATE.format(
+                        title=source_item.get("title") or item_id,
+                        summary=summary,
+                        source=source_item.get("source_id") or "unknown"),
+                    metadata={"programmatic": True,
+                              "job_id": f"wake:{item_id}"},
+                ))
             # 7. 去重标记 + 全局冷却记账（scheduler 据此 defer）+ 结算
             # + 反回音序列号（意外发现与常规分享各 +1；名额空放不推进）
             state.mark_seen(item_id)

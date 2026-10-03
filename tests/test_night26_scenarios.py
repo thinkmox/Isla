@@ -342,21 +342,34 @@ def test_scenario_f_contract_inspect():
     # WakePlugin：旧参序不变，keywords_provider 追加且默认 None；
     # night27-wake-anti-echo 尾部追加 serendipity_every（默认 3，
     # 0/负=关）；owner 轮后调整（2026-09-29）尾部追加 residence_hours
-    # （默认 24=原常数，0/负=不滞留）——构造面契约演进（尾部追加式，
-    # [1:8] 旧参序断言零放松，owner 指示 sanction，NOTES 登记）
+    # （默认 24=原常数，0/负=不滞留）；night29-wake-expression 尾部追
+    # 加 expression_v2_enabled（默认 False=关态零回归）/
+    # concern_readend/recall_readend（默认 None 行为逐位同旧）/
+    # concern_match_threshold（默认 0.2）——构造面契约演进（尾部追加
+    # 式，[1:8] 旧参序断言零放松，night29 sanction，NOTES 登记）
     wake_params = list(inspect.signature(WakePlugin.__init__).parameters)
     assert wake_params[1:8] == [
         "targets", "governance", "wake_state", "eventmail", "clock",
         "daily_cap", "quiet_hours",
     ]
     assert wake_params[8:] == ["keywords", "keywords_provider",
-                               "serendipity_every", "residence_hours"]
+                               "serendipity_every", "residence_hours",
+                               "expression_v2_enabled", "concern_readend",
+                               "recall_readend", "concern_match_threshold"]
     assert inspect.signature(
         WakePlugin.__init__).parameters["keywords_provider"].default is None
     assert inspect.signature(
         WakePlugin.__init__).parameters["serendipity_every"].default == 3
     assert inspect.signature(WakePlugin.__init__).parameters[
         "residence_hours"].default == CONTENT_MIN_RESIDENCE_HOURS
+    assert inspect.signature(WakePlugin.__init__).parameters[
+        "expression_v2_enabled"].default is False
+    assert inspect.signature(WakePlugin.__init__).parameters[
+        "concern_readend"].default is None
+    assert inspect.signature(WakePlugin.__init__).parameters[
+        "recall_readend"].default is None
+    assert inspect.signature(WakePlugin.__init__).parameters[
+        "concern_match_threshold"].default == 0.2
 
     # 新模块均为纯函数/工具面，非插件
     import agent.persona_drift as pd
