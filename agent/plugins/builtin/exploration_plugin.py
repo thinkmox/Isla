@@ -32,6 +32,10 @@ import time
 from datetime import datetime
 from typing import Callable, Optional
 
+from agent.affect import (
+    INCREMENT_CONCERN_HIT_URGE,
+    INCREMENT_POOL_ARRIVAL_URGE,
+)
 from agent.exploration import (
     INTENT_PROPOSAL_SYSTEM,
     REFLECTION_SYSTEM,
@@ -171,7 +175,10 @@ class ExplorationPlugin(Plugin):
                  share_mode: str = "active",
                  independent_enabled: bool = True,
                  min_evidence: int = 2,
-                 search_min_interval_minutes: int = 30) -> None:
+                 search_min_interval_minutes: int = 30,
+                 affect_store=None,
+                 pace_readend=None,
+                 affect_enabled: bool = False) -> None:
         if share_mode not in ("active", "passive"):
             raise ValueError(
                 f"exploration_share_mode 非法: {share_mode!r}"
@@ -203,6 +210,16 @@ class ExplorationPlugin(Plugin):
         self._search_min_interval_s = max(
             0.0, float(search_min_interval_minutes) * 60)
         self._last_search_at: Optional[float] = None
+        # night29 affect 面（pace-controller 探索侧全接线）：情感库
+        # （推送落账+情绪埋点）与 pace 读端（effective_cap 日上限消
+        # 费+决策日志）。缺省 None/False=关态构造参逐位同旧（零回
+        # 归）；全部交互 fail-open。乘数只作用探索独立日上限——全局
+        # 日上限/冷却/静音窗零触（豁免铁律）；探索分享天然以意图
+        # （=心事）为源，不过心事闸但共享乘数与决策日志（PLAN 接线
+        # 声明）。
+        self._affect_store = affect_store
+        self._pace_readend = pace_readend
+        self._affect_enabled = bool(affect_enabled)
         self._ctx: PluginContext | None = None
         self._task: asyncio.Task | None = None
         self._terminated = False
@@ -263,6 +280,68 @@ class ExplorationPlugin(Plugin):
         return tod >= start or tod < end
 
     # ── before_turn：意图提案评估 ────────────────────────────────
+
+    # ── night29 affect 面（情绪埋点/决策日志/pace 上限消费） ────
+
+    def _record_emotion(self, kind: str, delta: float, now: float) -> None:
+        """情绪埋点（affect_enabled 开态才记，关态零开销；失败只
+        warning 不挡周期）：证据到货+urge（池到货探索侧同源）、分享
+        成功+urge（撞心事探索侧同源——分享天然以意图=心事为源）。"""
+
+        if not self._affect_enabled or self._affect_store is None:
+            return
+        try:
+            self._affect_store.record_emotion(kind, delta, now=now)
+        except Exception as e:
+            logger.warning("[exploration] 情绪埋点失败（不挡周期）: %s", e)
+
+    def _base_gates(self) -> dict:
+        """探索侧决策日志 gates 基形：探索分享天然以意图（=心事）为
+        源——concern 恒 "intent_source"（不受心事闸，PLAN 接线声明）；
+        reaction/pool 与探索面无涉（None）；throttle/pool 语义归
+        wake。"""
+
+        return {"quiet": False, "throttle": None, "pool": None,
+                "concern": "intent_source", "reaction": None,
+                "emotion_urge": None, "pace_tier": None,
+                "multiplier": None}
+
+    def _pace_log(self, gates: dict, outcome: str, now: float) -> None:
+        """统一决策日志（affect_enabled 即记，shadow 同权重；写失败
+        fail-open 不炸周期）。"""
+
+        if self._pace_readend is None:
+            return
+        try:
+            gates = dict(gates or {})
+            if self._affect_enabled and self._affect_store is not None:
+                gates["emotion_urge"] = round(
+                    self._affect_store.current_emotion("urge", now), 4)
+            current = getattr(self._pace_readend, "current", None)
+            current = current() if callable(current) else current
+            gates["pace_tier"] = (current or {}).get("tier")
+            gates["multiplier"] = (current or {}).get("multiplier")
+            self._pace_readend.log_decision(source="exploration",
+                                            gates=gates, outcome=outcome,
+                                            now=now)
+        except Exception as e:
+            logger.warning("[exploration] 决策日志失败（fail-open）: %s", e)
+
+    def _effective_daily_cap(self, now: float) -> int:
+        """探索独立日上限有效值：active 态乘数生效（ceil(base×m)），
+        shadow/关态原值（行为逐位同旧）；读端失败按原上限。全局日上
+        限/冷却/静音窗零触（豁免铁律——乘数只作用本值）。"""
+
+        cap = self._daily_cap
+        if self._pace_readend is not None:
+            try:
+                cap = int(self._pace_readend.effective_cap(
+                    self._daily_cap, source="exploration", now=now))
+            except Exception as e:
+                logger.warning("[exploration] pace 读端失败（按原上限）: %s",
+                               e)
+                cap = self._daily_cap
+        return cap
 
     async def before_turn(self, turn: TurnHandle) -> None:
         try:
@@ -381,22 +460,29 @@ class ExplorationPlugin(Plugin):
 
     async def wake_cycle(self, now: float) -> str:
         """单次唤醒周期（公开方法：测试直调 + 循环体）。只对 approved
-        意图执行查询生成→搜索→证据落库→searching→reviewing。"""
+        意图执行查询生成→搜索→证据落库→searching→reviewing。night29
+        pace：每个出口落统一决策日志（gates 全闸位可推演）。"""
+        gates = self._base_gates()
         if self._terminated:
             return "terminated"
         # 静音窗约束整个探索唤醒周期（搜索面夜间静默——feeds 抓取面
         # 同款纪律；分享治理在 step5 同窗复用）
         if self._in_quiet_window(now):
+            gates["quiet"] = True
+            self._pace_log(gates, "quiet", now)
             return CYCLE_QUIET
         # 搜索节流（owner 控频）：距上次探索搜索不足最小间隔 → 本轮
         # 不搜索（意图保持 approved 原样，零认领零查询生成零请求）
         if (self._search_min_interval_s > 0
                 and self._last_search_at is not None
                 and now - self._last_search_at < self._search_min_interval_s):
+            gates["throttle"] = True
+            self._pace_log(gates, "throttled", now)
             return CYCLE_SEARCH_THROTTLED
         store = self.store
         intent = store.claim_next_intent(now=now)  # approved → searching
         if intent is None:
+            self._pace_log(gates, "no_due", now)
             return CYCLE_NO_DUE
         query_plan = await self._generate_query(intent)
         if query_plan is None:
@@ -404,6 +490,7 @@ class ExplorationPlugin(Plugin):
             # 意图，不触兴趣与人格）
             store.set_intent_status(intent["intent_id"], "approved",
                                     now=now)
+            self._pace_log(gates, "query_unavailable", now)
             return CYCLE_QUERY_UNAVAILABLE
         try:
             self._last_search_at = float(now)  # 尝试即计频（风险面=请求）
@@ -412,6 +499,7 @@ class ExplorationPlugin(Plugin):
             logger.warning("[exploration] 搜索异常（意图回队列）: %s", e)
             store.set_intent_status(intent["intent_id"], "approved",
                                     now=now)
+            self._pace_log(gates, "search_failed", now)
             return CYCLE_SEARCH_FAILED
         if not result.get("ok"):
             errors = [str(e) for e in (result.get("errors") or [])]
@@ -426,12 +514,14 @@ class ExplorationPlugin(Plugin):
                     "[exploration] feeds search 未启用（%s），意图 %s "
                     "放弃——开启 feeds search 后新意图可正常搜索",
                     errors, intent["intent_id"])
+                self._pace_log(gates, "intent_abandoned", now)
                 return CYCLE_INTENT_ABANDONED
             store.set_intent_status(intent["intent_id"], "approved",
                                     now=now)
             logger.warning(
                 "[exploration] 搜索失败（意图 %s 回队列可再试）: %s",
                 intent["intent_id"], errors)
+            self._pace_log(gates, "search_failed", now)
             return CYCLE_SEARCH_FAILED
         recorded = 0
         for entry in (result.get("entries") or [])[:MAX_EVIDENCE_PER_CYCLE]:
@@ -447,7 +537,13 @@ class ExplorationPlugin(Plugin):
             except ValueError as e:
                 logger.warning("[exploration] 单条证据落库失败（跳过）: %s",
                                e)
+        if recorded > 0:
+            # night29 情绪埋点：证据到货 +urge（池到货探索侧同源——
+            # 供池/证据积累不乘乘数，内在生活不停）
+            self._record_emotion("urge", INCREMENT_POOL_ARRIVAL_URGE, now)
         store.set_intent_status(intent["intent_id"], "reviewing", now=now)
+        gates["pool"] = "ok"
+        self._pace_log(gates, "reviewing", now)
         logger.info(
             "[exploration] 意图 %s 搜索完成（query=%r 证据 %d 条）→ "
             "reviewing", intent["intent_id"], query_plan["query"], recorded)
@@ -598,14 +694,17 @@ class ExplorationPlugin(Plugin):
         push_allowed = bool(decision["share"]) \
             and self._share_mode == "active"
         if push_allowed:
-            # 治理闸（继承全部主动消息治理）：探索独立日上限 + 全局
-            # 每日上限 + 全局冷却（静音窗已在周期入口拦截）
+            # 治理闸（继承全部主动消息治理）：探索独立日上限（night29
+            # pace：经读端取有效值——active 态乘数生效，shadow/关态原
+            # 值逐位同旧）+ 全局每日上限 + 全局冷却（静音窗已在周期
+            # 入口拦截；全局两项零触——豁免铁律）
             today = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
-            if 0 < self._daily_cap <= self._share_counts.get(today, 0):
+            effective_cap = self._effective_daily_cap(now)
+            if 0 < effective_cap <= self._share_counts.get(today, 0):
                 push_allowed = False
                 gate_note = (f"gated: 探索日上限 "
                              f"{self._share_counts.get(today, 0)}/"
-                             f"{self._daily_cap}")
+                             f"{effective_cap}")
             elif self._governance.daily_cap_active(now):
                 push_allowed = False
                 gate_note = (f"gated: 全局日上限 "
@@ -634,6 +733,16 @@ class ExplorationPlugin(Plugin):
             self._governance.mark_pushed(now)  # 共账本（全局冷却+全局日上限）
             self._share_counts[today] = \
                 self._share_counts.get(today, 0) + 1  # 独立日计数
+            # night29 探索侧推送落账（回应归因的锚）+ 情绪埋点（分享
+            # 成功 +urge——撞心事探索侧同源，分享天然以意图=心事为源）
+            if self._affect_store is not None:
+                try:
+                    self._affect_store.record_push(source="exploration",
+                                                   now=now)
+                except Exception as e:
+                    logger.warning("[exploration] 推送落账失败（不影响）: %s",
+                                   e)
+            self._record_emotion("urge", INCREMENT_CONCERN_HIT_URGE, now)
             logger.info("[exploration] 意图 %s 主动分享（%s 轨，%s）",
                         intent_id, intent.get("track"), decision["reason"])
         else:
@@ -652,6 +761,13 @@ class ExplorationPlugin(Plugin):
                              if x),
             opening=decision["opening"],
             confidence=decision["confidence"], now=now)
+        # night29 统一决策日志：分享决策行（outcome=shared/gated/
+        # background，gate_note 已含闸位原因——影子期可推演）
+        share_outcome = "shared" if (decision["share"] and
+                                     self._share_mode == "active"
+                                     and not gate_note and not forced)             else ("gated" if gate_note else "background")
+        self._pace_log(dict(self._base_gates(), quiet=False),
+                       share_outcome, now)
         return "shared" if (decision["share"] and
                             self._share_mode == "active" and not gate_note
                             and not forced) else "background"

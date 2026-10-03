@@ -231,7 +231,8 @@ class WakePlugin(Plugin):
                  concern_match_threshold: float = 0.2,
                  affect_store=None,
                  reaction_ttl_hours: float = 72,
-                 affect_enabled: bool = False) -> None:
+                 affect_enabled: bool = False,
+                 pace_readend=None) -> None:
         # 共享治理（night14 wake14-governance）：与 SchedulerPlugin
         # 注入同一实例；未注入时自建（targets 白名单，冷却默认 3600s）
         self._governance = (
@@ -275,6 +276,12 @@ class WakePlugin(Plugin):
         # 日志共同门）——情绪埋点在 affect_enabled 开态才记（关态零
         # 开销）；store 未注入时埋点同样无效。
         self._affect_enabled = bool(affect_enabled)
+        # night29-pace-controller：pace 读端（AdaptivePace 实例，main
+        # 装配注入；缺省 None=关态构造参逐位同旧）。消费面唯二：effective_cap
+        # （日上限有效值，active 态乘数生效）+ log_decision（决策日志）。
+        # 全部交互 fail-open：pace/日志故障不挡评估。乘数只作用本读端
+        # ——scheduler/Alert/静音窗/全局冷却/全局上限零触（豁免铁律）。
+        self._pace_readend = pace_readend
         # 每日本地日期 → 已分享条数（进程内存计数；重启清零 = 宽松上
         # 限，池阈值/滞留/去重仍兜底）
         self._push_counts: dict = {}
@@ -451,24 +458,26 @@ class WakePlugin(Plugin):
         复用（reaction_ttl_hours）；无则反应 LLM 生成并落库。
         fail-closed：解析失败=无反应；share_worthy=no=不值得说——
         两类都沉默（绝不静默采信）。
-        返回 (reaction_dict_or_None, silenced: bool)：
-          store 未注入 → (None, False)（反应阶段未激活——兼容形态，
-          行为同 step2：心事闸+模板直接生成，零 LLM 零落库）；
-          复用缓存 yes → (reaction, False)；复用缓存 no → (None, True)；
-          新生成解析失败 → (None, True)；新生成 no → (None, True)；
-          新生成 yes → (reaction, False)。
+        返回 (reaction|None, silenced: bool, reason: str)：
+          store 未注入 → (None, False, "inactive")（反应阶段未激活—
+          兼容形态，行为同 step2：心事闸+模板直接生成，零 LLM 零落
+          库）；复用缓存 yes → (reaction, False, "cache_yes")；复用
+          缓存 no → (None, True, "cache_no")；新生成解析失败 →
+          (None, True, "parse_fail")；新生成 no → (None, True,
+          "not_worthy")；新生成 yes → (reaction, False, "generated")。
+          reason 进决策日志 gates.reaction（可推演）。
         """
 
         if self._affect_store is None:
-            return None, False
+            return None, False, "inactive"
         item_id = source_item["mail_id"]
         cached = self._affect_store.get_valid_reaction(
             item_id, now=float(self._clock()),
             ttl_hours=self._reaction_ttl_hours)
         if cached is not None:
             if not cached.get("share_worthy"):
-                return None, True  # 复用的反应已判不值得说 → 沉默
-            return cached, False  # 未过期复用：零 LLM 零重写
+                return None, True, "cache_no"  # 已判不值得说 → 沉默
+            return cached, False, "cache_yes"  # 未过期复用：零 LLM 零重写
         prompt = build_reaction_prompt(
             title=str(source_item.get("title") or ""),
             summary=str(source_item.get("summary") or ""),
@@ -482,7 +491,7 @@ class WakePlugin(Plugin):
             logger.info(
                 "[wake] no_reaction 反应解析失败（fail-closed 沉默）："
                 "条目 %s", item_id)
-            return None, True  # 解析失败=无反应=不开口，绝不静默采信
+            return None, True, "parse_fail"  # 无反应=不开口，绝不静默采信
         reaction = self._affect_store.save_reaction(
             mail_id=item_id, concern_ref=concern.get("concern_id") or "",
             noticed_why=parsed["noticed_why"], stance=parsed["stance"],
@@ -492,8 +501,8 @@ class WakePlugin(Plugin):
             logger.info(
                 "[wake] no_reaction 反应判不值得说（沉默，条目留池）："
                 "条目 %s", item_id)
-            return None, True
-        return reaction, False
+            return None, True, "not_worthy"
+        return reaction, False, "generated"
 
     async def _generate_draft(self, prompt: str) -> str:
         """v2 生成稿（插件内生成，exploration 结构化调用先例）：独立
@@ -551,20 +560,63 @@ class WakePlugin(Plugin):
     async def tick(self, now: float) -> int:
         if self._terminated:
             return 0
+        # night29 统一决策日志：全闸位状态线程化（gates 随评估推进，
+        # 每个出口落一行——影子期可推演锚：每次开口/沉默必须能从日志
+        # 行还原全部闸位状态）。pace 缺省 None=关态零日志零开销。
+        gates: dict = {"quiet": False, "throttle": None, "pool": None,
+                       "concern": None, "reaction": None,
+                       "emotion_urge": None, "pace_tier": None,
+                       "multiplier": None}
+
+        def _pace_log(outcome: str) -> None:
+            if self._pace_readend is None:
+                return
+            try:
+                if self._affect_enabled and self._affect_store is not None:
+                    gates["emotion_urge"] = round(
+                        self._affect_store.current_emotion("urge", now), 4)
+                current = getattr(self._pace_readend, "current", None)
+                current = current() if callable(current) else current
+                gates["pace_tier"] = (current or {}).get("tier")
+                gates["multiplier"] = (current or {}).get("multiplier")
+            except Exception as e:
+                logger.warning("[wake] gates 快照失败（日志照落）: %s", e)
+            try:
+                self._pace_readend.log_decision(source="wake", gates=gates,
+                                                outcome=outcome, now=now)
+            except Exception as e:
+                logger.warning("[wake] 决策日志失败（fail-open）: %s", e)
+
         # 1. 静音窗：直接跳过本次评估（无 attempt——评估未开始）
         if self._in_quiet_window(now):
+            gates["quiet"] = True
+            _pace_log("quiet")
             logger.info("[wake] 静音窗内，跳过本次评估")
             return 0
-        # 2. 每日上限（按注入时钟的本地日期计数；0=不限）
+        # 2. 每日上限（按注入时钟的本地日期计数；0=不限）。night29
+        # pace：effective_cap 读端注入——active 态乘数生效（ceil(base×
+        # multiplier)），shadow/关态原值（行为逐位同旧）；读端失败按
+        # 原上限（fail-open）。
         today = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
-        if 0 < self._daily_cap <= self._push_counts.get(today, 0):
+        effective_cap = self._daily_cap
+        if self._pace_readend is not None:
+            try:
+                effective_cap = int(self._pace_readend.effective_cap(
+                    self._daily_cap, source="wake", now=now))
+            except Exception as e:
+                logger.warning("[wake] pace 读端失败（按原上限）: %s", e)
+                effective_cap = self._daily_cap
+        if 0 < effective_cap <= self._push_counts.get(today, 0):
+            _pace_log("daily_cap")
             logger.info("[wake] 已达每日上限（%d/%d），跳过本次评估",
-                        self._push_counts.get(today, 0), self._daily_cap)
+                        self._push_counts.get(today, 0), effective_cap)
             return 0
         # 2.5 全局每日主动上限（owner 指示 2026-09-23）：与 scheduler
         # 共享 governance 账本（本插件 mark_pushed 亦计入）；达限跳过
-        # 本次评估（池条目留待新账本日，不丢）
+        # 本次评估（池条目留待新账本日，不丢）——night29 豁免铁律：
+        # 全局上限零触（乘数不作用于此）
         if self._governance.daily_cap_active(now):
+            _pace_log("global_cap")
             logger.info("[wake] 达全局每日主动上限（%d/%d），跳过本次评估",
                         self._governance.pushes_today(now),
                         self._governance.daily_cap)
@@ -588,7 +640,9 @@ class WakePlugin(Plugin):
                 if age_hours >= self._residence_hours:
                     eligible.append(item)
             if not eligible:
+                gates["pool"] = "empty"
                 state.finish_attempt("no_due", now)
+                _pace_log("no_due")
                 return 0
             # night29 情绪埋点：池到货 +urge（有新料入池即记；增量常
             # 数=显式假设非真理，affect.py 模块声明+NOTES 登记）
@@ -616,7 +670,9 @@ class WakePlugin(Plugin):
                                   {e["id"] for e in events})
             if not result.should_wake:
                 # eligible 非空必含新增 → 不开口即池不足
+                gates["pool"] = "insufficient"
                 state.finish_attempt("pool_insufficient", now)
+                _pace_log("pool_insufficient")
                 logger.info(
                     "[wake] 池不足（pool_mass=%.3f <= %.1f），继续攒料",
                     result.pool_mass, result.threshold)
@@ -662,7 +718,9 @@ class WakePlugin(Plugin):
             if self._expression_v2_enabled:
                 concern = self._concern_gate(source_item)
                 if concern is None:
+                    gates["concern"] = "miss"
                     state.finish_attempt("model_skip", now)
+                    _pace_log("no_concern")
                     logger.info(
                         "[wake] no_concern 心事闸沉默：条目 %s 未撞上"
                         "任何心事（留池）", item_id)
@@ -670,14 +728,17 @@ class WakePlugin(Plugin):
                 # night29 情绪埋点：撞心事 +urge（v2 开态闸位命中即记）
                 self._record_emotion(
                     "urge", INCREMENT_CONCERN_HIT_URGE, now)
+                gates["concern"] = "hit"
                 recall = self._safe_recall(concern.get("text") or "")
-                reaction, silenced = await self._entry_reaction(
-                    source_item, concern, recall)
+                reaction, silenced, reaction_reason = \
+                    await self._entry_reaction(source_item, concern, recall)
+                gates["reaction"] = reaction_reason
                 if silenced:
                     # 反应面沉默（fail-closed 解析失败/share_worthy=no
                     # /复用缓存 no）——同 model_skip 槽位，原因 no_
                     # reaction 日志显式留痕（见 step2 槽位说明）
                     state.finish_attempt("model_skip", now)
+                    _pace_log("no_reaction")
                     return 0
                 content, retried = await self._compose_share_v2(
                     source_item, concern, recall=recall, reaction=reaction)
@@ -714,12 +775,19 @@ class WakePlugin(Plugin):
             self._push_counts[today] = self._push_counts.get(today, 0) + 1
             if slot_used or not slot:
                 self._share_seq += 1
+            gates["pool"] = "ok"
+            if gates["concern"] is None and self._expression_v2_enabled:
+                gates["concern"] = "hit"
+            if gates["reaction"] is None and self._expression_v2_enabled:
+                gates["reaction"] = "cache_yes" if reaction is not None                     else "inactive"
+            _pace_log("shared")
             logger.info("[wake] 分享 1 条（driver=%s pool_mass=%.3f%s）",
                         result.driver_item_id, result.pool_mass,
                         " serendipity" if slot_used else "")
             return 1
         except Exception:
             state.finish_attempt("failed", now)
+            _pace_log("failed")
             raise
 
 

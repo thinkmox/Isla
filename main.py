@@ -8,6 +8,7 @@ import argparse
 import asyncio
 import logging
 import sys
+from datetime import datetime
 from pathlib import Path
 
 from bus.events import InboundMessage
@@ -285,6 +286,22 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
         # interest_keywords 恒为基础（种子兜底）+ SELF 兴趣节解析关键
         # 词，去重保序（merge_keywords）；两者皆空 → [] → 表空 0.5 中
         # 性路径不变。每次 tick 重读为纯本地解析（无网络/无 IO 放大）。
+        # night29 表达 v2 读端与情感库（expression_v2 或 affect_
+        # enabled 任一开启才构造/注入；双关态构造参逐位同旧=零回
+        # 归）。affect 影子态（v2 关）同样注入：情绪埋点/推送落账
+        # /决策日志在旧路径上照常观测（影子期=对现状的全量观测，
+        # step4 顺延至此落地——step4 allow 不含 main.py）。读端全
+        # 部装配闭包注入（night26 keywords_provider 先例——
+        # agent/memory 与 loop 零触碰）；会话事件库只读（SELECT
+        # 零写入红线）。
+        v2_expression_enabled = bool(config.expression_v2_enabled)
+        affect_on = bool(config.affect_enabled)
+        v2_concern_readend = None
+        v2_recall_readend = None
+        v2_affect_store = None
+        v2_pace_readend = None
+
+
         if config.wake_enabled:
             keywords_provider = None
             if config.persona_evolution_enabled:
@@ -298,21 +315,7 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
                         parsed = []
                     return merge_keywords(seed_keywords, parsed)
 
-            # night29 表达 v2 读端与情感库（expression_v2 开态才构
-            # 造/注入；关态构造参逐位同旧=零回归）。读端全部装配闭包
-            # 注入（night26 keywords_provider 先例——agent/memory 与
-            # loop 零触碰）；会话事件库只读（SELECT 零写入红线）。
-            v2_expression_enabled = bool(config.expression_v2_enabled)
-            v2_concern_readend = None
-            v2_recall_readend = None
-            v2_affect_store = None
             if v2_expression_enabled:
-                from agent.affect import AffectStore
-                from agent.concern import ConcernStack
-
-                v2_affect_store = AffectStore(
-                    WORKSPACE / "data" / "affect.db")
-
                 _exploration_read_store = None
 
                 def _v2_exploration_readend() -> list:
@@ -390,6 +393,8 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
                 concern_match_threshold=config.concern_match_threshold,
                 affect_store=v2_affect_store,
                 reaction_ttl_hours=config.reaction_ttl_hours,
+                affect_enabled=affect_on,
+                pace_readend=v2_pace_readend,
             ))
 
         # 探索闭环（night28-exploration-plugin）：exploration_enabled
@@ -437,6 +442,9 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
                 min_evidence=config.exploration_min_evidence,
                 search_min_interval_minutes=(
                     config.exploration_search_min_interval_minutes),
+                affect_store=v2_affect_store,
+                pace_readend=v2_pace_readend,
+                affect_enabled=affect_on,
             ))
 
     # 技能目录（night23-skills-loader）：skills.enabled 显式开启才装配

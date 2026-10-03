@@ -18,11 +18,17 @@
 from __future__ import annotations
 
 import json
+import logging
+import math
 import re
 import sqlite3
+import time
 import uuid
 from datetime import datetime
 from pathlib import Path
+from typing import Callable
+
+logger = logging.getLogger(__name__)
 
 # 反应 LLM 面（独立 system 提示词——结构化任务不入戏不带 VEDA 人格，
 # drift canary 先例）：不编造、没有真实想法就如实 no。
@@ -538,3 +544,156 @@ class AffectStore:
             "suppressed": self.is_suppressed(
                 SUPPRESSION_KIND_NEGATIVE, now=now),
         }
+
+
+# ── 自适应节奏控制器（night29-pace-controller）────────────────────
+PACE_MIN = 0.2
+PACE_MAX = 3.0
+# 三档：平滑回应率 ≥0.6→3.0；0.3~0.6→1.0；<0.3→0.5；负信号压制期→
+# 0.2 硬压（凌驾一切档位与滞回）。
+PACE_HARD_SUPPRESSED_MULTIPLIER = 0.2
+# 滞回（降快升慢——沉默代价小、骚扰代价大）：升档需目标档位在连续
+# 2 个评估点同向；降档单点即降（取保守）。
+PACE_UP_STREAK_NEEDED = 2
+
+
+class AdaptivePace:
+    """自适应节奏控制器：有界乘数三档 + 滞回 + shadow/active 两态 +
+    统一决策日志。
+
+    - 两态：**shadow**（pace_shadow 默认 true）=全量计算+决策日志但
+      不改任何行为（effective_cap 恒返回 base）；**active**（pace_
+      shadow=false 且 affect_enabled）=乘数生效 effective_cap=ceil(
+      base×multiplier)。作用面铁律：乘数只经本读端作用于 wake/探索
+      日上限有效值——scheduler/Alert/静音窗/全局冷却/全局上限零触
+      （豁免由调用面保证）。
+    - 决策日志 affect.jsonl：log_decision 每次评估落一行 {ts, source,
+      gates, outcome}（affect_enabled 即记，shadow 同权重）；坏行
+      fail-open 跳过不炸评估。
+    - 滞回状态进程内存（重启归零如实声明——档位漂移一个周期内，影
+      子期观测面无持久影响）。
+    """
+
+    TIER_MULTIPLIERS = {"hard": PACE_HARD_SUPPRESSED_MULTIPLIER,
+                        "low": 0.5, "neutral": 1.0, "high": 3.0}
+    _TIER_ORDER = ("hard", "low", "neutral", "high")
+
+    def __init__(self, *, affect_store: "AffectStore | None" = None,
+                 user_events_readend: Callable | None = None,
+                 reply_window_hours: float = 24,
+                 shadow: bool = True,
+                 affect_enabled: bool = False,
+                 log_path: "str | Path | None" = None,
+                 clock: Callable = time.time) -> None:
+        self._store = affect_store
+        self._readend = user_events_readend
+        self._reply_window_hours = float(reply_window_hours)
+        self._shadow = bool(shadow)
+        self._affect_enabled = bool(affect_enabled)
+        self._log_path = Path(log_path) if log_path else Path(
+            "data/affect.jsonl")
+        self._clock = clock
+        self._tier = "neutral"       # hard|low|neutral|high
+        self._pending_tier = None    # 升档候补（连续同向计数）
+        self._pending_streak = 0
+        self.last_evaluation: dict | None = None
+
+    # ── 档位映射与滞回（纯逻辑，测试直调） ───────────────────────
+
+    @classmethod
+    def target_tier(cls, smoothed: float, suppressed: bool) -> str:
+        """平滑回应率→目标档位：压制期恒 hard；≥0.6→high；0.3~0.6→
+        neutral；<0.3→low。"""
+        if suppressed:
+            return "hard"
+        if smoothed >= 0.6:
+            return "high"
+        if smoothed >= 0.3:
+            return "neutral"
+        return "low"
+
+    def _apply_hysteresis(self, target: str) -> str:
+        """滞回：升档需连续 2 个评估点同向（同目标档位），降档单点
+        即降；目标=当前 → 清候补。"""
+        if target == self._tier:
+            self._pending_tier = None
+            self._pending_streak = 0
+            return self._tier
+        if self._TIER_ORDER.index(target) < self._TIER_ORDER.index(
+                self._tier):
+            self._tier = target  # 降档：单点即降
+            self._pending_tier = None
+            self._pending_streak = 0
+            return self._tier
+        if target == self._pending_tier:
+            self._pending_streak += 1
+        else:
+            self._pending_tier = target
+            self._pending_streak = 1
+        if self._pending_streak >= PACE_UP_STREAK_NEEDED:
+            self._tier = target
+            self._pending_tier = None
+            self._pending_streak = 0
+        return self._tier
+
+    # ── 评估（度量→档位→滞回；完整日志行由插件在结果处落） ──────
+
+    def evaluate(self, *, now: float | None = None) -> dict:
+        now = float(now) if now is not None else float(self._clock())
+        smoothed = 0.5
+        suppressed = False
+        if self._affect_enabled and self._store is not None:
+            measure = self._store.measure_responsiveness(
+                self._readend, now=now,
+                window_hours=self._reply_window_hours)
+            smoothed = float(measure["smoothed"])
+            suppressed = bool(measure["suppressed"])
+        target = self.target_tier(smoothed, suppressed)
+        tier = self._apply_hysteresis(target)
+        self.last_evaluation = {
+            "smoothed": smoothed, "suppressed": suppressed,
+            "target_tier": target, "tier": tier,
+            "multiplier": self.TIER_MULTIPLIERS[tier],
+        }
+        return dict(self.last_evaluation)
+
+    @property
+    def current(self) -> dict:
+        """当前档位快照（插件 gates 用；未评估过 → 中性 1.0）。"""
+        if self.last_evaluation is None:
+            return {"smoothed": 0.5, "suppressed": False,
+                    "target_tier": "neutral", "tier": "neutral",
+                    "multiplier": 1.0}
+        return dict(self.last_evaluation)
+
+    # ── 乘数消费（唯一行为面） ────────────────────────────────────
+
+    def effective_cap(self, base_cap: int, *, source: str,
+                      now: float | None = None) -> int:
+        """日上限有效值：active=ceil(base×multiplier)（乘数有界
+        [PACE_MIN,PACE_MAX] 故结果有界）；shadow（或缺 affect）=base
+        原值（不改任何行为——影子模式行为逐位零变化）。"""
+        base = max(0, int(base_cap))
+        self.evaluate(now=now)
+        if self._shadow or not self._affect_enabled:
+            return base
+        return int(math.ceil(base * self.current["multiplier"]))
+
+    # ── 统一决策日志 ─────────────────────────────────────────────
+
+    def log_decision(self, *, source: str, gates: dict, outcome: str,
+                     now: float | None = None) -> None:
+        """落一行决策日志 {ts, source, gates, outcome}（affect_enabled
+        即记，shadow 同权重）；写失败 fail-open 跳过不炸评估。"""
+        if not self._affect_enabled:
+            return
+        now = float(now) if now is not None else float(self._clock())
+        row = {"ts": _iso(now), "source": str(source),
+               "gates": dict(gates or {}), "outcome": str(outcome)}
+        try:
+            self._log_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(self._log_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        except Exception as e:
+            logger.warning("[affect] 决策日志写失败（fail-open 跳过）: %s",
+                           e)

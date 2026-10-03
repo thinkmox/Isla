@@ -271,6 +271,11 @@ class Config:
     # 用户消息计为一次回应（推送注入本身与其它推送按 ε 窗 60s 排
     # 除）。须正整数。
     push_reply_window_hours: int = 24
+    # 影子/主动两态（night29-pace-controller）：pace_shadow 默认
+    # true=影子（全量计算+决策日志但不改任何行为）；false 且
+    # affect_enabled=true 才 active（乘数生效 effective_cap=ceil(
+    # base×m)）——active 是 owner 显式翻键，影子期至少一周。
+    pace_shadow: bool = True
 
     @classmethod
     def load(cls, path: str | Path = "config.json") -> Config:
@@ -389,6 +394,7 @@ class Config:
             affect_enabled=data.get("affect_enabled", False),
             push_reply_window_hours=data.get(
                 "push_reply_window_hours", 24),
+            pace_shadow=data.get("pace_shadow", True),
         )
 
 
@@ -413,7 +419,7 @@ _BOOL_KEYS = (
     "subagent_enabled", "context_pressure_enabled", "meme_enabled",
     "persona_evolution_enabled", "persona_drift_watch_enabled",
     "exploration_enabled", "exploration_independent_interest_enabled",
-    "expression_v2_enabled", "affect_enabled",
+    "expression_v2_enabled", "affect_enabled", "pace_shadow",
 )
 # 正整数键（consolidation_every_turns / wake_daily_cap /
 # wake_serendipity_every / schedule_cooldown_seconds /
