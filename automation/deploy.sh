@@ -4,35 +4,45 @@
 # 环境变量可覆盖：ISLA_DEPLOY_HOST（缺省 user@your-server）、
 # ISLA_DEPLOY_DIR（缺省 /opt/isla）。
 #
-# 流程：①远程时间戳备份 → ②git archive 推送 HEAD → ③远程写 VERSION
-# → ④远程 venv 冒烟 + 离线快测子集 → ⑤重启 isla-qqbot → ⑥健康检查。
-# 回滚：automation/rollback.sh（恢复 /tmp/isla-backup-*.tgz）。
+# 流程：⓪仓库备份推送（backup remote 可用则推全史，失败/未配置仅告警
+# 不阻塞——备份是护栏不是门闩）→ ①远程时间戳备份 → ②git archive 推送
+# HEAD → ③远程写 VERSION → ④远程 venv 冒烟 + 离线快测子集 → ⑤重启
+# isla-qqbot → ⑥健康检查。回滚：automation/rollback.sh（恢复
+# /tmp/isla-backup-*.tgz）。
 set -euo pipefail
 
 HOST=${ISLA_DEPLOY_HOST:-user@your-server}
 DIR=${ISLA_DEPLOY_DIR:-/opt/isla}
 SHORT_COMMIT=$(git rev-parse --short HEAD)
 
-echo "[deploy 1/6] 远程时间戳备份 → $HOST:$DIR"
+echo "[deploy 0/7] 仓库备份推送（night31-backup-remote stage 0）"
+if git remote get-url backup >/dev/null 2>&1; then
+  git push backup main --tags \
+    || echo "[deploy 0/7] 备份推送失败（告警不阻塞部署）"
+else
+  echo "[deploy 0/7] 未配置 backup remote（跳过；初始化：bash automation/backup-remote.sh --init）"
+fi
+
+echo "[deploy 1/7] 远程时间戳备份 → $HOST:$DIR"
 ssh "$HOST" "f=/tmp/isla-backup-\$(date +%Y%m%d-%H%M%S).tgz && \
   tar czf \"\$f\" -C $DIR --exclude=.venv --exclude=./memory --exclude=./data --exclude=./logs . && \
   chmod 600 \"\$f\" && echo \"backup: \$f\""
 
-echo "[deploy 2/6] git archive 推送 HEAD ($SHORT_COMMIT)"
+echo "[deploy 2/7] git archive 推送 HEAD ($SHORT_COMMIT)"
 git archive --format=tar HEAD | ssh "$HOST" "tar -xf - -C $DIR"
 
-echo "[deploy 3/6] 写 $DIR/VERSION"
+echo "[deploy 3/7] 写 $DIR/VERSION"
 VERSION_LINE="$SHORT_COMMIT $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 ssh "$HOST" "printf '%s\n' '$VERSION_LINE' > $DIR/VERSION && cat $DIR/VERSION"
 
-echo "[deploy 4/6] 远程 venv 冒烟 + 离线快测子集"
+echo "[deploy 4/7] 远程 venv 冒烟 + 离线快测子集"
 ssh "$HOST" "cd $DIR && .venv/bin/python -c 'import main' && \
   .venv/bin/python -m pytest -q tests/test_night11_scenarios.py tests/test_shell_gate.py"
 
-echo "[deploy 5/6] 重启 isla-qqbot"
+echo "[deploy 5/7] 重启 isla-qqbot"
 ssh "$HOST" "sudo -n systemctl restart isla-qqbot"
 
-echo "[deploy 6/6] 健康检查（sleep 8 → is-active + journal 尾 10 行）"
+echo "[deploy 6/7] 健康检查（sleep 8 → is-active + journal 尾 10 行）"
 sleep 8
 IS_ACTIVE_RC=0
 ssh "$HOST" "systemctl is-active isla-qqbot" || IS_ACTIVE_RC=$?
