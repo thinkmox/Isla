@@ -109,6 +109,9 @@ class QQBotChannel:
         self._last_c2c_msg_id: dict[str, str] = {}
         self._msg_seq = 0
         self._last_seq: int | None = None   # 最新事件 s 序号（心跳携带）
+        # night31-gateway-resume：READY 下发的会话 id——resume 续传唯一
+        # 依据；op9 清空回退全新 IDENTIFY（宁可多一次全新连接不丢会话）
+        self._session_id: str | None = None
         self._heartbeat_task: asyncio.Task | None = None
 
     # ── 序号与白名单 ──────────────────────────────────────────────
@@ -453,7 +456,9 @@ class QQBotChannel:
     # ── gateway 帧处理 ────────────────────────────────────────────
 
     async def _handle_frame(self, payload: dict, ws, token: str) -> None:
-        """单帧分发：s 序号更新 / op10 IDENTIFY+心跳 / op0 事件 / op7 重连。"""
+        """单帧分发：s 序号更新 / op10 IDENTIFY+心跳（有会话则 op6
+        RESUME 续传，night31）/ op0 事件（READY 记会话、RESUMED 留痕）/ 
+        op7 重连 / op9 会话失效回退。"""
         if isinstance(payload.get("s"), int):
             self._last_seq = payload["s"]
         op = payload.get("op")
@@ -461,17 +466,41 @@ class QQBotChannel:
         if not isinstance(d, dict):
             d = {}
         if op == 10:
-            await ws.send(json.dumps({
-                "op": 2,
-                "d": {"token": f"QQBot {token}", "intents": INTENTS, "shard": [0, 1]},
-            }))
+            if self._session_id:
+                # night31 RESUME 续传：断线窗口未消费事件由平台按 seq
+                # 重推（失败语义=外层重试仍带 session；服务端判失效自
+                # 会下发 op9）
+                await ws.send(json.dumps({
+                    "op": 6,
+                    "d": {"token": f"QQBot {token}",
+                          "session_id": self._session_id,
+                          "seq": int(self._last_seq or 0)},
+                }))
+            else:
+                await ws.send(json.dumps({
+                    "op": 2,
+                    "d": {"token": f"QQBot {token}", "intents": INTENTS, "shard": [0, 1]},
+                }))
             self._heartbeat_task = asyncio.create_task(
                 self._heartbeat(ws, int(d["heartbeat_interval"])),
             )
         elif op == 0:
-            await self.handle_dispatch(str(payload.get("t")), d)
+            t = str(payload.get("t"))
+            if t == "READY":
+                # 会话凭据：resume 唯一依据（不进 dispatch，消除无关 debug 噪声）
+                self._session_id = str(d.get("session_id") or "") or None
+            elif t == "RESUMED":
+                logger.info("[qqbot] 网关会话已恢复(resume 成功)")
+            else:
+                await self.handle_dispatch(t, d)
         elif op == 7:
             raise ConnectionError("服务器要求重连")
+        elif op == 9:
+            # Invalid Session：服务端判会话失效——清会话回退全新识别，
+            # 外层 net_errors 接住重连后下一轮 op10 走 IDENTIFY（回退即
+            # 现状；op9 每次清会话=自愈有界，不可能连续 resume 失败循环）
+            self._session_id = None
+            raise ConnectionError("op9 会话失效,回退全新识别")
 
     async def _heartbeat(self, ws, heartbeat_ms: int) -> None:
         """op1 心跳：按间隔发送，d 携带最新 s 序号（_handle_frame 更新）。"""

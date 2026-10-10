@@ -22,6 +22,7 @@ from bus.queue import MessageBus
 from channels.qqbot import CHANNEL, QQBotChannel
 from agent.outbound import OutboundMessage
 from test_qqbot_channel import FakeApi, FakeWs, _c2c_dispatch, _hello
+from websockets.exceptions import ConnectionClosed
 
 
 class FlakyNetApi(FakeApi):
@@ -156,3 +157,167 @@ def test_after_httpx_recovery_c2c_roundtrip():
     assert replied is True
     assert sent[0]["content"] == "好的"
     assert sent[0]["msg_id"] == "MSG1"   # 被动回复语义零变化
+
+
+# ── night31-gateway-resume：READY 记会话 / op6 RESUME / RESUMED / op9 ──
+
+def test_ready_records_session_id_without_dispatch():
+    """READY（op0）记 session_id 且不进 dispatch；缺/空 session_id → None。"""
+    async def flow():
+        bus = MessageBus()
+        channel = _channel(api=FakeApi(), bus=bus)
+        await channel._handle_frame(
+            {"op": 0, "t": "READY", "d": {"session_id": "S1"}, "s": 2},
+            ws=None, token="TOKEN")
+        with_session = channel._session_id
+        await channel._handle_frame(
+            {"op": 0, "t": "READY", "d": {}, "s": 3}, ws=None, token="TOKEN")
+        after_empty = channel._session_id
+        return with_session, after_empty, bus.inbound_size
+
+    with_session, after_empty, inbound = asyncio.run(flow())
+    assert with_session == "S1"
+    assert after_empty is None            # 空/缺 session_id 不残留旧值
+    assert inbound == 0                   # READY 不进 dispatch
+
+
+def test_op7_reconnect_sends_resume_with_session_and_seq():
+    """op7 重连后 ws2 首帧 == op6 RESUME 三字段精确断言（token/
+    session_id/seq）；心跳 task 两路径同代码启动。"""
+    async def flow():
+        ws1 = FakeWs([_hello(s=1),
+                      {"op": 0, "t": "READY", "d": {"session_id": "S1"}},
+                      {"op": 7, "d": None}])
+        ws2 = FakeWs([_hello()])   # 重连握手：Hello s=1 → op6 seq=1
+        scripted = iter([ws1, ws2])
+
+        async def connect(url):
+            try:
+                w = next(scripted)
+            except StopIteration:
+                raise ConnectionError("脚本连接已耗尽")
+            w.url = url
+            return w
+
+        channel = _channel(api=FakeApi(), reconnect_backoff_s=0.01,
+                           connect=connect)
+        task = asyncio.create_task(channel.run())
+        ok = await _wait(lambda: ws2.url is not None and bool(ws2.sent))
+        resume = json.loads(ws2.sent[0]) if ok else None
+        heartbeat_alive = channel._heartbeat_task is not None
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        return resume, heartbeat_alive, channel._session_id
+
+    resume, heartbeat_alive, session_id = asyncio.run(flow())
+    assert resume == {"op": 6, "d": {"token": "QQBot TOKEN",
+                                     "session_id": "S1", "seq": 1}}
+    assert heartbeat_alive is True        # resume 路径心跳照常启动
+    assert session_id == "S1"             # 会话跨重连存活
+
+
+def test_resumed_replay_c2c_replied_with_original_msg_id():
+    """消息不丢产品锚：断线→resume 重连→平台重推窗口内消息→既有
+    _handle_c2c 零改动投递→被动回复携带原 msg_id（_last_c2c_msg_id
+    进程内存态在 ws 重连间存活）。"""
+    async def flow():
+        bus = MessageBus()
+        api = FakeApi()
+        ws1 = FakeWs([_hello(s=1),
+                      {"op": 0, "t": "READY", "d": {"session_id": "S1"}},
+                      ConnectionClosed(None, None)])
+        ws2 = FakeWs([_hello(s=2),
+                      {"op": 0, "t": "RESUMED", "d": {}},
+                      _c2c_dispatch(msg_id="MISSED1", content="断线时说的话")])
+        scripted = iter([ws1, ws2])
+
+        async def connect(url):
+            try:
+                w = next(scripted)
+            except StopIteration:
+                raise ConnectionError("脚本连接已耗尽")
+            w.url = url
+            return w
+
+        channel = _channel(api, bus=bus, reconnect_backoff_s=0.01,
+                           connect=connect)
+        task = asyncio.create_task(channel.run())
+        resumed = await _wait(lambda: bool(ws2.sent))  # ws2 首帧 op6 已发
+        got_inbound = await _wait(lambda: bus.inbound_size == 1)
+        msg = await asyncio.wait_for(bus.consume_inbound(), timeout=1)
+        await channel._on_response(OutboundMessage(channel=CHANNEL, text="补上了"))
+        replied = await _wait(lambda: bool(api.sent))
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        return resumed, got_inbound, msg, replied, api.sent
+
+    resumed, got_inbound, msg, replied, sent = asyncio.run(flow())
+    assert resumed is True
+    assert got_inbound is True
+    assert msg.content == "断线时说的话"
+    assert replied is True
+    assert sent[0]["msg_id"] == "MISSED1"  # 重推消息带原 msg_id 被动回复
+    assert sent[0]["content"] == "补上了"
+
+
+def test_op9_clears_session_and_falls_back_to_identify():
+    """op9 Invalid Session：清会话 + ConnectionError → 外层重连下一轮
+    首帧为 op2 IDENTIFY（回退即现状，自愈有界无死循环）。"""
+    async def flow():
+        ws1 = FakeWs([_hello(s=1),
+                      {"op": 0, "t": "READY", "d": {"session_id": "S1"}},
+                      {"op": 9, "d": False}])
+        ws2 = FakeWs([_hello()])   # 重连握手：无会话 → op2 回退
+        scripted = iter([ws1, ws2])
+
+        async def connect(url):
+            try:
+                w = next(scripted)
+            except StopIteration:
+                raise ConnectionError("脚本连接已耗尽")
+            w.url = url
+            return w
+
+        channel = _channel(api=FakeApi(), reconnect_backoff_s=0.01,
+                           connect=connect)
+        task = asyncio.create_task(channel.run())
+        ok = await _wait(lambda: ws2.url is not None and bool(ws2.sent))
+        first = json.loads(ws2.sent[0]) if ok else None
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        return first, channel._session_id
+
+    first, session_id = asyncio.run(flow())
+    assert first is not None and first["op"] == 2   # 回退全新识别
+    assert session_id is None                        # 会话已清
+
+
+def test_first_connect_without_ready_always_identifies():
+    """首连（无 READY，会话凭据不存在）恒为 op2 IDENTIFY——resume 不
+    误触发（旧路径零回归；既有 test_op7_reconnects 等零改动全绿为硬
+    证据）。"""
+    async def flow():
+        ws1 = FakeWs([_hello(s=1), ConnectionClosed(None, None)])
+        ws2 = FakeWs([_hello()])   # 首连无 READY：第二次连接仍 op2
+        scripted = iter([ws1, ws2])
+
+        async def connect(url):
+            try:
+                w = next(scripted)
+            except StopIteration:
+                raise ConnectionError("脚本连接已耗尽")
+            w.url = url
+            return w
+
+        channel = _channel(api=FakeApi(), reconnect_backoff_s=0.01,
+                           connect=connect)
+        task = asyncio.create_task(channel.run())
+        ok = await _wait(lambda: ws2.url is not None and bool(ws2.sent))
+        first = json.loads(ws2.sent[0]) if ok else None
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        return first, channel._session_id
+
+    first, session_id = asyncio.run(flow())
+    assert first is not None and first["op"] == 2
+    assert session_id is None
