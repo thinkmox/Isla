@@ -310,6 +310,53 @@ def test_on_response_sets_event_even_when_send_raises():
     assert asyncio.run(flow()) is True
 
 
+# ── 出站纯文本（night30-markdown-plain）──────────────────────────
+
+def test_outbound_markdown_converted_to_plain_by_default():
+    """默认 plain_text=True：markdown 回复在发送前转纯文本。"""
+    async def flow():
+        api = FakeApi()
+        channel = _channel(api)
+        channel._reply_chat_id = "c2c:OPENID1"
+        await channel._on_response(OutboundMessage(
+            channel=CHANNEL,
+            text="**你好**\n```python\nprint(1)\n```",
+        ))
+        return api.sent
+
+    sent = asyncio.run(flow())
+    assert sent[0]["content"] == "你好\nprint(1)"
+
+
+def test_outbound_plain_text_false_keeps_markdown_raw():
+    """plain_text=False：markdown 原文直发（E8 旧行为）。"""
+    async def flow():
+        api = FakeApi()
+        channel = _channel(api, plain_text=False)
+        channel._reply_chat_id = "c2c:OPENID1"
+        await channel._on_response(OutboundMessage(
+            channel=CHANNEL, text="**原样**",
+        ))
+        return api.sent
+
+    sent = asyncio.run(flow())
+    assert sent[0]["content"] == "**原样**"
+
+
+def test_outbound_push_target_also_converted():
+    """chat_id 定向推送同走转换（_send_plain 直发路径）。"""
+    async def flow():
+        api = FakeApi()
+        channel = _channel(api)
+        await channel._on_response(OutboundMessage(
+            channel=CHANNEL, text="**推送**", chat_id="c2c:OPENID1",
+        ))
+        return api.sent
+
+    sent = asyncio.run(flow())
+    assert sent[0]["content"] == "推送"
+
+
 # ── 订阅 ─────────────────────────────────────────────────────────
 
 def test_constructor_subscribes_outbound():

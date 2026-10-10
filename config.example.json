@@ -51,6 +51,7 @@
   "qqbot_allow_from": [],
   "qqbot_stream_preview": false,
   "qqbot_delivery": false,
+  "qqbot_plain_text": true,
 
   "enable_shell_tool": false,
   "enable_push_tool": false,

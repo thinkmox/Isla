@@ -212,6 +212,22 @@ def test_preview_final_failure_deletes_preview_and_falls_back():
     assert api.sent[0]["content"] == reply
 
 
+# ── 出站纯文本（night30-markdown-plain）──────────────────────────
+
+def test_preview_frames_markdown_converted(monkeypatch):
+    """preview 逐帧与终帧都发转换后的纯文本（replace 全文替换逐帧
+    自愈）；普通回退路径同。"""
+    monkeypatch.setattr(qqbot_module, "_LIVE_STREAM_MIN_INTERVAL_S", 0.0)
+    chunks = ["**A**" * 40, "**B**" * 40]
+    api = FakeApi()
+    _run_turn(FakeStreamingProvider(chunks), api, stream_preview=True,
+              shrink_interval=True)
+    assert len(api.streams) >= 2
+    assert api.streams[0]["content"] == "A" * 40       # 首帧已转换
+    assert api.streams[-1]["is_final"] is True
+    assert api.streams[-1]["content"] == "A" * 40 + "B" * 40  # 终帧全文
+
+
 # ── 零回归 ────────────────────────────────────────────────────────
 
 def test_stream_preview_false_zero_regression():

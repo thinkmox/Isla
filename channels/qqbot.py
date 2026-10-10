@@ -26,6 +26,7 @@ from agent.outbound import OutboundMessage
 from bus.events import InboundMessage
 from bus.queue import MessageBus
 from channels.qqbot_api import QQBotApi, QQBotApiError
+from channels.qqbot_utils import markdown_to_plain
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +77,7 @@ class QQBotChannel:
         stream_preview: bool = False,
         interrupt=None,
         inbox=None,
+        plain_text: bool = True,
     ) -> None:
         self.bus = bus
         self.api = api
@@ -90,6 +92,10 @@ class QQBotChannel:
         self._reconnect_backoff_s = reconnect_backoff_s
         self._connect = connect
         self._stream_preview = stream_preview
+        # 出站纯文本（night30-markdown-plain）：默认开——LLM 回复的
+        # Markdown 在官方真机渲染不稳（** 原样漏出），发送前受控转纯
+        # 文本；关 = markdown 原文直发（E8 旧行为）
+        self._plain_text = plain_text
         self._interrupt = interrupt  # InterruptController | None（opt9-stop）
         # durable 出站账本（opt9-im-delivery）：None = 现状直发零回归
         self._inbox = inbox
@@ -290,7 +296,17 @@ class QQBotChannel:
             return
         state.next_at = now + _LIVE_STREAM_MIN_INTERVAL_S
         state.last_len = len(state.buffer)
-        await self._send_live_frame(state, state.buffer, is_final=False)
+        # 每帧发整段 buffer 的转换结果（input_mode=replace 全文替换，
+        # 逐帧自愈——半截标记在终帧收敛）
+        await self._send_live_frame(state, self._out_text(state.buffer),
+                                    is_final=False)
+
+    def _out_text(self, text: str) -> str:
+        """出站文本规整（night30-markdown-plain）：plain_text 开时受控
+        Markdown → 纯文本；关 = 原样直发（旧行为）。"""
+        if not self._plain_text:
+            return text
+        return markdown_to_plain(text)
 
     async def _send_plain(self, msg: OutboundMessage,
                           target: str | None = None) -> None:
@@ -300,7 +316,7 @@ class QQBotChannel:
         if target.startswith("c2c:"):
             target = target[len("c2c:"):]
         await self.api.send_c2c_message(
-            target, msg.text, self._next_msg_seq(),
+            target, self._out_text(msg.text), self._next_msg_seq(),
             msg_id=self._last_c2c_msg_id.get(target),
         )
 
@@ -315,7 +331,9 @@ class QQBotChannel:
             and not state.disabled
         ):
             state.completed = True
-            if await self._send_live_frame(state, msg.text, is_final=True):
+            if await self._send_live_frame(
+                state, self._out_text(msg.text), is_final=True,
+            ):
                 return
             # 终帧失败：撤回已发的预览（尽力而为），回退普通发送一次
             if state.stream_msg_id:
@@ -414,7 +432,7 @@ class QQBotChannel:
             if target.startswith("c2c:"):
                 target = target[len("c2c:"):]
             await self.api.send_c2c_message(
-                target, text, self._next_msg_seq(),
+                target, self._out_text(text), self._next_msg_seq(),
                 msg_id=self._last_c2c_msg_id.get(target),
             )
 

@@ -1,0 +1,157 @@
+"""night30-markdown-plain：QQBot 出站纯文本转换离线测试。
+
+markdown_to_plain 纯函数断言：无 Markdown 构造逐字符恒等（渠道既有
+逐字符断言依赖此性质）、强调/围栏/结构/链接/表格各构造剥除、游离
+标记清除、正文语义（算式/标识符/话题标签）零误伤。
+"""
+from __future__ import annotations
+
+from channels.qqbot_utils import markdown_to_plain
+
+
+# ── 恒等：无 Markdown 构造的文本逐字符不变 ──────────────────────
+
+def test_plain_text_is_identity():
+    for text in (
+        "你好",
+        "第一行\n第二行\n第三行",
+        "3 * 4 = 12",
+        "a * b * c",
+        "2*3*4",
+        "shell_safety_dir 与 _private 单下划线不动",
+        "#话题标签 不是标题",
+        "https://example.com/a?b=1&c=2",
+        "邮件 xx-yyyy@qq.com",
+    ):
+        assert markdown_to_plain(text) == text
+
+
+def test_empty_string():
+    assert markdown_to_plain("") == ""
+
+
+# ── 强调剥除 ─────────────────────────────────────────────────────
+
+def test_bold_pairs_stripped():
+    assert markdown_to_plain("**你好**") == "你好"
+    assert markdown_to_plain("这是**重点**内容") == "这是重点内容"
+    assert markdown_to_plain("**a** 和 **b**") == "a 和 b"
+
+
+def test_unmatched_bold_markers_stripped():
+    # 显示抱怨主因：不配对 ** 原样漏出 → 一并剥除
+    assert markdown_to_plain("**没配对") == "没配对"
+    assert markdown_to_plain("没配对**") == "没配对"
+    assert markdown_to_plain("**跨行\n粗体**") == "跨行\n粗体"
+
+
+def test_italic_pairs_stripped_but_math_preserved():
+    assert markdown_to_plain("*斜体*") == "斜体"
+    assert markdown_to_plain("普通 *斜体* 尾") == "普通 斜体 尾"
+    # 算式零误伤：星号两侧带空格 / 词中紧贴都不算斜体
+    assert markdown_to_plain("3 * 4 * 5") == "3 * 4 * 5"
+    assert markdown_to_plain("a*b*c") == "a*b*c"
+
+
+def test_underline_and_strikethrough_stripped():
+    assert markdown_to_plain("__下划线__") == "下划线"
+    assert markdown_to_plain("~~删除~~") == "删除"
+    assert markdown_to_plain("~~没配对") == "没配对"
+
+
+def test_inline_code_backticks_stripped_content_verbatim():
+    assert markdown_to_plain("用 `pip install` 装包") == "用 pip install 装包"
+    # 行内码内容原样：内部不做强调剥除
+    assert markdown_to_plain("`a*b*`") == "a*b*"
+    # 游离反引号剥除
+    assert markdown_to_plain("游离`反引号") == "游离反引号"
+
+
+# ── 围栏代码块 ───────────────────────────────────────────────────
+
+def test_fenced_code_block_drops_fence_and_language_line():
+    text = "看这个：\n```python\nprint(1)\n```\n完了"
+    assert markdown_to_plain(text) == "看这个：\nprint(1)\n完了"
+
+
+def test_fenced_code_block_without_language_line():
+    text = "```\nverbatim **text**\n```"
+    assert markdown_to_plain(text) == "verbatim **text**"
+
+
+def test_unclosed_fence_treated_as_code_to_end():
+    text = "前言：\n```python\nx = '**原样**'"
+    assert markdown_to_plain(text) == "前言：\nx = '**原样**'"
+
+
+def test_code_block_content_not_emphasis_processed():
+    text = "```python\nif a ** b:\n    s = '**x**'\n```"
+    assert markdown_to_plain(text) == "if a ** b:\n    s = '**x**'"
+
+
+# ── 行级结构 ─────────────────────────────────────────────────────
+
+def test_headings_stripped_requires_space():
+    assert markdown_to_plain("# 标题一") == "标题一"
+    assert markdown_to_plain("### 三级 标题") == "三级 标题"
+    assert markdown_to_plain("## 带粗体 **重点**") == "带粗体 重点"
+    assert markdown_to_plain("#话题 不受影响") == "#话题 不受影响"
+
+
+def test_blockquote_stripped():
+    assert markdown_to_plain("> 引用一句") == "引用一句"
+    assert markdown_to_plain(">> 嵌套引用") == "嵌套引用"
+
+
+def test_bullets_become_dot():
+    assert markdown_to_plain("- 事项一\n- 事项二") == "• 事项一\n• 事项二"
+    assert markdown_to_plain("* 星号列表") == "• 星号列表"
+    assert markdown_to_plain("  - 子项") == "  • 子项"
+
+
+def test_horizontal_rule_becomes_divider():
+    assert markdown_to_plain("上\n\n---\n\n下") == "上\n\n——————\n\n下"
+    assert markdown_to_plain("***") == "——————"
+
+
+def test_table_separator_dropped_and_pipes_spaced():
+    text = "| a | b |\n|---|---|\n| 1 | 2 |"
+    assert markdown_to_plain(text) == "a  b\n\n1  2"
+
+
+# ── 链接与图片 ───────────────────────────────────────────────────
+
+def test_link_becomes_text_with_url():
+    assert markdown_to_plain("[文档](https://x.com/a)") == "文档（https://x.com/a）"
+    assert markdown_to_plain("[https://x.com](https://x.com)") == "https://x.com"
+    assert markdown_to_plain("[裸文本]()") == "裸文本"
+
+
+def test_image_becomes_alt_with_url():
+    assert markdown_to_plain("![截图](https://x.com/a.png)") == "截图（https://x.com/a.png）"
+    assert markdown_to_plain("![](https://x.com/a.png)") == "https://x.com/a.png"
+
+
+# ── 综合真实回复 ─────────────────────────────────────────────────
+
+def test_full_llm_reply_shape():
+    text = (
+        "**晨间分享**\n\n"
+        "今天聊到 **强化学习的奖励错设** 问题：\n\n"
+        "- 核心是 *代理目标* 偏移\n"
+        "- 参考 [这篇](https://example.com/rm)\n\n"
+        "```python\nreward = '**clean**'\n```\n"
+        "小结：~~别慌~~ 别急。"
+    )
+    assert markdown_to_plain(text) == (
+        "晨间分享\n\n"
+        "今天聊到 强化学习的奖励错设 问题：\n\n"
+        "• 核心是 代理目标 偏移\n"
+        "• 参考 这篇（https://example.com/rm）\n\n"
+        "reward = '**clean**'\n"
+        "小结：别慌 别急。"
+    )
+
+
+def test_crlf_normalized():
+    assert markdown_to_plain("**a**\r\n**b**") == "a\nb"

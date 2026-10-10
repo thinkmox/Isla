@@ -709,6 +709,7 @@ def _build_qqbot(config_path: str = "config.json") -> tuple[AgentLoop, MessageBu
         stream_preview=config.qqbot_stream_preview,
         interrupt=agent_loop.interrupt,
         inbox=inbox,
+        plain_text=config.qqbot_plain_text,
     )
     return agent_loop, bus, channel
 

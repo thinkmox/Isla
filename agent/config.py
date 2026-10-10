@@ -162,6 +162,11 @@ class Config:
     qqbot_stream_preview: bool = False
     # durable 出站账本（opt9-im-delivery）：默认关——data/inbox-qqbot.db
     qqbot_delivery: bool = False
+    # 出站纯文本（night30-markdown-plain）：默认开——LLM 回复的标准
+    # Markdown 在官方 QQBot 真机渲染不稳（** 原样漏出、部分客户端不
+    # 渲染），发送前受控转纯文本（channels/qqbot_utils.py）；关 =
+    # markdown 原文直发（E8 旧行为）
+    qqbot_plain_text: bool = True
     # 思考两键（night15-cot）：默认关——零回归。thinking_enabled 为请求
     # 侧开关（True 时 provider 请求附加 enable_thinking=True 透传，qwen3
     # 类需要、deepseek-reasoner 恒思考无需）；show_thinking 为出站展示
@@ -359,6 +364,7 @@ class Config:
             qqbot_allow_from=list(data.get("qqbot_allow_from", [])),
             qqbot_stream_preview=data.get("qqbot_stream_preview", False),
             qqbot_delivery=data.get("qqbot_delivery", False),
+            qqbot_plain_text=data.get("qqbot_plain_text", True),
             thinking_enabled=data.get("thinking_enabled", False),
             show_thinking=data.get("show_thinking", False),
             vision_enabled=data.get("vision_enabled", False),
@@ -413,7 +419,8 @@ _BOOL_KEYS = (
     "enable_shell_tool", "enable_push_tool", "web_stream_delta",
     "delivery_sharded", "telegram_live_edit", "telegram_markdown",
     "telegram_delivery", "qq_images", "qq_delivery",
-    "qqbot_stream_preview", "qqbot_delivery", "wake_enabled",
+    "qqbot_stream_preview", "qqbot_delivery", "qqbot_plain_text",
+    "wake_enabled",
     "thinking_enabled", "show_thinking", "vision_enabled",
     "shell_safety_enabled", "shell_restore_enabled", "commands_enabled",
     "subagent_enabled", "context_pressure_enabled", "meme_enabled",
