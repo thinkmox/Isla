@@ -521,10 +521,20 @@ class QQBotChannel:
         """外层连接循环：网络类异常退避后重连继续（不退出）；重连即重走
         get_gateway（token 与网关地址都刷新，天然处理 op7/断线/网关过期）。
         CancelledError 直接上抛不吞。启动前先做一次重启续投。"""
+        import httpx  # 分支内 import：非网络路径不加载（同 websockets 惯例）
         import websockets.exceptions  # 分支内 import：网络层异常归入重连容错
 
         await self.replay_pending()
-        net_errors = self._NET_ERRORS + (websockets.exceptions.WebSocketException,)
+        # night31-net-tolerance 止血：httpx.HTTPError 覆盖 ConnectError/
+        # ConnectTimeout/ReadTimeout/RemoteProtocolError 全家（httpcore
+        # 异常经 httpx map_exceptions 必包装为 httpx 异常，不单列）——
+        # 生产 journal 7 天 2 次 get_access_token 的 ConnectTimeout 逃逸
+        # _NET_ERRORS 穿透 run() 顶层进程死（httpx 异常挂 Exception 不挂
+        # OSError）。语义零变化：warning + 退避重连。
+        net_errors = self._NET_ERRORS + (
+            websockets.exceptions.WebSocketException,
+            httpx.HTTPError,
+        )
         while True:
             try:
                 token = await self.api.get_access_token()
