@@ -291,6 +291,12 @@ class Config:
     # （拒绝=不发送不重写，生成异常回退旧模板）；默认关=既有模板路
     # 径逐位同旧（SHARE_TEMPLATE 降级为关态路径/开态回退）。
     natural_expression_enabled: bool = False
+    # 状态衰减窗口（PLAN-subjectivity-audit-fix P1）：self_state_
+    # stale_hours 为 active/simmering 久置转 fading 的窗口（小时）；
+    # self_state_drop_hours 为 fading 久置转 dropped 的窗口（小时）。
+    # 均须正整数；wake tick 每周期恰一次 fade_expired 消费。
+    self_state_stale_hours: int = 72
+    self_state_drop_hours: int = 168
 
     @classmethod
     def load(cls, path: str | Path = "config.json") -> Config:
@@ -414,6 +420,8 @@ class Config:
             self_state_enabled=data.get("self_state_enabled", False),
             natural_expression_enabled=data.get(
                 "natural_expression_enabled", False),
+            self_state_stale_hours=data.get("self_state_stale_hours", 72),
+            self_state_drop_hours=data.get("self_state_drop_hours", 168),
         )
 
 
@@ -459,6 +467,7 @@ _INT_KEYS = (
     "exploration_min_evidence", "wake_residence_hours",
     "exploration_search_min_interval_minutes", "concern_half_life_hours",
     "reaction_ttl_hours", "push_reply_window_hours",
+    "self_state_stale_hours", "self_state_drop_hours",
 )
 _LIST_KEYS = (
     "telegram_allow_from", "telegram_allow_groups", "qq_allow_from",

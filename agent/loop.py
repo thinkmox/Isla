@@ -7,6 +7,7 @@ import time
 from typing import TYPE_CHECKING
 
 from agent.commands import match_command
+from agent.expression_delivery import STATUS_GENERATION_FAILED
 from bus.events import InboundMessage
 from bus.queue import MessageBus
 from agent.interrupt import INTERRUPT_MARK
@@ -70,6 +71,33 @@ _MAX_TRACKED_SESSIONS = 128
 def _nonempty_content(content) -> bool:
     """「非空白字符串」判定：空回复重试与归一化共用。"""
     return isinstance(content, str) and bool(content.strip())
+
+
+# 表达生成失败的占位回复文本（PLAN-subjectivity-audit-fix P1）：出现
+# 这些正文说明 provider 没有产出真实表达——回合不得携带 expression
+# metadata 出站（不产生 delivered 回执，不结算表达）
+_FAILED_GENERATION_TEXTS = ("", "（无响应）", "（已达到最大迭代次数）")
+
+# programmatic 回合透传出站的表达溯源键（P1 要求四键：state_id/
+# expression_id/intent_id/source_kind）
+_EXPRESSION_META_KEYS = ("expression_id", "state_id", "intent_id",
+                         "source_kind")
+
+
+def _expression_passthrough(metadata: dict | None) -> dict:
+    """从 programmatic 入站 metadata 提取表达溯源键（缺省/空值不透传）。"""
+    src = metadata or {}
+    return {k: src[k] for k in _EXPRESSION_META_KEYS
+            if src.get(k) not in (None, "")}
+
+
+def _is_failed_generation(reply: str) -> bool:
+    """表达生成失败判定（P1：provider 异常、空回复、中断截断、迭代
+    耗尽——这些正文不是真实表达，不得进入投递结算）。"""
+    text = str(reply or "").strip()
+    if text in _FAILED_GENERATION_TEXTS:
+        return True
+    return text.endswith(INTERRUPT_MARK)
 
 
 def _sanitize_history(history: list[dict]) -> None:
@@ -343,8 +371,21 @@ class AgentLoop:
 
         on_delta 非 None 时直传（web 直推，不经 bus）；为 None 且
         provider 具备流式能力时经 bus delta 通道分发。
+        P1 投递语义：provider 异常（本方法上抛）= generation_failed——
+        回执先落（账本留痕，表达不结算）再上抛。
         """
-        return await self._process(msg, on_delta=on_delta)
+        try:
+            return await self._process(msg, on_delta=on_delta)
+        except Exception:
+            expr_id = (getattr(msg, "metadata", None) or {}).get(
+                "expression_id")
+            if expr_id:
+                try:
+                    await self.bus.emit_delivery_receipt(
+                        expr_id, STATUS_GENERATION_FAILED)
+                except Exception as e:
+                    logger.warning("投递回执（generation_failed）广播失败: %s", e)
+            raise
 
     # ── 私有方法 ──────────────────────────────────────────────────
 
@@ -440,6 +481,20 @@ class AgentLoop:
             history, ctx=ctx, on_delta=on_delta, session_key=msg.session_key,
             programmatic=programmatic, on_thinking=think_sink,
         )
+        # P1 投递语义：programmatic 回合携带表达溯源键时透传出站（渠道
+        # 分发按它产生统一回执）；provider 空回复/占位/中断截断/迭代耗
+        # 尽=生成失败——回执 generation_failed（表达不结算、无推送计
+        # 数），且出站不携带溯源键（不产生 delivered 回执）
+        expr_meta: dict = {}
+        if programmatic:
+            expr_meta = _expression_passthrough(msg.metadata)
+            if expr_meta.get("expression_id") and _is_failed_generation(reply):
+                try:
+                    await self.bus.emit_delivery_receipt(
+                        expr_meta["expression_id"], STATUS_GENERATION_FAILED)
+                except Exception as e:
+                    logger.warning("投递回执（generation_failed）广播失败: %s", e)
+                expr_meta = {}
         # meme 装饰点（night25-meme-kernel）：回复产出后、_log_event 前
         # ——剥标记后净文本进落库/记忆 commit/consolidation/回放全下
         # 游；media 附 OutboundMessage 出站（不入库，同 night15 入站先
@@ -476,6 +531,7 @@ class AgentLoop:
             delivery_status="delivered",
             chat_id=msg.chat_id if programmatic else None,
             media=outbound_media,
+            metadata=expr_meta or None,
         )
 
     # ── 命令面（night25-commands）─────────────────────────────────

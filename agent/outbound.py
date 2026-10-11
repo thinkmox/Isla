@@ -25,3 +25,8 @@ class OutboundMessage:
     # None = 无媒体（默认，逐位零回归）；media 不入库（SessionStore 落
     # 库不变，同 night15 入站先例），只随 final 投递路径出站
     media: list[str] | None = None
+    # 表达溯源 metadata（PLAN-subjectivity-audit-fix P1）：programmatic
+    # 回合从 InboundMessage 透传的四键（expression_id/state_id/intent_id/
+    # source_kind）——渠道分发按它产生统一 delivered 回执；None = 无溯
+    # 源（普通回合逐位零回归；生成失败的回合不携带，不产生投递回执）
+    metadata: dict | None = None

@@ -170,7 +170,8 @@ class TestWakeAdmissionAndExpression:
     def test_reaction_admits_state_and_natural_share_marks_expressed(
             self, tmp_path):
         """①无记忆关联（memory_link=none）照常生成消息并发布；admission
-        建状态 relation=none；发送成功才 mark_expressed。"""
+        建状态 relation=none；P1 投递语义：入队后状态不是 expressed
+        （必须覆盖⑦），delivered 回执才 mark_expressed + 治理记账。"""
         provider = FakeProvider(reaction_blocks=[REACTION_NONE_LINK],
                                 drafts=[NATURAL_CLEAN])
         plugin, affect, states = _wake(tmp_path, provider=provider)
@@ -179,13 +180,27 @@ class TestWakeAdmissionAndExpression:
         assert msg.content == NATURAL_CLEAN
         assert msg.metadata["expression_path"] == "natural"
         assert msg.metadata["used_memory_ids"] == []
+        assert msg.metadata["expression_id"].startswith("wake:mail_")
+        assert msg.metadata["source_kind"] == "wake"
         assert len(states.list_states()) == 1
         state = states.list_states()[0]
         assert state["origin"] == "feed"
         assert state["relation_strength"] == "none"
         assert state["related_memory_ids"] == []
+        # 必须⑦：入队后状态不是 expressed（queued 生命周期）
+        assert state["status"] == "simmering"
+        assert state["last_expressed_at"] is None
+        ledger_row = plugin.ledger.get(msg.metadata["expression_id"])
+        assert ledger_row["status"] == "queued"
+        assert ledger_row["state_id"] == state["state_id"]
+        # 必须⑩：delivered 回执后才结算（expressed + 治理计数）
+        asyncio.run(plugin._on_delivery_receipt(
+            msg.metadata["expression_id"], "delivered"))
+        state = states.list_states()[0]
         assert state["status"] == "expressed"
         assert state["last_expressed_at"] is not None
+        assert plugin.governance.last_push_at == BASE
+        assert [p for p in affect.list_pushes(source="wake")]
 
     def test_not_noticed_creates_no_state(self, tmp_path):
         """必须覆盖⑤：noticed=no 不创建 self_state（反应照记可审计）。"""
@@ -271,7 +286,8 @@ class TestWakeAdmissionAndExpression:
 
     def test_response_recording_reactivates_expressed(self, tmp_path):
         """表达后用户真实回应 → expressed→active（state reinforcement
-        接线经 tick 回应记录钩子；daily_cap=1 隔离第二拍不再分享）。"""
+        接线经 tick 回应记录钩子；daily_cap=1 隔离第二拍不再分享）。
+        P1：先经 delivered 回执结算为 expressed，回应钩子才有判定对象。"""
         provider = FakeProvider(reaction_blocks=[REACTION_NONE_LINK],
                                 drafts=[NATURAL_CLEAN])
         plugin, _affect, states = _wake(
@@ -280,12 +296,74 @@ class TestWakeAdmissionAndExpression:
                 {"ts": BASE + 5 * 60, "text": "有点意思"}],
             daily_cap=1)
         assert asyncio.run(plugin.tick(BASE)) == 1
+        assert states.list_states()[0]["status"] == "simmering"  # 入队未投递
+        asyncio.run(plugin._on_delivery_receipt(
+            plugin._ctx.bus.inbound[0].metadata["expression_id"],
+            "delivered"))
         assert states.list_states()[0]["status"] == "expressed"
-        # 下一拍：回应记录钩子消费（日上限 1 已满 → 拍内只做回应判定）
+        # 下一拍：回应记录钩子消费（日上限 1 已结算 → 拍内只做回应判定）
         assert asyncio.run(plugin.tick(BASE + 10 * 60)) == 0
         state = states.list_states()[0]
         assert state["status"] == "active"
         assert state["metadata"]["response_recorded_at"]
+
+
+# ── P0：候选注意源不再硬闸（audit 修复契约） ─────────────────────
+
+class TestNoConcernHardGate:
+    def test_reaction_runs_without_concern_hit(self, tmp_path):
+        """必须①：新模式无 ConcernStack 命中仍进入 reaction——反应回
+        合照常发生（noticed=yes 建状态），与候选命中与否无关。"""
+        provider = FakeProvider(reaction_blocks=[REACTION_NONE_LINK],
+                                drafts=[NATURAL_CLEAN])
+        plugin, _affect, states = _wake(tmp_path, provider=provider)
+        plugin._concern_readend = lambda: ConcernStack(
+            interests_readend=lambda: ["量子计算"],  # 与条目无交集
+            half_life_hours=72.0)
+        assert asyncio.run(plugin.tick(BASE)) == 1
+        reaction_calls = [c for c in provider.calls
+                          if "entry_reaction" in (c["prompt"] or "")]
+        assert reaction_calls, "无候选命中仍进入反应回合"
+        # 无候选命中：注入面无候选行（不硬造上下文），反应照常进行
+        assert "此刻心里可能相关的一个念头" not in reaction_calls[0]["prompt"]
+        assert len(states.list_states()) == 1  # noticed=yes 照建状态
+        msg = plugin._ctx.bus.inbound[0]
+        assert msg.metadata["concern_ref"] == ""  # 零硬造关联
+        asyncio.run(plugin._on_delivery_receipt(
+            msg.metadata["expression_id"], "delivered"))
+        assert states.list_states()[0]["status"] == "expressed"
+
+    def test_memory_callback_without_ids_rejected(self, tmp_path):
+        """必须⑥（wake 面）：memory_callback 无真实记忆 ID → 机械拒绝
+        （沉默不发送，状态保留后台）。"""
+        callback_no_ids = REACTION_WEAK_LINK.replace(
+            "memory_link: weak", "memory_link: none").replace(
+            "related_memory_ids: mem_real_1", "related_memory_ids: ")
+        provider = FakeProvider(reaction_blocks=[callback_no_ids])
+        plugin, _affect, states = _wake(tmp_path, provider=provider)
+        assert asyncio.run(plugin.tick(BASE)) == 0
+        assert plugin._ctx.bus.inbound == []
+        assert len(states.list_states()) == 1  # noticed=yes 状态在
+        natural_calls = [c for c in provider.calls
+                         if c["system"] == NATURAL_EXPRESSION_SYSTEM]
+        assert natural_calls == []  # 生成回合未发生（先行机械拒绝）
+
+    def test_motive_none_silence_records_revisit_shadow(self, tmp_path):
+        """P2 重访 shadow：沉默周期里 active/simmering 高能量念头进
+        候选、只记录 shadow decision（零发送零新状态）。"""
+        provider = FakeProvider(reaction_blocks=[REACTION_NONE_LINK.replace(
+            "expression_motive: self_reaction", "expression_motive: none")])
+        plugin, _affect, states = _wake(tmp_path, provider=provider)
+        assert asyncio.run(plugin.tick(BASE)) == 0
+        assert plugin._ctx.bus.inbound == []
+        rows = [json.loads(line) for line in
+                (tmp_path / "expr.jsonl").read_text(
+                    encoding="utf-8").splitlines()]
+        shadows = [r for r in rows if r.get("type") == "revisit_shadow"]
+        assert len(shadows) == 1
+        assert shadows[0]["state_id"] == states.list_states()[0]["state_id"]
+        assert shadows[0]["would_express"] is True  # 能量达门槛的候选
+        assert len(states.list_states()) == 1  # 重访不创建重复状态
 
 
 # ── 探索侧：memory_callback 校验与复盘 admission ────────────────

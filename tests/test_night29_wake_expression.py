@@ -1,13 +1,15 @@
-"""night29-wake-expression：wake 心事闸 + 主体性模板 + 禁总结体套件。
+"""night29-wake-expression：wake 候选上下文 + 主体性模板 + 禁总结体
+套件（PLAN-subjectivity-audit-fix P0 同步：ConcernStack 降级为候选注
+意源上下文，不再作为发送前硬闸——旧「撞心事才开口」契约删除）。
 
-全离线（FakeProvider+注入时钟）。覆盖：心事闸开/关两态（关态旧模
-板逐位同旧、provider 零调用——既有 wake 测试全绿零改动为硬证据）、
-无心事沉默（finish=no_concern 且零推送且条目留池）、心事命中推送
-（含心事文本/concern_ref 留痕）、模板与 prompt 断言（不含「主动分
-享任务」/含心事文本/禁总结体纪律行/记忆钩子仅当 recall 提供且宁缺
-毋造）、禁总结体确定性重试（命中→重试→仍命中照发留痕/重试即净/
-一次过单调用）、钩子缺省合法、既有语义零回归抽样（池阈值在 v2 开
-态仍先于心事闸）。
+全离线（FakeProvider+注入时钟）。覆盖：候选上下文两态（关态旧模板
+逐位同旧、provider 零调用——既有 wake 测试全绿零改动为硬证据）、无
+候选命中仍照常表达（candidate_not_selected 日志分型，替代旧
+no_concern 一刀切）、候选命中推送（含心事文本/concern_ref 留痕/P1
+四键溯源/回执结算）、模板与 prompt 断言（不含「主动分享任务」/含心
+事文本/禁总结体纪律行/记忆钩子仅当 recall 提供且宁缺毋造）、禁总结
+体确定性重试（命中→重试→仍命中照发留痕/重试即净/一次过单调用）、
+钩子缺省合法、既有语义零回归抽样（池阈值在 v2 开态仍先于表达）。
 """
 from __future__ import annotations
 
@@ -105,9 +107,9 @@ def _wake(tmp_path, *, provider=None, expression_v2_enabled=True,
     return plugin, gov, mail, state
 
 
-# ── 心事闸两态 ───────────────────────────────────────────────────
+# ── 候选注意源上下文（P0：不再作为发送前硬闸） ───────────────────
 
-class TestConcernGate:
+class TestCandidateContext:
     def test_gate_off_old_path_byte_stable(self, tmp_path):
         """关态（默认）：旧任务书模板逐位同旧，provider 零调用——
         既有 wake 测试全绿零改动为硬证据（本文件外零改动）。"""
@@ -121,27 +123,43 @@ class TestConcernGate:
         assert provider.calls == []  # 旧路径无插件内生成
         assert state.last_attempt()["outcome"] == "shared"
 
-    def test_gate_on_no_concern_silent_and_item_stays(self, tmp_path):
+    def test_no_concern_hit_still_expresses(self, tmp_path, caplog):
+        """P0 必须①：新模式无 ConcernStack 命中仍进入 reaction（此处
+        反应阶段未激活=兼容形态直通生成）并正常表达——心事命中不再
+        是必要条件；日志以 candidate_not_selected 显式分型（替代旧
+        no_concern 一刀切）。"""
         plugin, _gov, _mail, state = _wake(
             tmp_path, concerns=("量子计算",))  # 与条目无交集
-        provider = plugin._ctx.provider
-        assert asyncio.run(plugin.tick(BASE)) == 0
-        assert plugin._ctx.bus.inbound == []  # 零推送
-        att = state.last_attempt()
-        # 槽位=model_skip（wake.db outcome CHECK 白名单无 no_concern，
-        # agent/wake.py 本轮 allow 清单外零触；沉默原因在日志行
-        # no_concern 显式留痕，NOTES night29 登记）
-        assert att["outcome"] == "model_skip"
-        assert provider.calls == []  # 无心事不开生成回合
-        # 条目留池：全部未被 seen，换上命中心事后同一批条目可开口
-        assert all(not state.is_seen(mid)
-                   for mid in plugin._fixture_mail_ids)
-        plugin2, _g, _m, state2 = _wake(tmp_path / "b",
-                                        concerns=("推荐算法",))
-        assert asyncio.run(plugin2.tick(BASE)) == 1
-        assert state2.last_attempt()["outcome"] == "shared"
+        with caplog.at_level(logging.INFO,
+                             logger="agent.plugins.builtin.wake_plugin"):
+            assert asyncio.run(plugin.tick(BASE)) == 1
+        msg = plugin._ctx.bus.inbound[0]
+        assert msg.content == CLEAN_DRAFT  # 照常生成推送
+        assert msg.metadata["concern_ref"] == ""  # 无候选命中零硬造
+        assert state.last_attempt()["outcome"] == "shared"
+        assert any("candidate_not_selected" in r.message
+                   for r in caplog.records)
+        assert not any("no_concern" in r.message for r in caplog.records)
 
-    def test_gate_on_concern_hit_pushes_draft(self, tmp_path):
+    def test_readend_none_still_expresses(self, tmp_path):
+        """P0 必须③：读端未装配（无候选源）仍开口——沉默不再因「无
+        心事」，判断力全归 reaction。"""
+        plugin, _gov, _mail, state = _wake(tmp_path, concerns=None)
+        assert asyncio.run(plugin.tick(BASE)) == 1
+        assert state.last_attempt()["outcome"] == "shared"
+
+    def test_readend_broken_fail_open_expresses(self, tmp_path):
+        """读端异常 fail-open = 按无候选处理，仍进入生成路径。"""
+        def _boom():
+            raise RuntimeError("store closed")
+        plugin, _gov, _mail, state = _wake(tmp_path)
+        plugin._concern_readend = _boom
+        assert asyncio.run(plugin.tick(BASE)) == 1
+        assert state.last_attempt()["outcome"] == "shared"
+
+    def test_concern_hit_pushes_draft(self, tmp_path):
+        """候选命中：上下文照常提供（concern_ref 留痕）；P1 结算延迟
+        ——tick 后治理未记账，delivered 回执后才记账。"""
         plugin, gov, _mail, state = _wake(tmp_path)
         assert asyncio.run(plugin.tick(BASE)) == 1
         msg = plugin._ctx.bus.inbound[0]
@@ -149,31 +167,20 @@ class TestConcernGate:
         assert msg.metadata["programmatic"] is True
         assert msg.metadata["job_id"].startswith("wake:mail_")
         assert msg.metadata["concern_ref"] == "interest_keyword:推荐算法"
+        # P1 四键溯源：programmatic 消息携带 state_id/expression_id/
+        # intent_id（无探索意图留空）/source_kind
+        assert msg.metadata["expression_id"].startswith("wake:mail_")
+        assert msg.metadata["source_kind"] == "wake"
+        assert msg.metadata["state_id"] == ""
+        assert "intent_id" not in msg.metadata
         assert state.last_attempt()["outcome"] == "shared"
-        assert gov.last_push_at == BASE  # 记账面同旧
-
-    def test_gate_readend_none_silent(self, tmp_path):
-        """读端未装配 → 沉默（沉默是默认态，不硬造）。"""
-        plugin, _gov, _mail, state = _wake(tmp_path, concerns=None)
-        assert asyncio.run(plugin.tick(BASE)) == 0
-        assert state.last_attempt()["outcome"] == "model_skip"
-
-    def test_gate_silence_logged_with_no_concern_marker(self, tmp_path,
-                                                        caplog):
-        """沉默原因 no_concern 在日志行显式留痕（可推演锚）。"""
-        plugin, _gov, _mail, _state = _wake(tmp_path, concerns=None)
-        with caplog.at_level(logging.INFO,
-                             logger="agent.plugins.builtin.wake_plugin"):
-            asyncio.run(plugin.tick(BASE))
-        assert any("no_concern" in r.message for r in caplog.records)
-
-    def test_gate_readend_broken_fail_open_silent(self, tmp_path):
-        def _boom():
-            raise RuntimeError("store closed")
-        plugin, _gov, _mail, state = _wake(tmp_path)
-        plugin._concern_readend = _boom
-        assert asyncio.run(plugin.tick(BASE)) == 0
-        assert state.last_attempt()["outcome"] == "model_skip"
+        assert gov.last_push_at is None  # 入队≠投递：尚未记账
+        # delivered 回执 → 治理记账（唯一结算点）
+        asyncio.run(plugin._on_delivery_receipt(
+            msg.metadata["expression_id"], "delivered"))
+        assert gov.last_push_at == BASE
+        row = plugin.ledger.get(msg.metadata["expression_id"])
+        assert row["status"] == "delivered"
 
 
 # ── 模板与生成纪律 ───────────────────────────────────────────────

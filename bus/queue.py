@@ -2,6 +2,11 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 
+from agent.expression_delivery import (
+    STATUS_DELIVERED,
+    STATUS_DELIVERY_FAILED,
+    STATUS_GENERATED,
+)
 from bus.events import DeltaMessage, InboundMessage, OutboundMessage
 
 logger = logging.getLogger(__name__)
@@ -18,6 +23,12 @@ class MessageBus:
         self._inbound: asyncio.Queue[InboundMessage] = asyncio.Queue()
         self._outbound: asyncio.Queue[OutboundMessage] = asyncio.Queue()
         self._subscribers: dict[str, list[Callable[[OutboundMessage], Awaitable[None]]]] = {}
+        # 表达投递回执订阅（PLAN-subjectivity-audit-fix P1）：出站消息
+        # metadata 携带 expression_id 时，分发器按「生成成功 → 渠道真实
+        # 发送成功/失败」产生统一回执，结算归订阅方（wake/exploration
+        # 插件——只有 delivered 才 mark_expressed/治理记账）
+        self._receipt_subscribers: list[
+            Callable[[str, str], Awaitable[None]]] = []
         self._deltas: asyncio.Queue[DeltaMessage] = asyncio.Queue(
             maxsize=self.DELTA_QUEUE_MAXSIZE,
         )
@@ -46,17 +57,53 @@ class MessageBus:
         """订阅某 channel 的出站消息"""
         self._subscribers.setdefault(channel, []).append(callback)
 
+    def subscribe_receipt(
+        self,
+        callback: Callable[[str, str], Awaitable[None]],
+    ) -> None:
+        """订阅表达投递回执（expression_id, status）——结算归订阅方，
+        总线只产生不结算（幂等锚在账本）"""
+        self._receipt_subscribers.append(callback)
+
+    async def emit_delivery_receipt(self, expression_id: str,
+                                    status: str) -> None:
+        """向全部订阅方广播一条投递回执（顺序、fail-open——单个订阅
+        方故障不影响其余结算，也不炸分发循环）"""
+        for cb in list(self._receipt_subscribers):
+            try:
+                await cb(str(expression_id), str(status))
+            except Exception as e:
+                logger.error(f"投递回执处理出错（expression_id="
+                             f"{expression_id} status={status}）: {e}")
+
     async def dispatch_outbound(self) -> None:
         """后台任务：将出站消息分发给对应 channel 的订阅者"""
         self._running = True
         while self._running:
             try:
                 msg = await asyncio.wait_for(self._outbound.get(), timeout=1.0)
-                for cb in self._subscribers.get(msg.channel, []):
+                # P1 投递回执：出站携带 expression_id → 生成成功
+                # （generated）；渠道订阅方存在且全部无异常 → delivered
+                # （真实投递），任一异常 → delivery_failed。无订阅方的
+                # 消息不产生 delivered（未投递不说已投递，留痕停在
+                # generated）
+                expr_id = (getattr(msg, "metadata", None) or {}).get(
+                    "expression_id")
+                if expr_id:
+                    await self.emit_delivery_receipt(expr_id, STATUS_GENERATED)
+                subscribers = self._subscribers.get(msg.channel, [])
+                failed = False
+                for cb in subscribers:
                     try:
                         await cb(msg)
                     except Exception as e:
+                        failed = True
                         logger.error(f"分发消息到 {msg.channel} 出错: {e}")
+                if expr_id and subscribers:
+                    await self.emit_delivery_receipt(
+                        expr_id,
+                        STATUS_DELIVERY_FAILED if failed
+                        else STATUS_DELIVERED)
             except asyncio.TimeoutError:
                 continue
 

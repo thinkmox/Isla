@@ -90,5 +90,7 @@
   "push_reply_window_hours": 24,
   "pace_shadow": true,
   "self_state_enabled": false,
-  "natural_expression_enabled": false
+  "natural_expression_enabled": false,
+  "self_state_stale_hours": 72,
+  "self_state_drop_hours": 168
 }

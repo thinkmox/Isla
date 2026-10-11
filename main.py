@@ -303,6 +303,7 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
         v2_affect_store = None
         v2_pace_readend = None
         v2_self_state_store = None
+        v2_delivery_ledger = None
 
         # night29 装配（NOTES/proactive-assumptions 记载的共享作用域
         # 形态——PLAN-subjectivity-state 恢复并扩展）：AffectStore+
@@ -357,6 +358,16 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
 
             v2_self_state_store = SelfStateStore(
                 WORKSPACE / config.exploration_db_path)
+
+        # P1（PLAN-subjectivity-audit-fix）：表达投递结算账本——v2 或
+        # 自然表达任一开态构造（新模式「入队≠投递」，只有 delivered
+        # 回执才结算）；全关态 None 零装配零回归。wake/exploration 共
+        # 享同一账本实例（同库，source 列区分结算归属）。
+        if v2_expression_enabled or natural_on:
+            from agent.expression_delivery import ExpressionDeliveryLedger
+
+            v2_delivery_ledger = ExpressionDeliveryLedger(
+                WORKSPACE / "data" / "expression_delivery.db")
 
         if config.wake_enabled:
             keywords_provider = None
@@ -474,6 +485,9 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
                     if v2_self_state_store is not None else None),
                 expression_log_path=WORKSPACE / "data"
                 / "self_expression.jsonl",
+                delivery_ledger=v2_delivery_ledger,
+                self_state_stale_hours=config.self_state_stale_hours,
+                self_state_drop_hours=config.self_state_drop_hours,
             ))
 
         # 探索闭环（night28-exploration-plugin）：exploration_enabled
@@ -528,6 +542,7 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
                 natural_expression_enabled=natural_on,
                 expression_log_path=WORKSPACE / "data"
                 / "self_expression.jsonl",
+                delivery_ledger=v2_delivery_ledger,
             ))
 
     # 技能目录（night23-skills-loader）：skills.enabled 显式开启才装配

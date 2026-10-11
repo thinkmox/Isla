@@ -134,13 +134,15 @@ class TestConcernFirstPrinciple:
         assert asyncio.run(plugin.tick(BASE)) == 1
         assert state.last_attempt()["outcome"] == "shared"
 
-    def test_silence_is_default_no_concern(self, tmp_path):
+    def test_no_concern_hit_still_shares(self, tmp_path):
+        """P0（subjectivity-audit-fix）：ConcernStack 不再是发送前硬闸
+        ——旧「撞心事才开口」契约删除；无候选命中仍进入 reaction（兼
+        容形态直通生成）并照常表达，日志 candidate_not_selected 分型。"""
         plugin, _gov, _mail, state = _wake(tmp_path, concerns=("量子计算",))
-        assert asyncio.run(plugin.tick(BASE)) == 0
-        assert plugin._ctx.bus.inbound == []
-        assert state.last_attempt()["outcome"] == "model_skip"
-        assert all(not state.is_seen(mid)
-                   for mid in plugin._fixture_mail_ids)  # 条目留池
+        assert asyncio.run(plugin.tick(BASE)) == 1
+        assert len(plugin._ctx.bus.inbound) == 1
+        assert state.last_attempt()["outcome"] == "shared"
+        assert plugin._ctx.bus.inbound[0].metadata["concern_ref"] == ""
 
     def test_opening_leads_with_concern_first_person(self, tmp_path):
         """表达面机械 proxy：首句第一人称+含心事文本+无任务书措辞。"""
@@ -192,7 +194,11 @@ class TestReactionStage:
         assert "太乐观" in draft_prompt
         msg = plugin._ctx.bus.inbound[0]
         assert msg.metadata["reaction_ref"].startswith("reaction_")
-        assert len(store.list_pushes()) == 1  # 推送落账同回合发生
+        # P1：推送落账延迟到 delivered 回执（入队零落账）
+        assert len(store.list_pushes()) == 0
+        asyncio.run(plugin._on_delivery_receipt(
+            msg.metadata["expression_id"], "delivered"))
+        assert len(store.list_pushes()) == 1
 
     def test_reaction_fail_closed_silence(self, tmp_path):
         provider = V2Provider(reaction_blocks=["没有结构块的胡话"])
@@ -366,7 +372,10 @@ class TestDecisionLogReplayability:
         reaction = store.get_reaction(shared_mid)
         assert reaction is not None
         assert reaction["concern_ref"] == "interest_keyword:推荐算法"
-        # ③ 推送落账
+        # ③ 推送落账（P1：延迟到 delivered 回执）
+        assert store.list_pushes() == []
+        asyncio.run(plugin._on_delivery_receipt(
+            msg.metadata["expression_id"], "delivered"))
         assert [p["source"] for p in store.list_pushes()] == ["wake"]
         # ④ wake attempt 终态
         assert state.last_attempt()["outcome"] == "shared"
@@ -387,20 +396,28 @@ class TestDecisionLogReplayability:
         assert gates["multiplier"] == 1.0
 
     def test_silence_also_replayable(self, tmp_path):
+        """沉默可推演（P0 分型后）：reaction 判没注意到 → outcome=
+        reaction_noticed_no（旧 no_concern 一刀切删除；无候选命中不
+        再沉默，见 TestConcernFirstPrinciple）。"""
         store = AffectStore(tmp_path / "affect.db")
         log = tmp_path / "affect.jsonl"
         pace = AdaptivePace(
             affect_store=store, user_events_readend=lambda s, e: [],
             shadow=True, affect_enabled=True, log_path=log,
             clock=lambda: BASE)
+        not_noticed = GOOD_REACTION.replace(
+            "noticed: yes", "noticed: no").replace(
+            "expression_motive: self_reaction", "expression_motive: none")
+        provider = V2Provider(reaction_blocks=[not_noticed])
         plugin, _gov, _mail, state = _wake(
             tmp_path / "i1", concerns=("量子计算",), affect_store=store,
-            pace_readend=pace)
+            pace_readend=pace, provider=provider)
         assert asyncio.run(plugin.tick(BASE)) == 0
         rows = [json.loads(line) for line in
                 log.read_text(encoding="utf-8").splitlines()]
-        assert rows[-1]["outcome"] == "no_concern"
-        assert rows[-1]["gates"]["concern"] == "miss"  # 沉默可推演
+        assert rows[-1]["outcome"] == "reaction_noticed_no"
+        assert rows[-1]["gates"]["concern"] == "candidate_not_selected"
+        assert rows[-1]["gates"]["reaction"] == "not_noticed"  # 沉默可推演
 
 
 # ── 探索分享（天然心事源，不受闸但受乘数） ────────────────────────

@@ -359,7 +359,10 @@ def test_scenario_f_contract_inspect():
     ]
     # subjectivity-state 轮尾部追加 self_state_store/natural_
     # expression_enabled/user_events_readend/expression_log_path
-    # （默认 None/False/None/None=关态逐位同旧，sanction 同款演进）
+    # （默认 None/False/None/None=关态逐位同旧，sanction 同款演进）；
+    # subjectivity-audit-fix 轮尾部追加 delivery_ledger（默认 None=
+    # 进程内兜底账本）/self_state_stale_hours/self_state_drop_hours
+    # （默认 72/168=计划窗口，计划内变更同步）
     assert wake_params[8:] == ["keywords", "keywords_provider",
                                "serendipity_every", "residence_hours",
                                "expression_v2_enabled", "concern_readend",
@@ -369,7 +372,10 @@ def test_scenario_f_contract_inspect():
                                "self_state_store",
                                "natural_expression_enabled",
                                "user_events_readend",
-                               "expression_log_path"]
+                               "expression_log_path",
+                               "delivery_ledger",
+                               "self_state_stale_hours",
+                               "self_state_drop_hours"]
     assert inspect.signature(
         WakePlugin.__init__).parameters["keywords_provider"].default is None
     assert inspect.signature(

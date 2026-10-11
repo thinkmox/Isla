@@ -25,8 +25,10 @@ from agent.self_state import (
     STATUSES,
     SelfStateStore,
     attribute_state_response,
+    compute_subjectivity_delivery_metrics,
     compute_subjectivity_metrics,
     normalize_content,
+    revisit_shadow_decision,
 )
 from agent.self_state import record_pending_responses
 
@@ -437,6 +439,172 @@ class TestMetrics:
             "forced_relation_rate", "memory_use_rate",
             "none_relation_share_rate", "silent_decision_rate",
             "template_violation_rate", "state_reactivation_rate"}
+        assert all(v == 0.0 for v in metrics.values())
+
+
+# ── 去重优先级（P2：收紧过宽去重） ───────────────────────────────
+
+class TestDedupPriority:
+    def test_same_source_ref_merges_across_content(self, tmp_path):
+        """锚 1：相同 source_ref（同条目/同意图）= 同一念头，内容表述
+        变了也合并。"""
+        store = _store(tmp_path)
+        first = store.create_state(content="这事太荒唐了", origin="feed",
+                                   source_ref="mail_a", now=BASE)
+        again = store.create_state(content="这件事越想越离谱",
+                                   origin="feed", source_ref="mail_a",
+                                   now=BASE + HOUR)
+        assert again["dedup"] is True
+        assert again["state_id"] == first["state_id"]
+
+    def test_generic_stance_different_source_no_merge(self, tmp_path):
+        """必须⑬：不同 source_ref 的泛化 stance 不错误合并——两条不同
+        新闻都让人觉得「这事很荒唐」是两个事件两个状态。"""
+        store = _store(tmp_path)
+        a = store.create_state(content="这事很荒唐", origin="feed",
+                               source_ref="mail_a", now=BASE)
+        b = store.create_state(content="这事真荒唐", origin="feed",
+                               source_ref="mail_b", now=BASE + HOUR)
+        assert a["state_id"] != b["state_id"]
+        assert b["dedup"] is False
+        assert len(store.list_states()) == 2
+
+    def test_same_unresolved_question_merges(self, tmp_path):
+        """锚 3：相同 unresolved_question（同未决问题）跨来源合并。"""
+        store = _store(tmp_path)
+        a = store.create_state(content="事件 A 的说法", origin="feed",
+                               source_ref="mail_a",
+                               unresolved_question="样本量到底多大",
+                               now=BASE)
+        b = store.create_state(content="事件 B 的报道", origin="feed",
+                               source_ref="mail_b",
+                               unresolved_question="样本量到底多大",
+                               now=BASE + HOUR)
+        assert b["dedup"] is True
+        assert b["state_id"] == a["state_id"]
+
+    def test_cross_origin_never_merges(self, tmp_path):
+        """不同 origin 默认不跨源合并（同文同锚也不合）。"""
+        store = _store(tmp_path)
+        feed = store.create_state(content="推荐算法的公平性问题",
+                                  origin="feed", source_ref="mail_a",
+                                  now=BASE)
+        refl = store.create_state(content="推荐算法的公平性问题",
+                                  origin="reflection", now=BASE + HOUR)
+        assert refl["dedup"] is False
+        assert refl["state_id"] != feed["state_id"]
+
+    def test_similarity_fallback_only_when_anchor_free(self, tmp_path):
+        """锚 4 兜底：只有 source_ref 与 unresolved_question 双缺时才
+        允许相似归并，且只匹无锚行；有锚行绝不相似并入。"""
+        store = _store(tmp_path)
+        anchored = store.create_state(content="论文实验结果总对不上理论",
+                                      origin="reflection",
+                                      source_ref="intent_1", now=BASE)
+        loose = store.create_state(
+            content="论文实验的结果为什么总对不上理论预期呢",
+            origin="reflection", now=BASE + HOUR)
+        # 新行不并入有锚行（相似度不跨锚）
+        assert loose["state_id"] != anchored["state_id"]
+        again = store.create_state(
+            content="论文实验的结果为什么总对不上理论预期呢",
+            origin="reflection", now=BASE + 2 * HOUR)
+        # 无锚域内相似归并照常
+        assert again["dedup"] is True
+        assert again["state_id"] == loose["state_id"]
+
+    def test_generic_short_content_needs_exact_match(self, tmp_path):
+        """泛化短句：精确同文恒为同一念头；仅相似（非同文）不归并。"""
+        store = _store(tmp_path)
+        first = store.create_state(content="这事很荒唐", origin="feed",
+                                   now=BASE)
+        exact = store.create_state(content="这事很荒唐", origin="feed",
+                                   now=BASE + HOUR)
+        assert exact["dedup"] is True
+        assert exact["state_id"] == first["state_id"]
+        other = store.create_state(content="这事真荒唐", origin="feed",
+                                   now=BASE + 2 * HOUR)
+        assert other["dedup"] is False
+        assert other["state_id"] != first["state_id"]
+
+
+# ── 主动重访候选（P2 shadow） ────────────────────────────────────
+
+class TestRevisitCandidates:
+    def test_never_expressed_first_then_responded_then_unresponded(
+            self, tmp_path):
+        """优先级分层：从未表达 > 表达获回应 > 表达未回应（未回应降
+        低表达优先级）；同档能量降序。"""
+        store = _store(tmp_path)
+        fresh = store.create_state(content="没说过的念头", origin="feed",
+                                   energy=0.4, now=BASE)
+        store.update_state(fresh["state_id"], status="simmering", now=BASE)
+        responded = store.create_state(content="说过的念头", origin="feed",
+                                       energy=1.5, now=BASE)
+        for s in ("simmering", "active"):
+            store.update_state(responded["state_id"], status=s, now=BASE)
+        store.mark_expressed(responded["state_id"], now=BASE - 48 * HOUR)
+        store.record_response(responded["state_id"], responded=True,
+                              now=BASE - 24 * HOUR)
+        silent = store.create_state(content="没人理的念头", origin="feed",
+                                    energy=1.8, now=BASE)
+        for s in ("simmering", "active"):
+            store.update_state(silent["state_id"], status=s, now=BASE)
+        store.mark_expressed(silent["state_id"], now=BASE - 48 * HOUR)
+        store.record_response(silent["state_id"], responded=False,
+                              now=BASE - 24 * HOUR)
+        listed = store.list_revisit_candidates(now=BASE)
+        assert [s["state_id"] for s in listed[:3]] == [
+            fresh["state_id"], responded["state_id"], silent["state_id"]]
+
+    def test_expression_cooldown_excludes_recent(self, tmp_path):
+        """表达冷却：表达后 N 小时内不进候选。"""
+        store = _store(tmp_path)
+        recent = store.create_state(content="刚说过的", origin="feed",
+                                    energy=2.0, now=BASE)
+        for s in ("simmering", "active"):
+            store.update_state(recent["state_id"], status=s, now=BASE)
+        store.mark_expressed(recent["state_id"], now=BASE - HOUR)
+        fresh = store.create_state(content="没说过的", origin="feed",
+                                   energy=0.1, now=BASE)
+        store.update_state(fresh["state_id"], status="simmering", now=BASE)
+        listed = store.list_revisit_candidates(now=BASE)
+        assert [s["state_id"] for s in listed] == [fresh["state_id"]]
+
+    def test_shadow_decision_pure_function(self):
+        assert revisit_shadow_decision(None)["would_express"] is False
+        assert revisit_shadow_decision({"state_id": "s", "energy": 0.4})[
+            "would_express"] is False
+        ready = revisit_shadow_decision({"state_id": "s", "energy": 0.9})
+        assert ready["would_express"] is True
+        assert ready["state_id"] == "s"
+
+
+# ── 投递指标（P1 新增六率） ──────────────────────────────────────
+
+class TestDeliveryMetrics:
+    def test_six_new_rates(self):
+        metrics = compute_subjectivity_delivery_metrics(
+            reactions_total=4, reactions_without_concern=1,
+            deliveries_queued=8, deliveries_delivered=6,
+            deliveries_failed=1, states_created=10, state_fades=2,
+            state_duplicate_merges=3, expressions=5, template_fallbacks=1)
+        assert metrics["reaction_without_concern_rate"] == \
+            pytest.approx(0.25)
+        assert metrics["queued_to_delivered_rate"] == pytest.approx(0.75)
+        assert metrics["expression_delivery_failure_rate"] == \
+            pytest.approx(0.125)
+        assert metrics["state_fade_rate"] == pytest.approx(0.2)
+        assert metrics["state_duplicate_merge_rate"] == \
+            pytest.approx(0.3)
+        assert metrics["template_fallback_rate"] == pytest.approx(0.2)
+
+    def test_zero_denominators_safe(self):
+        metrics = compute_subjectivity_delivery_metrics()
+        assert set(metrics) == {
+            "reaction_without_concern_rate", "queued_to_delivered_rate",
+            "expression_delivery_failure_rate", "state_fade_rate",
+            "state_duplicate_merge_rate", "template_fallback_rate"}
         assert all(v == 0.0 for v in metrics.values())
 
 

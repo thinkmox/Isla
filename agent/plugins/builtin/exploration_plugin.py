@@ -51,6 +51,13 @@ from agent.exploration import (
     parse_share_decision,
     validate_share_decision,
 )
+from agent.expression_delivery import (
+    STATUS_DELIVERED,
+    STATUS_DELIVERY_FAILED,
+    STATUS_GENERATED,
+    STATUS_GENERATION_FAILED,
+    ExpressionDeliveryLedger,
+)
 from agent.plugins.base import Plugin, PluginContext, TurnHandle
 from agent.plugins.builtin.wake_plugin import (
     EVALUATE_INTERVAL_MINUTES,
@@ -121,6 +128,10 @@ SHARE_TEMPLATE = (
 # programmatic / source_kind / intent_id / exploration_track /
 # share_reason
 SHARE_SOURCE_KIND = "exploration"
+
+# 表达溯源 source_kind（P1 要求 programmatic 消息携带 source_kind；
+# 与 SHARE_SOURCE_KIND 同值——投递账本按它认领结算归属）
+EXPRESS_SOURCE_KIND = SHARE_SOURCE_KIND
 
 # 每轮每意图证据落库上限（条目多于预算时按序截断——证据是复盘原料
 # 不是全集，min_evidence 门槛管下限、本预算管上限）
@@ -196,7 +207,8 @@ class ExplorationPlugin(Plugin):
                  affect_enabled: bool = False,
                  self_state_store=None,
                  natural_expression_enabled: bool = False,
-                 expression_log_path=None) -> None:
+                 expression_log_path=None,
+                 delivery_ledger=None) -> None:
         if share_mode not in ("active", "passive"):
             raise ValueError(
                 f"exploration_share_mode 非法: {share_mode!r}"
@@ -244,6 +256,11 @@ class ExplorationPlugin(Plugin):
         self._self_state_store = self_state_store
         self._natural_expression_enabled = bool(natural_expression_enabled)
         self._expression_log_path = expression_log_path
+        # P1（PLAN-subjectivity-audit-fix）：投递结算账本——自然表达
+        # 开态入队≠投递，只有 delivered 回执才结算（mark_expressed/
+        # 治理记账/推送落账/日计数）；模板兼容路径（natural 关）不写
+        # 账本、维持旧即时结算语义（零回归）。
+        self._delivery_ledger = delivery_ledger
         self._ctx: PluginContext | None = None
         self._task: asyncio.Task | None = None
         self._terminated = False
@@ -252,6 +269,20 @@ class ExplorationPlugin(Plugin):
 
     def initialize(self, ctx: PluginContext) -> None:
         self._ctx = ctx
+        # P1 投递回执订阅（自然表达开态）；bus 无回执面（旧测试垫片）
+        # 时静默跳过——fail-open。
+        if self._natural_expression_enabled:
+            subscribe = getattr(ctx.bus, "subscribe_receipt", None)
+            if callable(subscribe):
+                subscribe(self._on_delivery_receipt)
+
+    @property
+    def ledger(self) -> ExpressionDeliveryLedger:
+        """惰性建投递账本（自然表达开态必有账本；未注入时进程内库兜
+        底，持久账本由 main 装配注入）。"""
+        if self._delivery_ledger is None:
+            self._delivery_ledger = ExpressionDeliveryLedger(":memory:")
+        return self._delivery_ledger
 
     async def start(self, ctx: PluginContext) -> None:
         """常驻宿主（契约 v1.1）：起唤醒循环（幂等）。"""
@@ -851,14 +882,45 @@ class ExplorationPlugin(Plugin):
                 gate_note = "gated: 自然表达质量拒绝（不重写）"
         if push_allowed:
             channel, chat_id = self._share_target()
+            fallback_reason = ""
             if natural_result is not None:
                 content = natural_result["content"]
-            else:
+            elif self._natural_expression_enabled:
+                # 显式 template_fallback：自然表达生成异常时的唯一回
+                # 退路径（PLAN：SHARE_TEMPLATE 只允许作显式回退，须
+                # 记录 fallback_reason——template_fallback_rate 守门）
                 content = SHARE_TEMPLATE.format(
                     topic=intent.get("question") or "之前的话题",
                     initial_belief=finalized.get("initial_belief")
                     or "不太确定",
                     observed=finalized.get("observed") or "一些新的资料")
+                fallback_reason = "natural_generation_error"
+            else:
+                # 兼容模式（natural 关）：旧模板现状路径逐位同旧
+                content = SHARE_TEMPLATE.format(
+                    topic=intent.get("question") or "之前的话题",
+                    initial_belief=finalized.get("initial_belief")
+                    or "不太确定",
+                    observed=finalized.get("observed") or "一些新的资料")
+            expression_id = f"expl:{intent_id}:{int(now)}"
+            state_ref = (natural_result or {}).get("state_id") or state_id
+            if self._natural_expression_enabled:
+                # P1：入队记账（queued）——结算归 delivered 回执（生
+                # 成/投递失败不结算不计数）；模板回退显式留痕
+                self.ledger.prepare(
+                    expression_id, source=EXPRESS_SOURCE_KIND,
+                    state_id=state_ref, intent_id=intent_id, now=now)
+                if fallback_reason:
+                    log_expression(self._expression_log_path, dict(
+                        content=content, state_id=state_ref,
+                        motivation=decision["motivation"],
+                        relation_strength=decision["relation_strength"],
+                        used_memory_ids=[], ts=_iso(now),
+                        source="exploration", intent_id=intent_id,
+                        expression_path="template",
+                        expression_id=expression_id, fallback=True,
+                        fallback_reason=fallback_reason, ok=True,
+                        violations=[]))
             await self._ctx.bus.publish_inbound(InboundMessage(
                 channel=channel, sender="exploration", chat_id=chat_id,
                 content=content,
@@ -868,33 +930,37 @@ class ExplorationPlugin(Plugin):
                     "intent_id": intent_id,
                     "exploration_track": intent.get("track") or "",
                     "share_reason": decision["reason"] or gate_note,
-                    "state_id": (natural_result or {}).get("state_id")
-                    or state_id,
+                    "state_id": state_ref,
                     "motivation": decision["motivation"],
                     "relation_strength": decision["relation_strength"],
                     "used_memory_ids": (natural_result or {}).get(
                         "used_memory_ids") or [],
                     "expression_path": ("natural" if natural_result
                                         is not None else "template"),
+                    "expression_id": expression_id,
+                    "fallback_reason": fallback_reason,
                 },
             ))
-            self._governance.mark_pushed(now)  # 共账本（全局冷却+全局日上限）
-            self._share_counts[today] = \
-                self._share_counts.get(today, 0) + 1  # 独立日计数
-            # 表达成功标记（publish 返回=发送成功；闸/拒绝路径走不到
-            # 这里——发送失败不标记已表达）
-            self._mark_state_expressed(
-                (natural_result or {}).get("state_id") or state_id,
-                now=now)
-            # night29 探索侧推送落账（回应归因的锚）+ 情绪埋点（分享
-            # 成功 +urge——撞心事探索侧同源，分享天然以意图=心事为源）
-            if self._affect_store is not None:
-                try:
-                    self._affect_store.record_push(source="exploration",
-                                                   now=now)
-                except Exception as e:
-                    logger.warning("[exploration] 推送落账失败（不影响）: %s",
-                                   e)
+            if self._natural_expression_enabled:
+                # P1：表达结算（mark_expressed/治理记账/推送落账/日计
+                # 数）全部延迟到 delivered 回执（_on_delivery_receipt）
+                pass
+            else:
+                # 兼容模式（natural 关）：旧即时结算逐位同旧（不写投
+                # 递账本）
+                self._governance.mark_pushed(now)  # 共账本（全局冷却+全局日上限）
+                self._share_counts[today] = \
+                    self._share_counts.get(today, 0) + 1  # 独立日计数
+                self._mark_state_expressed(state_ref, now=now)
+                if self._affect_store is not None:
+                    try:
+                        self._affect_store.record_push(
+                            source="exploration", now=now)
+                    except Exception as e:
+                        logger.warning(
+                            "[exploration] 推送落账失败（不影响）: %s", e)
+            # night29 情绪埋点（分享决策即 +urge——内在冲动在表达面，
+            # 与投递结算两层）
             self._record_emotion("urge", INCREMENT_CONCERN_HIT_URGE, now)
             logger.info("[exploration] 意图 %s 主动分享（%s 轨，%s）",
                         intent_id, intent.get("track"), decision["reason"])
@@ -984,9 +1050,9 @@ class ExplorationPlugin(Plugin):
         return result
 
     def _mark_state_expressed(self, state_id: str, *, now: float = 0.0):
-        """表达成功标记（publish 返回才调用；simmering 先迁 active；
-        时钟注入与 wake 同纪律；fail-open——状态层故障不影响已成功的
-        推送）。"""
+        """表达成功标记（**只有真实投递成功后才调用**——P1 起由
+        delivered 回执驱动；simmering 先迁 active；时钟注入与 wake 同
+        纪律；fail-open——状态层故障不影响已成功的推送）。"""
 
         if not state_id or self._self_state_store is None:
             return
@@ -1001,6 +1067,52 @@ class ExplorationPlugin(Plugin):
         except Exception as e:
             logger.warning(
                 "[exploration] mark_expressed 失败（fail-open）: %s", e)
+
+    async def _on_delivery_receipt(self, expression_id: str,
+                                   status: str) -> None:
+        """统一投递回执结算（P1，自然表达开态）：**只有 delivered 才
+        结算**——mark_expressed + governance.mark_pushed +
+        affect.record_push + 探索日计数；generated 只推进账本生命周
+        期；generation/delivery 失败不结算也不计数。账本幂等（同一
+        expression_id 只结算一次）；本插件只结算 source=exploration
+        的行。全程 fail-open。"""
+
+        if not self._natural_expression_enabled:
+            return
+        try:
+            row = self.ledger.get(expression_id)
+            if row is None or row["source"] != EXPRESS_SOURCE_KIND:
+                return
+            now = float(self._clock())
+            if status == STATUS_GENERATED:
+                self.ledger.mark_generated(expression_id, now=now)
+                return
+            if status == STATUS_DELIVERED:
+                if not self.ledger.settle_delivered(expression_id, now=now):
+                    return  # 幂等：已结算过，重复回执抑制
+                self._mark_state_expressed(row["state_id"] or "", now=now)
+                self._governance.mark_pushed(now)
+                if self._affect_store is not None:
+                    try:
+                        self._affect_store.record_push(
+                            source="exploration", now=now)
+                    except Exception as e:
+                        logger.warning(
+                            "[exploration] 推送落账失败（不影响）: %s", e)
+                today = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
+                self._share_counts[today] = \
+                    self._share_counts.get(today, 0) + 1
+                logger.info("[exploration] 投递回执 delivered，表达已"
+                            "结算（expression=%s）", expression_id)
+            elif status in (STATUS_GENERATION_FAILED,
+                            STATUS_DELIVERY_FAILED):
+                self.ledger.settle_failed(expression_id, stage=status,
+                                          now=now)
+                logger.info("[exploration] 投递失败不结算（%s，"
+                            "expression=%s）", status, expression_id)
+        except Exception as e:
+            logger.warning(
+                "[exploration] 投递回执处理失败（fail-open）: %s", e)
 
     def _same_focus_count(self, intent: dict) -> int:
         """同关注独立探索数（四条件①）：同归一化问题的意图总数

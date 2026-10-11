@@ -52,6 +52,13 @@ from agent.affect import (
     parse_entry_reaction,
 )
 from agent.eventmail import EventMailStore
+from agent.expression_delivery import (
+    STATUS_DELIVERED,
+    STATUS_DELIVERY_FAILED,
+    STATUS_GENERATED,
+    STATUS_GENERATION_FAILED,
+    ExpressionDeliveryLedger,
+)
 from agent.plugins.base import Plugin, PluginContext
 from agent.proactive_governance import ProactiveGovernance
 from agent.self_expression import (
@@ -63,7 +70,10 @@ from agent.self_expression import (
     log_expression,
     parse_expression_text,
 )
-from agent.self_state import record_pending_responses
+from agent.self_state import (
+    record_pending_responses,
+    revisit_shadow_decision,
+)
 from agent.wake import (
     CONTENT_MIN_RESIDENCE_HOURS,
     EVALUATE_INTERVAL_MINUTES,
@@ -90,6 +100,19 @@ _INTEREST_NEUTRAL = 0.5
 # 字段不进 unsettled_content 消费面（payload 全量在信封里，wake 只
 # 读投影子集）——source 命名契约即判定位。
 FEED_SOURCE_PREFIX = "feeds:xhs_feed"
+
+# 表达溯源 source_kind（P1 要求 programmatic 消息携带 source_kind）
+WAKE_SOURCE_KIND = "wake"
+
+# 反应面沉默 → 决策日志 outcome 映射（P0 要求 9：旧 no_concern 一刀
+# 切日志区分为 candidate_not_selected / reaction_noticed_no /
+# motive_none——影子期可推演锚按沉默原因显式分型）
+_REACTION_SILENCE_OUTCOMES = {
+    "not_noticed": "reaction_noticed_no",
+    "motive_none": "motive_none",
+    "cache_no": "motive_none",  # 复用缓存 motive=none：同一沉默语义
+    "parse_fail": "reaction_parse_fail",
+}
 
 
 def _is_feed_mode(source_id) -> bool:
@@ -245,7 +268,10 @@ class WakePlugin(Plugin):
                  self_state_store=None,
                  natural_expression_enabled: bool = False,
                  user_events_readend: Optional[Callable] = None,
-                 expression_log_path=None) -> None:
+                 expression_log_path=None,
+                 delivery_ledger=None,
+                 self_state_stale_hours: float = 72.0,
+                 self_state_drop_hours: float = 168.0) -> None:
         # 共享治理（night14 wake14-governance）：与 SchedulerPlugin
         # 注入同一实例；未注入时自建（targets 白名单，冷却默认 3600s）
         self._governance = (
@@ -304,6 +330,13 @@ class WakePlugin(Plugin):
         self._natural_expression_enabled = bool(natural_expression_enabled)
         self._user_events_readend = user_events_readend
         self._expression_log_path = expression_log_path
+        # PLAN-subjectivity-audit-fix：投递结算账本（P1——入队≠投递，
+        # 只有 delivered 回执才 mark_expressed/治理记账/推送落账；v2
+        # 开态惰性缺省路径自建，同 WakeState.state 先例）+ 状态衰减窗
+        # 口（P1 fade_expired 接线的 stale/drop 参数，config 键注入）
+        self._delivery_ledger = delivery_ledger
+        self._stale_hours = max(0.0, float(self_state_stale_hours))
+        self._drop_hours = max(0.0, float(self_state_drop_hours))
         # 每日本地日期 → 已分享条数（进程内存计数；重启清零 = 宽松上
         # 限，池阈值/滞留/去重仍兜底）
         self._push_counts: dict = {}
@@ -315,6 +348,22 @@ class WakePlugin(Plugin):
 
     def initialize(self, ctx: PluginContext) -> None:
         self._ctx = ctx
+        # P1 投递回执订阅（v2 开态）：渠道真实发送产生的统一回执由本
+        # 插件结算（只有 delivered 才 mark_expressed/治理记账）。bus
+        # 无回执面（旧测试垫片）时静默跳过——fail-open。
+        if self._expression_v2_enabled:
+            subscribe = getattr(ctx.bus, "subscribe_receipt", None)
+            if callable(subscribe):
+                subscribe(self._on_delivery_receipt)
+
+    @property
+    def ledger(self) -> ExpressionDeliveryLedger:
+        """惰性建投递账本：未注入时用进程内库兜底（v2 开态结算语义
+        不因装配遗漏退化为「入队即表达」；持久账本由 main 装配注入，
+        同 WakeState.state 惰性先例）。"""
+        if self._delivery_ledger is None:
+            self._delivery_ledger = ExpressionDeliveryLedger(":memory:")
+        return self._delivery_ledger
 
     async def start(self, ctx: PluginContext) -> None:
         """常驻宿主（v1.1）：起评估 timer 循环（幂等）。"""
@@ -442,10 +491,11 @@ class WakePlugin(Plugin):
             logger.warning("[wake] 情绪埋点失败（不挡评估）: %s", e)
 
     def _concern_gate(self, source_item: dict):
-        """心事闸（v2 开态才有）：选中条目过 concern.screen——命中返
-        回栈内最高优先心事，无命中返回 None（沉默，条目留池）。读端
-        未装配/栈空/读端异常（warning fail-open）→ None：沉默是默认
-        态，宁可不开口不硬造关联。"""
+        """候选注意源上下文（v2 开态才有；P0 起不再是发送前硬闸）：
+        选中条目过 concern.screen——命中返回栈内最高优先候选（作为
+        reaction 上下文与 recall 线索），无命中返回 None（**不再沉默
+        **——reaction 照常进行，候选只是上下文）。读端未装配/栈空/读
+        端异常（warning fail-open）→ None：无候选是正常态。"""
 
         if self._concern_readend is None:
             return None
@@ -455,7 +505,7 @@ class WakePlugin(Plugin):
                     f"{source_item.get('summary') or ''}")
             matches = stack.screen(text, self._concern_match_threshold)
         except Exception as e:
-            logger.warning("[wake] 心事读端异常（按无命中沉默处理）: %s",
+            logger.warning("[wake] 候选注意源读端异常（按无命中处理）: %s",
                            e, exc_info=True)
             return None
         return matches[0] if matches else None
@@ -474,20 +524,22 @@ class WakePlugin(Plugin):
                            e, exc_info=True)
             return ""
 
-    async def _entry_reaction(self, source_item: dict, concern: dict,
+    async def _entry_reaction(self, source_item: dict, concern: dict | None,
                               recall: str):
         """两段式反应记录（先遇见后分享；PLAN-subjectivity-state 反
         应阶段八字段契约）：同 mail_id 未过期反应直接复用
         （reaction_ttl_hours）；无则反应 LLM 生成并落库。
+        P0：concern 只是候选注意源上下文（可为 None——允许毫不相干
+        地被注意到）。
         fail-closed：解析失败=无反应；noticed=no=没注意到（不创建状
         态）；expression_motive=none=此刻不想分享（keep thinking）——
         三类都沉默（绝不静默采信）。
         返回 (reaction|None, silenced: bool, reason: str)：
           store 未注入 → (None, False, "inactive")（反应阶段未激活—
-          兼容形态，行为同旧：心事闸+模板直接生成，零 LLM 零落库）；
-          复用缓存允许 → (reaction, False, "cache_yes")；复用缓存
-          motive=none → (None, True, "cache_no")；新生成解析失败 →
-          (None, True, "parse_fail")；新生成 noticed=no → (None,
+          兼容形态，行为同旧：候选上下文+模板直接生成，零 LLM 零落
+          库）；复用缓存允许 → (reaction, False, "cache_yes")；复用
+          缓存 motive=none → (None, True, "cache_no")；新生成解析失败
+          → (None, True, "parse_fail")；新生成 noticed=no → (None,
           True, "not_noticed")；新生成 motive=none → (None, True,
           "motive_none")；新生成允许分享 → (reaction, False,
           "generated")。reason 进决策日志 gates.reaction（可推演）。
@@ -508,7 +560,7 @@ class WakePlugin(Plugin):
         prompt = build_reaction_prompt(
             title=str(source_item.get("title") or ""),
             summary=str(source_item.get("summary") or ""),
-            concern=concern.get("text") or "", recall=recall)
+            concern=(concern or {}).get("text") or "", recall=recall)
         response = await self._ctx.provider.chat(
             messages=[{"role": "user", "content": prompt}],
             tools=[], model=self._ctx.model,
@@ -520,7 +572,8 @@ class WakePlugin(Plugin):
                 "条目 %s", item_id)
             return None, True, "parse_fail"  # 无反应=不开口，绝不静默采信
         reaction = self._affect_store.save_reaction(
-            mail_id=item_id, concern_ref=concern.get("concern_id") or "",
+            mail_id=item_id,
+            concern_ref=(concern or {}).get("concern_id") or "",
             noticed_why=parsed["noticed_why"], stance=parsed["stance"],
             doubt=parsed["doubt"], memory_hooks=([recall] if recall else []),
             noticed=parsed["noticed"],
@@ -532,13 +585,13 @@ class WakePlugin(Plugin):
             now=float(self._clock()))
         if not parsed["noticed"]:
             logger.info(
-                "[wake] no_reaction 反应判没注意到（沉默，不创建状态，"
-                "条目留池）：条目 %s", item_id)
+                "[wake] reaction_noticed_no 反应判没注意到（沉默，不创建"
+                "状态，条目留池）：条目 %s", item_id)
             return reaction, True, "not_noticed"
         if not parsed["share_worthy"]:
             logger.info(
-                "[wake] no_reaction 反应动机=none（keep thinking 沉默，"
-                "条目留池）：条目 %s", item_id)
+                "[wake] motive_none 反应动机=none（keep thinking 沉默，"
+                "条目留池，状态已建）：条目 %s", item_id)
             return reaction, True, "motive_none"
         return reaction, False, "generated"
 
@@ -618,6 +671,92 @@ class WakePlugin(Plugin):
         except Exception as e:
             logger.warning("[wake] 状态回应记录失败（fail-open）: %s", e)
 
+    def _fade_expired_states(self, now: float) -> None:
+        """状态衰减接线（P1：fade_expired 每个 wake 周期恰一次）：
+        expires_at 到期 dropped、active/simmering 超 stale window →
+        fading、fading 超 drop window → dropped。状态库关闭零操作；
+        数据库异常 fail-open 记 warning；迁移留痕表达 jsonl（观测面
+        ——state_fade_rate 数据源）；重复 tick 幂等（fade 内部按时间
+        窗口判定，未到窗不迁移）。"""
+
+        if self._self_state_store is None:
+            return
+        try:
+            transitions = self._self_state_store.fade_expired(
+                now=now, stale_hours=self._stale_hours,
+                drop_hours=self._drop_hours)
+        except Exception as e:
+            logger.warning("[wake] 状态衰减失败（fail-open）: %s", e)
+            return
+        for t in transitions:
+            logger.info("[wake] 状态衰减迁移：%s %s→%s（%s）",
+                        t["state_id"], t["from"], t["to"], t["why"])
+            log_expression(self._expression_log_path, dict(
+                t, type="state_fade", ts=_iso(now), source="wake"))
+
+    def _revisit_shadow(self, now: float) -> None:
+        """主动重访 shadow（P2：第一轮只记录决策不发送）：没有新 feed
+        命中的周期里，active/simmering 中能量最高且超过表达冷却的状
+        态进入候选，「继续想了想」的候选只落 shadow decision 留痕（真
+        实表达仍须走 expression decision 全链路；active 不等于必然发
+        送）。全程 fail-open——观测面不挡评估。"""
+
+        if not (self._expression_v2_enabled
+                and self._self_state_store is not None):
+            return
+        try:
+            candidates = self._self_state_store.list_revisit_candidates(
+                now=now, limit=1)
+            decision = revisit_shadow_decision(
+                candidates[0] if candidates else None)
+            log_expression(self._expression_log_path, dict(
+                decision, type="revisit_shadow", ts=_iso(now),
+                source="wake", status=(candidates[0]["status"]
+                                       if candidates else "")))
+        except Exception as e:
+            logger.warning("[wake] 重访 shadow 记录失败（fail-open）: %s",
+                           e)
+
+    async def _on_delivery_receipt(self, expression_id: str,
+                                   status: str) -> None:
+        """统一投递回执结算（P1 核心）：**只有 delivered 才结算**——
+        mark_expressed + governance.mark_pushed + affect.record_push +
+        推送计数；generated 只推进账本生命周期；generation/delivery 失
+        败不结算表达也不计数（失败留痕账本）。账本幂等（同一
+        expression_id 只结算一次）；本插件只结算 source=wake 的行。
+        全程 fail-open——回执故障不影响渠道侧。"""
+
+        if not self._expression_v2_enabled:
+            return
+        try:
+            row = self.ledger.get(expression_id)
+            if row is None or row["source"] != WAKE_SOURCE_KIND:
+                return
+            now = float(self._clock())
+            if status == STATUS_GENERATED:
+                self.ledger.mark_generated(expression_id, now=now)
+                return
+            if status == STATUS_DELIVERED:
+                if not self.ledger.settle_delivered(expression_id, now=now):
+                    return  # 幂等：已结算过，重复回执抑制
+                self._mark_state_expressed(row["state_id"] or "")
+                self._governance.mark_pushed(now)
+                if self._affect_store is not None:
+                    self._affect_store.record_push(source="wake", now=now)
+                today = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
+                self._push_counts[today] = \
+                    self._push_counts.get(today, 0) + 1
+                logger.info("[wake] 投递回执 delivered，表达已结算"
+                            "（expression=%s）", expression_id)
+            elif status in (STATUS_GENERATION_FAILED,
+                            STATUS_DELIVERY_FAILED):
+                self.ledger.settle_failed(expression_id, stage=status,
+                                          now=now)
+                logger.info("[wake] 投递失败不结算（%s，expression=%s）",
+                            status, expression_id)
+        except Exception as e:
+            logger.warning("[wake] 投递回执处理失败（fail-open）: %s", e)
+
     def _recent_user_context(self) -> str:
         """用户最近回应与节奏（表达分寸参考，注入 user_context 位）：
         回应读端取最近 3 条用户消息（截断 80 字/条）；读端缺省/异常
@@ -637,11 +776,13 @@ class WakePlugin(Plugin):
 
     async def _compose_natural(self, *, source_item: dict,
                                reaction: dict, state_id: str,
-                               recall: str = ""):
+                               recall: str = "", log_extra: dict | None = None
+                               ):
         """自然表达路径（natural_expression_enabled 开态）：自我状态
         材料 + 至多两条事实 + 动机/关联纪律 + 真实 recall → 生成一条
         口语消息 → 机械质量检查。检查失败**不发送不重写**（返回
-        None，调用方落后台记录）。"""
+        None，调用方落后台记录）。P0：memory_callback 无真实记忆 ID
+        的机械校验在调用方（tick）先行——无 ID 的回调动机到不了这里。"""
 
         used_ids = list(reaction.get("related_memory_ids") or [])
         relation = reaction.get("memory_link") or "none"
@@ -678,7 +819,8 @@ class WakePlugin(Plugin):
             relation_strength=relation, used_memory_ids=used_ids)
         log_expression(self._expression_log_path, dict(
             result, ts=_iso(float(self._clock())), source="wake",
-            ok=verdict["ok"], violations=verdict["violations"]))
+            ok=verdict["ok"], violations=verdict["violations"],
+            **(log_extra or {})))
         if not verdict["ok"]:
             logger.info(
                 "[wake] 自然表达质量拒绝（不发送不重写）: %s",
@@ -697,17 +839,19 @@ class WakePlugin(Plugin):
             system=EXPRESSION_V2_SYSTEM)
         return str(response.content or "")
 
-    async def _compose_share_v2(self, source_item: dict, concern: dict,
+    async def _compose_share_v2(self, source_item: dict, thought: str,
                                 recall: str = "", reaction: dict | None = None
                                 ):
         """主体性模板 v2 生成 + 禁总结体确定性机械重试一次：生成稿命
         中模式表 → 更强约束重试一次；仍命中照发并如实记日志（不靠
-        LLM 自觉）。reaction（反应记录）非空时为注入主材料。返回
-        (分享稿, 是否触发过重试)。"""
+        LLM 自觉）。reaction（反应记录）非空时为注入主材料。thought
+        =「心事」行材料（候选命中文本；无候选命中时退 reaction 立场/
+        注意原因——P0：心事不再是必要条件）。返回 (分享稿, 是否触发
+        过重试)。"""
 
         title = str(source_item.get("title") or "").strip()
         prompt = build_expression_v2_prompt(
-            concern=concern.get("text") or "", title=title,
+            concern=thought, title=title,
             summary=str(source_item.get("summary") or ""),
             recall=recall, reaction=reaction)
         draft = await self._generate_draft(prompt)
@@ -745,6 +889,9 @@ class WakePlugin(Plugin):
         # PLAN-subjectivity-state：表达后用户回应记录（状态
         # reinforcement/衰减/拒绝抑制；幂等，读端故障 fail-open）
         self._record_state_responses(now)
+        # P1 衰减接线：每个 wake 周期恰一次 fade_expired（周期起点；
+        # 状态库关闭零操作，异常 fail-open）
+        self._fade_expired_states(now)
         # night29 统一决策日志：全闸位状态线程化（gates 随评估推进，
         # 每个出口落一行——影子期可推演锚：每次开口/沉默必须能从日志
         # 行还原全部闸位状态）。pace 缺省 None=关态零日志零开销。
@@ -791,10 +938,18 @@ class WakePlugin(Plugin):
             except Exception as e:
                 logger.warning("[wake] pace 读端失败（按原上限）: %s", e)
                 effective_cap = self._daily_cap
-        if 0 < effective_cap <= self._push_counts.get(today, 0):
+        # P1：v2 开态在途表达（queued/generated 未结算）占用日上限名
+        # 额——入队未投递的分享不再重复排量；读账失败按已计值（fail-open）
+        used_today = self._push_counts.get(today, 0)
+        if self._expression_v2_enabled and 0 < effective_cap:
+            try:
+                used_today += self.ledger.in_flight(WAKE_SOURCE_KIND)
+            except Exception as e:
+                logger.warning("[wake] 在途表达读取失败（按已计数）: %s", e)
+        if 0 < effective_cap <= used_today:
             _pace_log("daily_cap")
             logger.info("[wake] 已达每日上限（%d/%d），跳过本次评估",
-                        self._push_counts.get(today, 0), effective_cap)
+                        used_today, effective_cap)
             return 0
         # 2.5 全局每日主动上限（owner 指示 2026-09-23）：与 scheduler
         # 共享 governance 账本（本插件 mark_pushed 亦计入）；达限跳过
@@ -861,6 +1016,7 @@ class WakePlugin(Plugin):
                 logger.info(
                     "[wake] 池不足（pool_mass=%.3f <= %.1f），继续攒料",
                     result.pool_mass, result.threshold)
+                self._revisit_shadow(now)
                 return 0
             # 6. 开口选品（night27-wake-anti-echo）：每 N 次分享 1 次
             # 随机刷低兴趣匹配"意外发现"——回音壁防御只改"选哪个"，
@@ -890,31 +1046,38 @@ class WakePlugin(Plugin):
             summary = (source_item.get("summary") or "").strip() or "（无摘要）"
             item_id = source_item["mail_id"]
             channel, chat_id = self._share_target()
-            # ── night29 表达 v2（心事驱动，默认关=零回归）：选品之后
-            # 的否决位——撞不上心事栈不开口（条目留池）；命中心事 →
-            # 主体性模板生成稿（禁总结体机械重试在 _compose_share_v2
-            # 内）。心事闸在三档打分/池阈值/反回音选品全部完成之后，
-            # 只否决不开口，不动任何既有闸位。
-            # 沉默槽位说明：wake.db outcome CHECK 白名单（agent/wake
-            # .py，本轮 allow 清单外零触）无 no_concern 值——按休眠槽
-            # 位 model_skip（常规设计 LLM 复核跳过语义，Isla 从未产出）
-            # 落地，沉默原因以日志行 no_concern 显式留痕（可推演锚在
-            # step6 决策日志 outcome 字段，jsonl 自由格式）。──
+            # ── P0（PLAN-subjectivity-audit-fix）：ConcernStack 不再
+            # 是发送前硬闸。新模式链路＝候选内容 → 可选候选注意源上下
+            # 文 → reaction → noticed=yes 才 admission → motive 决定表
+            # 达或后台保留。无候选命中仍进入 reaction（候选只供排序/
+            # 上下文/优先级）；reaction=no 只代表没注意到，不创建状态；
+            # noticed=yes + motive=none 创建状态但不发送。沉默槽位说明
+            # ：wake.db outcome CHECK 白名单无细分值——按休眠槽位
+            # model_skip 落地，沉默原因以分型日志显式留痕
+            # （candidate_not_selected / reaction_noticed_no /
+            # motive_none / quality_rejected，可推演锚在 step6 决策日
+            # 志 outcome 字段，jsonl 自由格式）。──
             if self._expression_v2_enabled:
                 concern = self._concern_gate(source_item)
-                if concern is None:
-                    gates["concern"] = "miss"
-                    state.finish_attempt("model_skip", now)
-                    _pace_log("no_concern")
+                concern_hit = concern is not None
+                gates["concern"] = "hit" if concern_hit \
+                    else "candidate_not_selected"
+                if concern_hit:
+                    # night29 情绪埋点：候选命中 +urge（上下文面，非闸位）
+                    self._record_emotion(
+                        "urge", INCREMENT_CONCERN_HIT_URGE, now)
+                    recall = self._safe_recall(concern.get("text") or "")
+                else:
+                    # P0 要求：旧 no_concern 硬闸日志分型留痕——无候选
+                    # 命中只说明没有上下文，不是沉默理由
                     logger.info(
-                        "[wake] no_concern 心事闸沉默：条目 %s 未撞上"
-                        "任何心事（留池）", item_id)
-                    return 0
-                # night29 情绪埋点：撞心事 +urge（v2 开态闸位命中即记）
-                self._record_emotion(
-                    "urge", INCREMENT_CONCERN_HIT_URGE, now)
-                gates["concern"] = "hit"
-                recall = self._safe_recall(concern.get("text") or "")
+                        "[wake] candidate_not_selected 无候选注意源命中"
+                        "（照常进入 reaction，判断力归反应面）：条目 %s",
+                        item_id)
+                    # 无候选命中：内容本体作召回线索（仍只可用真实
+                    # recall，绝不强行挂记忆）
+                    recall = self._safe_recall(
+                        f"{source_item.get('title') or ''}\n{summary}")
                 reaction, silenced, reaction_reason = \
                     await self._entry_reaction(source_item, concern, recall)
                 gates["reaction"] = reaction_reason
@@ -930,19 +1093,41 @@ class WakePlugin(Plugin):
                 if silenced:
                     # 反应面沉默（fail-closed 解析失败/noticed=no/
                     # motive=none/复用缓存 no）——同 model_skip 槽位，
-                    # 原因 no_reaction 日志显式留痕（见 step2 槽位说明）
+                    # 沉默原因分型日志显式留痕（P0 要求：不再一刀切
+                    # no_concern）
                     state.finish_attempt("model_skip", now)
-                    _pace_log("no_reaction")
+                    outcome = _REACTION_SILENCE_OUTCOMES.get(
+                        reaction_reason, "no_reaction")
+                    _pace_log(outcome)
+                    self._revisit_shadow(now)
                     return 0
+                # P0：memory_callback 必须有真实记忆 ID（机械校验——无
+                # ID 强制后台不发送，宁可没有关联不许编造关联；反应阶
+                # 段未激活（reaction=None 兼容形态）无动机可言，跳过）
+                if (reaction is not None
+                        and reaction.get("expression_motive")
+                        == "memory_callback"
+                        and not (reaction.get("related_memory_ids") or [])):
+                    state.finish_attempt("model_skip", now)
+                    _pace_log("memory_callback_no_ids")
+                    logger.info(
+                        "[wake] memory_callback 无真实记忆 ID（强制后台"
+                        "不发送，条目留池）：条目 %s", item_id)
+                    self._revisit_shadow(now)
+                    return 0
+                expression_id = f"wake:{item_id}:{int(now)}"
                 if self._natural_expression_enabled:
                     # 自然表达器路径：生成 → 机械质量检查；拒绝=沉默
                     # 不发送不重写（条目留池——念头继续后台）
                     natural = await self._compose_natural(
                         source_item=source_item, reaction=reaction,
-                        state_id=state_id, recall=recall)
+                        state_id=state_id, recall=recall,
+                        log_extra={"expression_id": expression_id,
+                                   "concern_hit": concern_hit})
                     if natural is None:
                         state.finish_attempt("model_skip", now)
                         _pace_log("quality_rejected")
+                        self._revisit_shadow(now)
                         return 0
                     content, retried = natural["content"], False
                     expr_meta = {
@@ -953,8 +1138,11 @@ class WakePlugin(Plugin):
                         "expression_path": "natural",
                     }
                 else:
+                    thought = (concern or {}).get("text") or (
+                        (reaction or {}).get("stance")
+                        or (reaction or {}).get("noticed_why") or "")
                     content, retried = await self._compose_share_v2(
-                        source_item, concern, recall=recall, reaction=reaction)
+                        source_item, thought, recall=recall, reaction=reaction)
                     expr_meta = {
                         "state_id": state_id,
                         "motivation": (reaction or {}).get(
@@ -963,20 +1151,36 @@ class WakePlugin(Plugin):
                             "memory_link") or "",
                         "expression_path": "v2",
                     }
+                    log_expression(self._expression_log_path, dict(
+                        content=content, state_id=state_id,
+                        motivation=expr_meta["motivation"],
+                        relation_strength=expr_meta["relation_strength"],
+                        used_memory_ids=[], ts=_iso(float(self._clock())),
+                        source="wake", expression_path="v2",
+                        expression_id=expression_id,
+                        concern_hit=concern_hit,
+                        summary_style_retry=retried, ok=True,
+                        violations=[]))
+                # P1：入队记账（queued）+ 真实投递回执结算——publish_
+                # inbound 返回只代表进入 inbound 队列，mark_expressed/
+                # 治理记账/推送落账/推送计数全部延迟到 delivered 回执
+                # （_on_delivery_receipt）；生成/投递失败不结算不计数
+                self.ledger.prepare(expression_id, source=WAKE_SOURCE_KIND,
+                                    state_id=state_id, now=now)
                 await self._ctx.bus.publish_inbound(InboundMessage(
                     channel=channel, sender="wake", chat_id=chat_id,
                     content=content,
                     metadata={"programmatic": True,
                               "job_id": f"wake:{item_id}",
-                              "concern_ref": concern.get("concern_id") or "",
+                              "concern_ref": (concern or {}).get(
+                                  "concern_id") or "",
                               "summary_style_retry": retried,
                               "reaction_ref": (reaction or {}).get(
                                   "reaction_id") or "",
+                              "expression_id": expression_id,
+                              "source_kind": WAKE_SOURCE_KIND,
                               **expr_meta},
                 ))
-                # 表达成功标记（publish 返回=发送成功；失败/拒绝路径
-                # 走不到这里——发送失败不标记已表达）
-                self._mark_state_expressed(state_id)
             else:
                 await self._ctx.bus.publish_inbound(InboundMessage(
                     channel=channel, sender="wake", chat_id=chat_id,
@@ -987,24 +1191,26 @@ class WakePlugin(Plugin):
                     metadata={"programmatic": True,
                               "job_id": f"wake:{item_id}"},
                 ))
-            # 7. 去重标记 + 全局冷却记账（scheduler 据此 defer）+ 结算
-            # + 反回音序列号（意外发现与常规分享各 +1；名额空放不推进）
+            # 7. 去重标记 + 结算 + 反回音序列号（意外发现与常规分享各
+            # +1；名额空放不推进）。v2 关（兼容模式）＝旧记账语义逐位
+            # 同旧（mark_pushed/record_push/推送计数在发布点即时结算，
+            # 不写投递账本）；v2 开（新模式）＝这三项延迟到 delivered
+            # 回执，此处只留内容消费与 attempt 结算
             state.mark_seen(item_id)
-            self._governance.mark_pushed(now)
-            # night29 推送落账（回应归因的锚，step5 消费）：store 注入
-            # 才记（main 装配在 expression_v2 开态注入；关态 None 零
-            # 开销）。探索侧落账归 step6 pace 时一并。
-            if self._affect_store is not None:
-                self._affect_store.record_push(source="wake", now=now)
+            if not self._expression_v2_enabled:
+                self._governance.mark_pushed(now)
+                # night29 推送落账（回应归因的锚，step5 消费）：store
+                # 注入才记（main 装配在 expression_v2 开态注入；关态
+                # None 零开销）。探索侧落账归 step6 pace 时一并。
+                if self._affect_store is not None:
+                    self._affect_store.record_push(source="wake", now=now)
             state.finish_attempt("shared", now)
-            self._push_counts[today] = self._push_counts.get(today, 0) + 1
+            if not self._expression_v2_enabled:
+                self._push_counts[today] = \
+                    self._push_counts.get(today, 0) + 1
             if slot_used or not slot:
                 self._share_seq += 1
             gates["pool"] = "ok"
-            if gates["concern"] is None and self._expression_v2_enabled:
-                gates["concern"] = "hit"
-            if gates["reaction"] is None and self._expression_v2_enabled:
-                gates["reaction"] = "cache_yes" if reaction is not None                     else "inactive"
             _pace_log("shared")
             logger.info("[wake] 分享 1 条（driver=%s pool_mass=%.3f%s）",
                         result.driver_item_id, result.pool_mass,

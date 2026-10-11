@@ -72,6 +72,17 @@ ENERGY_CAP = 2.0              # 能量上限（防单点无限累积）
 SIMILARITY_THRESHOLD = 0.35   # 内容相似去重阈值（字符二元组 Jaccard）
 PEAK_ENERGY_CAP = 1.5         # 人格候选「不能来自一次情绪高峰」上限
 
+# ── 去重优先级（PLAN-subjectivity-audit-fix P2）──────────────────
+# 去重只允许沿真锚进行：source_ref（同来源/同意图）> unresolved_
+# question（同未决问题）> 内容相似度（仅双方都无锚时的兜底）。不同
+# origin 默认不跨源合并；泛化短句不得单独作为跨事件去重依据——
+# 有锚（source_ref）的行绝不与不同锚的行做相似归并。
+GENERIC_SHORT_CONTENT_CHARS = 12  # 短于此的文本不做相似归并（精确同文除外）
+
+# ── 主动重访（PLAN-subjectivity-audit-fix P2，shadow 起步）────────
+REVISIT_COOLDOWN_HOURS = 24.0  # 表达冷却：表达后 N 小时内不重访
+REVISIT_MIN_ENERGY = 0.5       # would_express 判定的能量门槛（shadow 记录用）
+
 # 表结构（PLAN 原文一次定准）
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS self_states (
@@ -232,7 +243,9 @@ class SelfStateStore:
                       str(m).strip()]
         if dedup:
             existing = self._find_similar_row(
-                content, similarity_threshold=similarity_threshold)
+                content, similarity_threshold=similarity_threshold,
+                origin=origin, source_ref=source_ref,
+                unresolved_question=unresolved_question)
             if existing is not None:
                 return self._merge_into_existing(
                     existing, content=content, stance=stance,
@@ -260,17 +273,53 @@ class SelfStateStore:
         return dict(self.get_state(state_id), dedup=False)
 
     def _find_similar_row(self, content: str, *,
-                          similarity_threshold: float):
+                          similarity_threshold: float,
+                          origin: str = "", source_ref: str = "",
+                          unresolved_question: str = ""):
+        """去重匹配（P2 优先级链，audit 修复核心）：
+
+        1. 相同 origin + 相同 source_ref（同来源条目/同探索意图=同一
+           念头）→ 合并——真锚优先；
+        2. 相同 origin + 相同 unresolved_question（同未决问题）→ 合并；
+        3. 双方锚都缺失（source_ref 与 unresolved_question 皆空）→ 才
+           允许内容相似度兜底，且只匹配同样无锚的行、相似文不得短于
+           GENERIC_SHORT_CONTENT_CHARS（泛化短句不得单独作为跨事件去
+           重依据——「这事很荒唐」不合并不同新闻）；
+        4. 有锚但不匹配任何行 → 建新行（**不**落相似度兜底——不同来
+           源的相似立场是不同事件）；不同 origin 一律不跨源合并。
+        """
+
         placeholders = ",".join("?" * len(_NON_TERMINAL_STATUSES))
         rows = self._conn.execute(
             f"SELECT * FROM self_states WHERE status IN ({placeholders})"
             " ORDER BY energy DESC, last_updated_at DESC",
             tuple(_NON_TERMINAL_STATUSES)).fetchall()
+        ref = str(source_ref or "").strip()
+        question = normalize_content(unresolved_question)
+        anchored = bool(ref or question)
         key = normalize_content(content)
         grams = _bigrams(key)
+        short_similarity_blocked = \
+            len(key) < GENERIC_SHORT_CONTENT_CHARS
         for row in rows:
+            if origin and row["origin"] != origin:
+                continue  # 不同 origin 默认不跨源合并
+            row_ref = str(row["source_ref"] or "").strip()
+            row_question = normalize_content(row["unresolved_question"]
+                                             or "")
+            if ref and row_ref == ref:
+                return row  # 锚 1：同来源（同条目/同意图）= 同一念头
+            if question and row_question and row_question == question:
+                return row  # 锚 2：同未决问题
+            if anchored:
+                continue  # 有锚不匹配 → 不落相似度（跨事件不合并）
+            # 锚 3 兜底：双方都无锚才允许相似归并，且只匹无锚行
+            if row_ref or row_question:
+                continue
             if normalize_content(row["content"]) == key:
-                return row
+                return row  # 精确同文恒为同一念头（长度不限）
+            if short_similarity_blocked:
+                continue  # 泛化短句：精确同文之外不相似归并
             if _jaccard(grams, _bigrams(row["content"])) \
                     >= similarity_threshold:
                 return row
@@ -336,6 +385,41 @@ class SelfStateStore:
             " energy DESC, last_updated_at DESC LIMIT ?",
             (*_ACTIVE_READ_STATUSES, max(0, int(limit)))).fetchall()
         return [self._row_to_state(r) for r in rows]
+
+    def list_revisit_candidates(self, *, now: float,
+                                cooldown_hours: float =
+                                REVISIT_COOLDOWN_HOURS,
+                                limit: int = 5) -> list:
+        """主动重访候选读端（P2 shadow）：active/simmering/expressed
+        中能量最高且超过表达冷却的状态。优先级分层——从未表达过的念
+        头最优先，表达且获回应的次之，表达未回应的最低（未回应状态
+        降低表达优先级；expressed 未判定行保守按未回应档）；同档能量
+        降序。时间锚损坏按未表达处理（宁可多给一次机会不可漏算）。"""
+
+        rows = self._conn.execute(
+            "SELECT * FROM self_states WHERE status IN (?, ?, ?)"
+            " ORDER BY energy DESC, last_updated_at DESC",
+            (*_ACTIVE_READ_STATUSES, "expressed")).fetchall()
+        now_dt = datetime.fromtimestamp(now)
+        tiered = []
+        for row in rows:
+            state = self._row_to_state(row)
+            meta = state.get("metadata") or {}
+            expressed_at = _parse_iso(state.get("last_expressed_at") or "")
+            if expressed_at is not None:
+                age_hours = max(
+                    0.0, (now_dt - expressed_at).total_seconds() / 3600.0)
+                if age_hours < float(cooldown_hours):
+                    continue  # 表达冷却期内不重访
+                # 表达过：获回应 > 未回应（未回应降低表达优先级；
+                # expressed 未判定行保守按未回应档）
+                tier = 1 if (state["status"] == "active"
+                             and meta.get("response_recorded_at")) else 2
+            else:
+                tier = 0  # 从未表达：最优先
+            tiered.append((tier, state))
+        tiered.sort(key=lambda pair: (pair[0], -pair[1]["energy"]))
+        return [state for _, state in tiered[:max(0, int(limit))]]
 
     def list_states(self, *, status: str | None = None) -> list:
         """全量清单（审计面）；status 可选精确过滤。"""
@@ -733,3 +817,69 @@ def compute_subjectivity_metrics(*, reactions=(), expressions=(),
         "state_reactivation_rate": (
             (reactivations / states_created) if states_created else 0.0),
     }
+
+
+def compute_subjectivity_delivery_metrics(*, reactions_total: int = 0,
+                                          reactions_without_concern: int = 0,
+                                          deliveries_queued: int = 0,
+                                          deliveries_delivered: int = 0,
+                                          deliveries_failed: int = 0,
+                                          states_created: int = 0,
+                                          state_fades: int = 0,
+                                          state_duplicate_merges: int = 0,
+                                          expressions: int = 0,
+                                          template_fallbacks: int = 0) -> dict:
+    """六项新增指标（PLAN-subjectivity-audit-fix 观测指标节，纯函数）：
+
+    - reaction_without_concern_rate：无 ConcernStack 命中仍进入
+      reaction 的比例（P0 去硬闸后的核心观测——心事命中不再是前提）；
+    - queued_to_delivered_rate：入队到真实投递的转化率（入队≠投递
+      的差值观测）；
+    - expression_delivery_failure_rate：表达投递失败率
+      （generation_failed + delivery_failed / 入队数）；
+    - state_fade_rate：状态衰减迁移 / 建状态数（念头自然淡出观测）；
+    - state_duplicate_merge_rate：去重合并 / 建状态数（P2 收紧后的
+      过合并观测）；
+    - template_fallback_rate：模板回退占表达的比例（SHARE_TEMPLATE
+      只允许异常回退的守门观测）。
+
+    分母为零 → 0.0（无数据不虚构比率）。"""
+
+    queued = max(0, int(deliveries_queued))
+    return {
+        "reaction_without_concern_rate": (
+            (reactions_without_concern / reactions_total)
+            if reactions_total else 0.0),
+        "queued_to_delivered_rate": (
+            (deliveries_delivered / queued) if queued else 0.0),
+        "expression_delivery_failure_rate": (
+            (deliveries_failed / queued) if queued else 0.0),
+        "state_fade_rate": (
+            (state_fades / states_created) if states_created else 0.0),
+        "state_duplicate_merge_rate": (
+            (state_duplicate_merges / states_created)
+            if states_created else 0.0),
+        "template_fallback_rate": (
+            (template_fallbacks / expressions) if expressions else 0.0),
+    }
+
+
+# ── 主动重访 shadow 决策（P2：第一轮只记录不发送） ───────────────
+
+def revisit_shadow_decision(candidate: dict | None, *,
+                            min_energy: float = REVISIT_MIN_ENERGY) -> dict:
+    """重访 shadow 决策（纯函数）：候选存在且能量达门槛 →
+    would_express=True（第一轮只记 shadow decision，不启用后台发送；
+    真实表达仍须走 expression decision 全链路）。active 不等于必然
+    发送——能量不足的候选也记录（观测「有念头但还不想说」）。"""
+
+    if not candidate:
+        return {"would_express": False, "state_id": "", "energy": 0.0,
+                "why": "no_candidate"}
+    energy = float(candidate.get("energy") or 0.0)
+    enough = energy >= float(min_energy)
+    return {"would_express": enough,
+            "state_id": str(candidate.get("state_id") or ""),
+            "energy": energy,
+            "why": ("energy_below_threshold" if not enough
+                    else "candidate_ready")}

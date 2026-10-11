@@ -456,9 +456,15 @@ class TestWakeReactionWiring:
         assert state.last_attempt()["outcome"] == "model_skip"
 
     def test_push_recorded_on_success(self, tmp_path):
+        """P1（subjectivity-audit-fix）：推送落账延迟到 delivered 回执
+        ——入队零落账，渠道真实投递回执才记（回应归因锚随结算走）。"""
         provider = V2Provider(reaction_blocks=[GOOD_REACTION])
         plugin, _gov, _mail, _state, store = _wake(tmp_path, provider=provider)
         assert asyncio.run(plugin.tick(BASE)) == 1
+        assert store.list_pushes() == []  # 入队≠投递：尚未落账
+        asyncio.run(plugin._on_delivery_receipt(
+            plugin._ctx.bus.inbound[0].metadata["expression_id"],
+            "delivered"))
         pushes = store.list_pushes()
         assert len(pushes) == 1 and pushes[0]["source"] == "wake"
 
