@@ -26,6 +26,7 @@ import heapq
 import json
 import logging
 import math
+import time
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime
@@ -35,10 +36,12 @@ from .model import (
     MEMBERSHIP,
     TEMPORAL_BACKWARD,
     TEMPORAL_FORWARD,
+    DiffusionOutcome,
     Edge,
     HubRecord,
     MemoryConfig,
     PlasticityClock,
+    RecallDiagnostics,
     RecallHit,
     Turn,
 )
@@ -68,12 +71,40 @@ BURST_CONTINUATION_THRESHOLD = 0.5
 # id 原样保留不迁移（迁移工具留 night20 评估）。
 HUB_NODE_BASE = 1_000_000
 
+# ── 扩散预算面（recall-freeze-remediation 阶段1）────────────────
+# 时间检查节拍：每 N 次 pop 或每 M 次 push 查一次 monotonic（每 pop
+# 查一次的 syscall 成本在小图上占比可观；256/4096 档下预算过冲上限
+# = 一档的耗时，远小于预算量级）。residual_mass 的低频 fsum 校准挂
+# 同一节拍——禁止每 pop 全量 fsum（O(S)/pop 冻结成因之一）。
+_DIFFUSION_TIME_CHECK_POPS = 256
+_DIFFUSION_TIME_CHECK_PUSHES = 4096
+
+# 优化版扩散（diffusion_impl="optimized"，方案A批量回注）参数：每 N
+# 次 pop 把累积的 scalar 回注池向当前残差 top-K 种子按 π 比例结算一次
+# （近似——动力学偏离与对拍证据记 docs/memory.md）。
+_OPTIMIZED_RESEED_BATCH_POPS = 64
+_OPTIMIZED_RESEED_TOP_K = 16
+
 logger = logging.getLogger(__name__)
 
 
 def _parse_time(value: str) -> datetime:
     text = value[:-1] + "+00:00" if value.endswith("Z") else value
     return datetime.fromisoformat(text)
+
+
+def _query_type(text: str) -> str:
+    """查询长度分型（recall-freeze 阶段5.1 诊断维度）：empty/short/
+    medium/long——长 wake 查询与短消息的压力画像可区分。"""
+
+    n = len(text.strip())
+    if n == 0:
+        return "empty"
+    if n < 32:
+        return "short"
+    if n < 128:
+        return "medium"
+    return "long"
 
 
 def _unit(vector: tuple[float, ...]) -> tuple[float, ...] | None:
@@ -255,6 +286,12 @@ class MemoryEngine:
         # （bench/audit/CLI/迁移工具继续全量语义）；重启续接由 __init__
         # 重建缓存保证。
         self._turns: list[Turn] = store.load_turns()
+        # recall-freeze 诊断留据（阶段1/5.1）：最近一次扩散与召回的结
+        # 算面，供 MemoryBreaker 慢调用计数与观测消费（引擎不认识
+        # breaker，只产出事实）
+        self.last_diffusion: DiffusionOutcome | None = None
+        self.last_recall: RecallDiagnostics | None = None
+        self._last_seed_count_before = 0
 
     # ── 写路径 ────────────────────────────────────────────────────
 
@@ -1377,9 +1414,15 @@ class MemoryEngine:
             self.current_external = external_snapshot
             self.last_external_seed_seconds = seeds_snapshot
 
-    def recall(self, query_text: str, limit: int | None = None) -> list[RecallHit]:
-        """召回：种子（dense+词项融合）→ residual_push 扩散 → 单通道取
-        limit 条。
+    def recall(
+        self,
+        query_text: str,
+        limit: int | None = None,
+        *,
+        source: str = "conversation",
+    ) -> list[RecallHit]:
+        """召回：种子（dense+词项融合）→ top-K 截断 → residual_push
+        扩散（预算熔断）→ 单通道取 limit 条。
 
         limit 缺省 None 时取 config.recall_limit（night22-window-config：
         召回预算配置化；显式传参优先，既有显式调用零变）。只读不写库
@@ -1388,12 +1431,51 @@ class MemoryEngine:
         （dynamics_rank_weight>0 时按排序分 (1−λ)·时间秩 + λ·动力学秩
         排列，动力学秩由 D = reserve mass × 有效权重峰值派生），lane
         归属与 direct 语义不变。night19：种子构造升级为 dense+BM25 双
-        通道融合面（sparse_weight，0 时与 night18 逐位一致）。"""
+        通道融合面（sparse_weight，0 时与 night18 逐位一致）。
 
+        recall-freeze-remediation 安全面：recall_enabled=False 时直接
+        返回空 hits（stop_reason=disabled，只影响 recall，不影响
+        commit/会话记录，wake/exploration 读端共用同一开关）；扩散超
+        预算返回已收集的有限 reserve（不抛异常、不写库，last_recall
+        带 truncated/stop_reason，不把截断误判为成功召回）；内部异常
+        记 last_recall(stop_reason=error) 后照旧上抛——交
+        MemoryBreaker 计数（embedder 故障熔断语义保持），回合安全由
+        插件层 except 兜底。source 标注召回来源（conversation/wake/
+        exploration）进诊断日志。"""
+
+        query_type = _query_type(query_text)
         if limit is None:
             limit = self.config.recall_limit
-        with self._read_frame():
-            return self._recall_inner(query_text, limit)
+        if not self.config.recall_enabled:
+            self.last_recall = RecallDiagnostics(
+                source=source, query_type=query_type,
+                seed_count_before=0, seed_count_after=0,
+                pops=0, pushes=0, peak_heap=0, elapsed_ms=0.0,
+                truncated=False, stop_reason="disabled", hit_count=0,
+                disabled=True,
+            )
+            logger.info(
+                "recall disabled source=%s query_type=%s"
+                "（recall_enabled=false，跳过召回）", source, query_type)
+            return []
+        started = time.monotonic()
+        try:
+            with self._read_frame():
+                hits = self._recall_inner(query_text, limit, source=source)
+        except Exception as exc:
+            elapsed_ms = (time.monotonic() - started) * 1000.0
+            self.last_recall = RecallDiagnostics(
+                source=source, query_type=query_type,
+                seed_count_before=0, seed_count_after=0,
+                pops=0, pushes=0, peak_heap=0, elapsed_ms=elapsed_ms,
+                truncated=False, stop_reason="error", hit_count=0,
+                error=str(exc),
+            )
+            logger.warning(
+                "recall error source=%s query_type=%s elapsed=%.1fms: %s",
+                source, query_type, elapsed_ms, exc, exc_info=True)
+            raise
+        return hits
 
     def _peak_effective_weight(self, node_id: int) -> float:
         """节点最强键有效权重（T1 排序信号）：全部邻接边
@@ -1406,13 +1488,24 @@ class MemoryEngine:
                 peak = weight
         return peak
 
-    def _recall_inner(self, query_text: str, limit: int) -> list[RecallHit]:
+    def _recall_inner(
+        self, query_text: str, limit: int, *, source: str = "conversation"
+    ) -> list[RecallHit]:
+        started = time.monotonic()
         text = query_text.strip()
         if not text or limit <= 0:
+            self.last_recall = RecallDiagnostics(
+                source=source, query_type=_query_type(text),
+                seed_count_before=0, seed_count_after=0,
+                pops=0, pushes=0, peak_heap=0, elapsed_ms=0.0,
+                truncated=False, stop_reason="empty_query", hit_count=0,
+            )
             return []
         query = self.embedder.embed(text)
         seeds = self._recall_seeds(text, query)
+        seed_count_before = self._last_seed_count_before
         reserve = self._residual_push(seeds)
+        outcome = self.last_diffusion
         turns = {turn.node_id: turn for turn in self.store.load_turns()}
         candidates: list[RecallHit] = []
         for node, mass in reserve.items():
@@ -1439,48 +1532,74 @@ class MemoryEngine:
         dynamics_weight = self.config.dynamics_rank_weight
         if dynamics_weight <= 0.0:
             # T1 关（λ=0）：night17 语义原样——双 lane 各按时间降序
-            direct_lane = sorted(
-                (hit for hit in picked if hit.direct), key=by_time, reverse=True
+            # （稳定排序同 sorted(reverse=True)：同时间戳保持 (-score,
+            # node_id) 既有次序，切 lane 后 lane 内次序不变）
+            picked.sort(key=lambda hit: -by_time(hit).timestamp())
+        else:
+            # night18 T1：lane 内排序融合动力学权重。排序分 = (1−λ)·时间秩
+            # + λ·动力学秩（秩小者优先，同分回落时间降序）；动力学秩按
+            # D = (reserve mass, 有效权重峰值) 词典序派生——mass 是扩散回
+            # 稳质量（转移质量本身由 weight×retention 组成），有效权重峰
+            # 值作 mass 持平时的次级键。lane 归属与 direct 语义不变，读路
+            # 径零突变（_read_frame 照旧回滚）。
+            dynamics_order = sorted(
+                picked,
+                key=lambda hit: (
+                    -hit.score,
+                    -self._peak_effective_weight(hit.node_id),
+                    hit.node_id,
+                ),
             )
-            graph_lane = sorted(
-                (hit for hit in picked if not hit.direct), key=by_time, reverse=True
+            dynamics_rank = {
+                hit.node_id: position
+                for position, hit in enumerate(dynamics_order, start=1)
+            }
+            time_rank = {
+                hit.node_id: position
+                for position, hit in enumerate(
+                    sorted(picked, key=by_time, reverse=True), start=1
+                )
+            }
+            picked.sort(
+                key=lambda hit: (
+                    (1.0 - dynamics_weight) * time_rank[hit.node_id]
+                    + dynamics_weight * dynamics_rank[hit.node_id],
+                    -by_time(hit).timestamp(),
+                    hit.node_id,
+                )
             )
-            return direct_lane + graph_lane
-        # night18 T1：lane 内排序融合动力学权重。排序分 = (1−λ)·时间秩
-        # + λ·动力学秩（秩小者优先，同分回落时间降序）；动力学秩按
-        # D = (reserve mass, 有效权重峰值) 词典序派生——mass 是扩散回
-        # 稳质量（转移质量本身由 weight×retention 组成），有效权重峰
-        # 值作 mass 持平时的次级键。lane 归属与 direct 语义不变，读路
-        # 径零突变（_read_frame 照旧回滚）。
-        dynamics_order = sorted(
-            picked,
-            key=lambda hit: (
-                -hit.score,
-                -self._peak_effective_weight(hit.node_id),
-                hit.node_id,
-            ),
-        )
-        dynamics_rank = {
-            hit.node_id: position
-            for position, hit in enumerate(dynamics_order, start=1)
-        }
-        time_rank = {
-            hit.node_id: position
-            for position, hit in enumerate(
-                sorted(picked, key=by_time, reverse=True), start=1
-            )
-        }
-        picked.sort(
-            key=lambda hit: (
-                (1.0 - dynamics_weight) * time_rank[hit.node_id]
-                + dynamics_weight * dynamics_rank[hit.node_id],
-                -by_time(hit).timestamp(),
-                hit.node_id,
-            )
-        )
         direct_lane = [hit for hit in picked if hit.direct]
         graph_lane = [hit for hit in picked if not hit.direct]
-        return direct_lane + graph_lane
+        hits = direct_lane + graph_lane
+        # 诊断留据（recall-freeze 阶段5.1）：截断/超预算升 INFO，正常
+        # DEBUG（采样与级别可控——普通消息不产生过量日志）
+        elapsed_ms = (time.monotonic() - started) * 1000.0
+        over_budget = elapsed_ms > self.config.recall_budget_ms
+        truncated = bool(outcome.truncated) if outcome else False
+        stop_reason = outcome.stop_reason if outcome else "no_seeds"
+        self.last_recall = RecallDiagnostics(
+            source=source, query_type=_query_type(text),
+            seed_count_before=seed_count_before,
+            seed_count_after=len(seeds),
+            pops=outcome.pops if outcome else 0,
+            pushes=outcome.pushes if outcome else 0,
+            peak_heap=outcome.peak_heap if outcome else 0,
+            elapsed_ms=elapsed_ms,
+            truncated=truncated,
+            stop_reason=stop_reason,
+            hit_count=len(hits),
+            over_budget=over_budget,
+        )
+        log_fn = logger.info if (truncated or over_budget) else logger.debug
+        log_fn(
+            "recall source=%s query=%s seeds=%d->%d pops=%d pushes=%d"
+            " peak_heap=%d elapsed=%.1fms truncated=%s stop=%s hits=%d",
+            source, _query_type(text), seed_count_before, len(seeds),
+            self.last_recall.pops, self.last_recall.pushes,
+            self.last_recall.peak_heap, elapsed_ms, truncated,
+            stop_reason, len(hits),
+        )
+        return hits
 
     def _dense_seeds(self, query: tuple[float, ...]) -> dict[int, float]:
         """各 turn 的 user/assistant 向量与 query 的最大点积（L2 下即余弦）。"""
@@ -1499,8 +1618,36 @@ class MemoryEngine:
     def _recall_seeds(
         self, query_text: str, query: tuple[float, ...]
     ) -> dict[int, float]:
-        """种子构造（night19-sparse-bm25，本轮唯一读路径改动面）：
-        dense 通道 + 词项通道的融合面。
+        """种子构造出口（recall-freeze-remediation 阶段2）：融合面完成后
+        统一执行 top-K 截断——dense/sparse 两通道语义一致（截断只在
+        _recall_seeds_fused 的唯一出口之后、进扩散之前，不在通道内各自
+        截断）。按 seed value 降序、node_id 稳定次序取前 K；被截种子的
+        direct 判定按截断后种子集（seed>0 规则不变）。原始/截断后
+        seed_count 记 self._last_seed_count_before 与诊断日志；K 非法
+        （<1）fail-loud（MemoryConfig.validate 已挡，此处双保险）。"""
+
+        seeds = self._recall_seeds_fused(query_text, query)
+        before = len(seeds)
+        self._last_seed_count_before = before
+        k = self.config.recall_seed_top_k
+        if k < 1:
+            raise ValueError(
+                f"recall_seed_top_k must be >= 1, got {k}")
+        if before <= k:
+            return seeds
+        ordered = sorted(seeds.items(), key=lambda kv: (-kv[1], kv[0]))
+        truncated = dict(ordered[:k])
+        logger.info(
+            "recall seeds top-K 截断：%d -> %d（K=%d，值降序 node_id 稳定）",
+            before, len(truncated), k,
+        )
+        return truncated
+
+    def _recall_seeds_fused(
+        self, query_text: str, query: tuple[float, ...]
+    ) -> dict[int, float]:
+        """种子融合面（night19-sparse-bm25）：dense 通道 + 词项通道的
+        融合计算（原 _recall_seeds 主体，top-K 截断移驻出口包装层）。
 
         sparse_weight=0（关）：seed = _dense_seeds 原始余弦，与 night18
         逐位一致（零回归基线）。sparse_weight>0（开，默认）：seed =
@@ -1578,12 +1725,42 @@ class MemoryEngine:
 
         回注分布用种子的归一化副本（初始残差仍按原始余弦强度），
         保证每轮 settle 的出质量恰为 (1-restart)·v，步进收缩必收敛。
-        """
+
+        recall-freeze-remediation 预算面（阶段1，协作式熔断）：
+        - monotonic 起算，每 _DIFFUSION_TIME_CHECK_POPS 次 pop 或
+          _DIFFUSION_TIME_CHECK_PUSHES 次 push 查一次 wall-clock，超
+          recall_budget_ms 即停（stop_reason=budget_timeout）；
+        - 有效 pop 上限 recall_max_pops（stop_reason=pop_limit，取代
+          旧 100_000 防御常数——同一熔断面，无第二条无限 heap 路径）；
+        - 每次 heappush 前查 recall_max_heap_items，触顶即停止本 pop
+          后续传播（不把 addition 继续写入 residual 积压），被截断的
+          传播质量记 discarded_mass（stop_reason=heap_limit）；
+        - 残差总量收敛判据改增量 residual_mass（O(1)），低频 fsum 校
+          准挂时间检查节拍 + 收敛域内一次精确复核——禁止每 pop 全量
+          fsum（O(S)/pop 冻结成因之一）；
+        - 达到任一预算：停扩散、返回已有 reserve、记结构化 outcome
+          （self.last_diffusion），不抛异常不写库；recall 层照常按
+          score 取有限 hits。
+
+        diffusion_impl="optimized"（阶段3方案A近似）：回注不再逐 pop
+        遍历全部种子，累积 scalar 回注池、每 _OPTIMIZED_RESEED_BATCH_POPS
+        次 pop 向当前残差 top-K 种子按 π 比例批量结算一次（动力学近似
+        偏离与对拍证据记 docs/memory.md；默认 "legacy"
+        逐位同旧）。"""
 
         restart = self.config.restart if restart is None else restart
         tolerance = self.config.tolerance if tolerance is None else tolerance
         if not seed:
+            self.last_diffusion = DiffusionOutcome(
+                seed_count=0, pops=0, pushes=0, peak_heap=0,
+                elapsed_ms=0.0, truncated=False, stop_reason="empty_seeds",
+            )
             return {}
+        started = time.monotonic()
+        budget_ms = self.config.recall_budget_ms
+        max_pops = self.config.recall_max_pops
+        max_heap_items = self.config.recall_max_heap_items
+        impl_optimized = self.config.diffusion_impl == "optimized"
         total_seed = math.fsum(seed.values())
         reseed = (
             {node: value / total_seed for node, value in seed.items()}
@@ -1591,33 +1768,146 @@ class MemoryEngine:
             else {}
         )
         residual = dict(seed)
+        # 增量残差总量（禁止每 pop 全量 fsum；低频校准防漂移）
+        residual_mass = total_seed
         reserve: dict[int, float] = {}
         heap = [(-value, node) for node, value in seed.items()]
         heapq.heapify(heap)
-        pushes = 0
+        peak_heap = len(heap)
+        pops = pushes = 0
+        since_time_check = 0
+        since_push_check = 0
+        discarded = 0.0
+        reseed_pool = 0.0  # optimized：待批量结算的 scalar 回注池
+        pops_since_flush = 0
+        truncated = False
+        stop_reason = "heap_exhausted"
         while heap:
-            if math.fsum(residual.values()) <= tolerance:
+            if residual_mass <= tolerance:
+                # 收敛域内精确复核：增量判据触发后以 fsum 定夺（防漂移
+                # 提前收敛）；复核通过即收敛退出
+                exact_mass = math.fsum(residual.values())
+                residual_mass = exact_mass
+                if exact_mass <= tolerance:
+                    stop_reason = "converged"
+                    break
+            if (
+                since_time_check >= _DIFFUSION_TIME_CHECK_POPS
+                or since_push_check >= _DIFFUSION_TIME_CHECK_PUSHES
+            ):
+                if time.monotonic() - started >= budget_ms / 1000.0:
+                    stop_reason, truncated = "budget_timeout", True
+                    break
+                since_time_check = 0
+                since_push_check = 0
+                # 低频校准：重同步增量残差总量（浮点误差可接受范围）
+                residual_mass = math.fsum(residual.values())
+            if pops >= max_pops:
+                stop_reason, truncated = "pop_limit", True
                 break
             _neg, node = heapq.heappop(heap)
+            pops += 1
+            since_time_check += 1
             value = residual.pop(node, 0.0)
+            residual_mass -= value
             if value <= 0.0:
                 continue  # 陈旧堆项（已被更大残差取代）
             reserve[node] = reserve.get(node, 0.0) + restart * value
             propagated = (1.0 - restart) * value
             transitions, unspread = self._transitions(node)
+            # 沿边传播：每次 heappush 前查堆上限，触顶即停本 pop 传播
+            spread_mass = 0.0
+            heap_breached = len(heap) >= max_heap_items
             for target, probability in transitions:
+                if heap_breached:
+                    break
                 addition = propagated * probability
                 if addition != 0.0:
                     residual[target] = residual.get(target, 0.0) + addition
+                    residual_mass += addition
+                    spread_mass += addition
                     heapq.heappush(heap, (-residual[target], target))
-            for target, probability in reseed.items():
-                addition = propagated * unspread * probability
-                if addition != 0.0:
-                    residual[target] = residual.get(target, 0.0) + addition
-                    heapq.heappush(heap, (-residual[target], target))
-            pushes += 1
-            if pushes >= 100_000:  # 防御性熔断（toy 规模不会触达）
+                    pushes += 1
+                    since_push_check += 1
+                    if len(heap) > peak_heap:
+                        peak_heap = len(heap)
+                    heap_breached = len(heap) >= max_heap_items
+            if heap_breached:
+                stop_reason, truncated = "heap_limit", True
+                discarded += propagated - spread_mass
                 break
+            if impl_optimized:
+                # 方案A：累积 scalar 回注池，批量向当前残差 top-K 种子
+                # 按 π 比例结算（近似——记录在案，非等价优化）
+                reseed_pool += propagated * unspread
+                pops_since_flush += 1
+                if pops_since_flush >= _OPTIMIZED_RESEED_BATCH_POPS:
+                    if reseed_pool > 0.0:
+                        flush_total = reseed_pool
+                        reseed_pool = 0.0
+                        selected = sorted(
+                            reseed,
+                            key=lambda n: (-residual.get(n, 0.0), n),
+                        )[:_OPTIMIZED_RESEED_TOP_K]
+                        weight = math.fsum(reseed[n] for n in selected)
+                        flushed_mass = 0.0
+                        flush_breached = len(heap) >= max_heap_items
+                        for target in selected:
+                            if flush_breached:
+                                break
+                            addition = flush_total * reseed[target] / weight
+                            residual[target] = (
+                                residual.get(target, 0.0) + addition
+                            )
+                            residual_mass += addition
+                            flushed_mass += addition
+                            heapq.heappush(heap, (-residual[target], target))
+                            pushes += 1
+                            since_push_check += 1
+                            if len(heap) > peak_heap:
+                                peak_heap = len(heap)
+                            flush_breached = len(heap) >= max_heap_items
+                        if flush_breached:
+                            stop_reason, truncated = "heap_limit", True
+                            discarded += flush_total - flushed_mass
+                            break
+                    pops_since_flush = 0
+            else:
+                # legacy：逐 pop 向全部种子回注（原版语义）
+                reseed_mass = 0.0
+                heap_breached = len(heap) >= max_heap_items
+                for target, probability in reseed.items():
+                    if heap_breached:
+                        break
+                    addition = propagated * unspread * probability
+                    if addition != 0.0:
+                        residual[target] = (
+                            residual.get(target, 0.0) + addition
+                        )
+                        residual_mass += addition
+                        reseed_mass += addition
+                        heapq.heappush(heap, (-residual[target], target))
+                        pushes += 1
+                        since_push_check += 1
+                        if len(heap) > peak_heap:
+                            peak_heap = len(heap)
+                        heap_breached = len(heap) >= max_heap_items
+                if heap_breached:
+                    stop_reason, truncated = "heap_limit", True
+                    discarded += propagated * unspread - reseed_mass
+                    break
+        if reseed_pool > 0.0:
+            # optimized：退出时未结算的回注池记放弃质量
+            discarded += reseed_pool
+        elapsed_ms = (time.monotonic() - started) * 1000.0
+        if not truncated and residual_mass > tolerance:
+            discarded += residual_mass  # 堆耗尽仍未结算的存量残差（同旧版静默放弃）
+        self.last_diffusion = DiffusionOutcome(
+            seed_count=len(seed), pops=pops, pushes=pushes,
+            peak_heap=peak_heap, elapsed_ms=elapsed_ms,
+            truncated=truncated, stop_reason=stop_reason,
+            discarded_mass=discarded, residual_mass=residual_mass,
+        )
         return reserve
 
     # ── 注入文案（照搬 engine._context_block 两段式）─────────────

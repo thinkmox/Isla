@@ -27,6 +27,13 @@ class MemoryBreaker:
     """embedding 故障熔断器：连续失败达阈值 → 冷却期内跳过召回/commit，
     冷却过后放行试探（试探失败重新开门，成功清零回关闭态）。clock 可注入
     单调时钟，供离线测试逐值快进。
+
+    慢调用面（recall-freeze-remediation 阶段4.2）：record_slow 记扩散
+    预算事件（budget_timeout/pop_limit/heap_limit/elapsed_over_budget），
+    连续达 slow_failures 阈值 → slow_cooldown_s 短暂冷却，冷却期内只跳
+    过 recall（allow_recall），**不阻塞正常对话和 commit**（allow 只反映
+    embedding 故障面，语义不变）；冷却过后放行试探，一次不慢的完整召回
+    （record_recall_success）清零慢计数并关门。
     """
 
     def __init__(
@@ -34,12 +41,18 @@ class MemoryBreaker:
         failures: int = _MEMORY_BREAKER_FAILURES,
         cooldown_s: float = _MEMORY_BREAKER_COOLDOWN_S,
         clock=time.monotonic,
+        slow_failures: int = 3,
+        slow_cooldown_s: float = 60.0,
     ) -> None:
         self._threshold = failures
         self._cooldown_s = cooldown_s
         self._clock = clock
         self._failures = 0
         self._open_until = 0.0
+        self._slow_threshold = slow_failures
+        self._slow_cooldown_s = slow_cooldown_s
+        self._slow_count = 0
+        self._slow_open_until = 0.0
 
     def record_success(self) -> None:
         self._failures = 0
@@ -57,6 +70,36 @@ class MemoryBreaker:
         if self._clock() >= self._open_until:
             return True
         return False
+
+    def record_slow(self, reason: str = "") -> None:
+        """记一次慢调用事件；连续达阈值 → 短暂冷却（只跳过 recall）。"""
+        self._slow_count += 1
+        if self._slow_count >= self._slow_threshold:
+            self._slow_open_until = self._clock() + self._slow_cooldown_s
+            logger.warning(
+                "记忆慢调用熔断开门（%s 连续 %d 次），冷却 %.0fs 内只跳过召回",
+                reason or "slow_recall", self._slow_count,
+                self._slow_cooldown_s,
+            )
+
+    def record_recall_success(self) -> None:
+        """一次不慢的完整召回：清零慢计数并关慢调用门（试探成功语义）。"""
+        self._slow_count = 0
+        self._slow_open_until = 0.0
+
+    def slow_cooling(self) -> bool:
+        """慢调用冷却期内为 True（观测面）。"""
+        return (
+            self._slow_open_until != 0.0
+            and self._clock() < self._slow_open_until
+        )
+
+    def allow_recall(self) -> bool:
+        """召回专用门：embedding 熔断与慢调用冷却任一开门即拒绝；
+        commit 路径继续用 allow()（慢冷却不影响 commit）。"""
+        if self.slow_cooling():
+            return False
+        return self.allow()
 
 
 # turn.scratch 中暂存 pre-turn 召回 hits 的键（recall→commit evidence
@@ -76,13 +119,14 @@ class MemoryPlugin(Plugin):
         self.breaker = MemoryBreaker()
 
     async def before_turn(self, turn: TurnHandle) -> None:
-        if not self.breaker.allow():
-            logger.debug("记忆熔断冷却期内，本轮跳过召回")
+        if not self.breaker.allow_recall():
+            logger.debug("记忆熔断冷却期内（embedding 或慢调用），本轮跳过召回")
             return
         try:
             hits = self._engine.recall(turn.msg.content)
             turn.ctx["memory_block"] = self._engine.context_block(hits)
             self.breaker.record_success()
+            self._settle_slow_call(hits)
             # hits 暂存本回合 scratch，供 after_turn 构造 commit evidence
             turn.scratch[_SCRATCH_HITS_KEY] = hits
         except Exception as e:
@@ -100,6 +144,21 @@ class MemoryPlugin(Plugin):
                 )
         except Exception as e:
             logger.warning(f"recall usage 记录失败（不影响回合）: {e}")
+
+    def _settle_slow_call(self, hits) -> None:
+        """按引擎诊断结算慢调用面（recall-freeze 阶段4.2）：截断或
+        wall-clock 超预算 → record_slow（连续达阈值开短冷却，只跳过
+        recall）；一次不慢的完整召回 → 清零慢计数。引擎无诊断面
+        （duck-typed FakeEngine）时静默跳过，不影响既有容错语义。"""
+        diag = getattr(self._engine, "last_recall", None)
+        if diag is None or getattr(diag, "disabled", False):
+            return
+        if diag.truncated:
+            self.breaker.record_slow(diag.stop_reason)
+        elif getattr(diag, "over_budget", False):
+            self.breaker.record_slow("elapsed_over_budget")
+        else:
+            self.breaker.record_recall_success()
 
     async def after_turn(self, turn: TurnHandle) -> None:
         hits = turn.scratch.pop(_SCRATCH_HITS_KEY, None)  # 消费后即清

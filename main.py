@@ -422,11 +422,21 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
                 def _v2_recall_readend(query: str) -> str:
                     # 真实 recall 钩子读端（query=命中心事文本）：记忆
                     # 引擎召回闭包；memory 未装配/召回失败 → 空=无钩
-                    # 子（宁可没有关联，不许编造关联）
+                    # 子（宁可没有关联，不许编造关联）。
+                    # recall-freeze 阶段4.3：与普通聊天共享同一 breaker
+                    # （loop._memory_breaker 即 MemoryPlugin.breaker）与
+                    # 同一引擎内预算（engine.recall 内生效）——慢调用冷
+                    # 却期主动探索跳过召回，不得重复击穿。
                     if memory is None:
                         return ""
+                    breaker = getattr(loop, "_memory_breaker", None)
+                    if breaker is not None and not breaker.allow_recall():
+                        logger.info(
+                            "wake recall 读端：记忆熔断冷却中，按无钩子跳过")
+                        return ""
                     try:
-                        hits = memory.recall(str(query or ""), limit=3)
+                        hits = memory.recall(
+                            str(query or ""), limit=3, source="wake")
                         return memory.context_block(hits) if hits else ""
                     except Exception as e:
                         logger.warning(

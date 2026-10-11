@@ -64,7 +64,26 @@ class MemoryConfig:
     night20 逐位一致）；True 开（命中 hit 的 own hub 全体成员聚成一
     张事件卡注入——只聚合注入层，recall 返回的 turn 级 hits 与排序
     语义不动）。cap = event_card_max_members（≥1）。默认值使全套既有
-    测试零改动通过。"""
+    测试零改动通过。
+
+    recall 安全五键为 recall-freeze-remediation 追加（读路径预算面，
+    非原版动力学；见 PLAN-recall-freeze-remediation.md）：
+    - recall_enabled：召回总闸。False 时 engine.recall 直接返回空
+      hits（日志 stop_reason=disabled），只影响 recall，不影响
+      memory commit/会话记录；wake/exploration 读端共用引擎同一开
+      关，不存在绕过面。
+    - recall_budget_ms：单次扩散 wall-clock 预算（>0）；超时停止扩
+      散返回已收集 reserve（stop_reason=budget_timeout）。
+    - recall_max_pops：单次扩散有效 pop 上限（>0）；替代旧 100_000
+      防御常数（同一熔断面，不再有第二条无限 heap 路径）。
+    - recall_max_heap_items：堆条目硬上限（>seed_top_k）；每次
+      heappush 前检查，触顶即停止后续传播，被截断传播质量记
+      discarded_mass（stop_reason=heap_limit）。
+    - recall_seed_top_k：种子 top-K 截断宽度（≥1），在 _recall_seeds
+      出口（融合完成后、进扩散前）统一执行，direct 语义不变。
+    diffusion_impl 为阶段3回滚键："legacy"（原版逐 pop 全种子回注，
+    逐位同旧）|"optimized"（方案A批量回注近似，须过对拍证据才可切，
+    默认 legacy）。默认值使既有测试零改动通过。"""
 
     restart: float = 0.25
     tolerance: float = 1e-7
@@ -81,6 +100,12 @@ class MemoryConfig:
     recall_limit: int = 40
     event_card_enabled: bool = True
     event_card_max_members: int = 6
+    recall_enabled: bool = True
+    recall_budget_ms: float = 1000.0
+    recall_max_pops: int = 20000
+    recall_max_heap_items: int = 200000
+    recall_seed_top_k: int = 64
+    diffusion_impl: str = "legacy"
     memory_db_path: str = MEMORY_DB_PATH
 
     def validate(self) -> None:
@@ -108,8 +133,64 @@ class MemoryConfig:
             raise ValueError("recall_limit must be in [1, 40]")
         if self.event_card_max_members < 1:
             raise ValueError("event_card_max_members must be >= 1")
+        # recall 安全五键（recall-freeze-remediation 阶段0/1/2 校验面）
+        if self.recall_budget_ms <= 0.0:
+            raise ValueError("recall_budget_ms must be positive")
+        if self.recall_max_pops < 1:
+            raise ValueError("recall_max_pops must be >= 1")
+        if self.recall_max_heap_items < 1:
+            raise ValueError("recall_max_heap_items must be >= 1")
+        if self.recall_seed_top_k < 1:
+            raise ValueError("recall_seed_top_k must be >= 1")
+        if self.recall_max_heap_items <= self.recall_seed_top_k:
+            raise ValueError(
+                "recall_max_heap_items must be > recall_seed_top_k")
+        if self.diffusion_impl not in ("legacy", "optimized"):
+            raise ValueError(
+                "diffusion_impl must be 'legacy' or 'optimized'")
         if not self.memory_db_path:
             raise ValueError("memory_db_path cannot be empty")
+
+
+@dataclass(frozen=True)
+class DiffusionOutcome:
+    """单次 residual_push 扩散的预算结算与诊断（recall-freeze 阶段1）。
+
+    stop_reason：converged（残差收敛）/heap_exhausted（堆耗尽，存量残差
+    同旧版静默放弃）/budget_timeout/pop_limit/heap_limit（三者截断，
+    truncated=True）/empty_seeds。discarded_mass 为截断放弃的传播质量；
+    residual_mass 为退出时未结算残差（converged 时 ≈0）。"""
+
+    seed_count: int
+    pops: int
+    pushes: int
+    peak_heap: int
+    elapsed_ms: float
+    truncated: bool
+    stop_reason: str
+    discarded_mass: float = 0.0
+    residual_mass: float = 0.0
+
+
+@dataclass(frozen=True)
+class RecallDiagnostics:
+    """单次 recall 的诊断留据（recall-freeze 阶段5.1），挂在
+    engine.last_recall 供插件/breaker 消费；日志由引擎按级别输出。"""
+
+    source: str
+    query_type: str
+    seed_count_before: int
+    seed_count_after: int
+    pops: int
+    pushes: int
+    peak_heap: int
+    elapsed_ms: float
+    truncated: bool
+    stop_reason: str
+    hit_count: int
+    disabled: bool = False
+    over_budget: bool = False
+    error: str = ""
 
 
 @dataclass
