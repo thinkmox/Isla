@@ -281,6 +281,16 @@ class Config:
     # affect_enabled=true 才 active（乘数生效 effective_cap=ceil(
     # base×m)）——active 是 owner 显式翻键，影子期至少一周。
     pace_shadow: bool = True
+    # 主体性状态层总闸（PLAN-subjectivity-state）：反应 admission 落
+    # self_states、ConcernStack 读取 active/simmering、复盘建状态、
+    # 表达后 mark_expressed 与回应记录的共同门——默认关=状态层零装
+    # 配零回归；自然表达器另受下一键独立控制。
+    self_state_enabled: bool = False
+    # 自然表达器总闸（PLAN-subjectivity-state 阶段 3）：wake/探索分
+    # 享默认路径换 self_expression 自然生成 + 发送前机械质量检查
+    # （拒绝=不发送不重写，生成异常回退旧模板）；默认关=既有模板路
+    # 径逐位同旧（SHARE_TEMPLATE 降级为关态路径/开态回退）。
+    natural_expression_enabled: bool = False
 
     @classmethod
     def load(cls, path: str | Path = "config.json") -> Config:
@@ -401,6 +411,9 @@ class Config:
             push_reply_window_hours=data.get(
                 "push_reply_window_hours", 24),
             pace_shadow=data.get("pace_shadow", True),
+            self_state_enabled=data.get("self_state_enabled", False),
+            natural_expression_enabled=data.get(
+                "natural_expression_enabled", False),
         )
 
 
@@ -427,6 +440,7 @@ _BOOL_KEYS = (
     "persona_evolution_enabled", "persona_drift_watch_enabled",
     "exploration_enabled", "exploration_independent_interest_enabled",
     "expression_v2_enabled", "affect_enabled", "pace_shadow",
+    "self_state_enabled", "natural_expression_enabled",
 )
 # 正整数键（consolidation_every_turns / wake_daily_cap /
 # wake_serendipity_every / schedule_cooldown_seconds /

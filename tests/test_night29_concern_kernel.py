@@ -71,20 +71,21 @@ class TestSources:
             recents_readend=lambda: ["用户说他最近在写论文"],
         )
         concerns = stack.refresh(now=BASE)
+        # 新优先级契约（PLAN）：intent(1.0) > recent(0.8) > interest(0.6)
         assert [c["kind"] for c in concerns] == [
-            "exploration_intent", "interest_keyword", "recent_topic"]
+            "exploration_intent", "recent_topic", "interest_keyword"]
         intent = concerns[0]
         assert intent["concern_id"] == "exploration_intent:i1"
         assert intent["text"] == "推荐算法如何塑造审美"
         assert intent["source_ref"] == "i1"
         assert intent["base_priority"] == 1.0
         assert intent["updated_at"] == BASE
-        assert concerns[1]["base_priority"] == 0.8
-        assert concerns[1]["source_ref"] == "self:interests"
-        assert concerns[1]["updated_at"] is None  # 兴趣无锚不衰减
-        assert concerns[2]["base_priority"] == 0.6
-        assert concerns[2]["source_ref"] == "session:recent"
-        assert concerns[2]["text"] == "用户说他最近在写论文"
+        assert concerns[1]["base_priority"] == 0.8  # 用户明确近期话题
+        assert concerns[1]["source_ref"] == "session:recent"
+        assert concerns[1]["updated_at"] is None  # 话题无锚不衰减
+        assert concerns[2]["base_priority"] == 0.6  # 稳定兴趣关键词
+        assert concerns[2]["source_ref"] == "self:interests"
+        assert concerns[2]["text"] == "机器学习"
 
     def test_readend_exception_fail_open_skips_source(self):
         def _boom():
@@ -141,7 +142,7 @@ class TestDecay:
     def test_no_anchor_no_decay(self):
         c = _concern(updated_at=None)
         assert decay_priority(c, now=BASE + 1000 * HOUR,
-                              half_life_hours=72) == 0.8
+                              half_life_hours=72) == 0.6
 
     def test_refresh_applies_decay_from_created_at(self):
         stack = _stack(
@@ -157,7 +158,7 @@ class TestDecay:
         stack = _stack(interests_readend=lambda: ["常青兴趣"])
         fresh = stack.refresh(now=BASE)[0]
         later = stack.refresh(now=BASE + 1000 * HOUR)[0]
-        assert fresh["priority"] == later["priority"] == 0.8
+        assert fresh["priority"] == later["priority"] == 0.6
 
     def test_nonpositive_half_life_rejected(self):
         with pytest.raises(ValueError, match="half_life_hours"):

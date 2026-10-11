@@ -48,10 +48,14 @@ MIN = 60.0
 CLEAN_DRAFT = "我最近一直在想推荐算法。刚刷到一条相关的，跟我想的不太一样。"
 SUMMARY_DRAFT = "这篇文章介绍了推荐算法的最新进展。"
 GOOD_REACTION = ("<entry_reaction>\n"
+                 "noticed: yes\n"
                  "noticed_why: 它正面撞上了我在想的算法透明度问题\n"
                  "stance: 我觉得它的说法太乐观了\n"
                  "doubt: 它没给出任何数据来源\n"
-                 "share_worthy: yes\n</entry_reaction>")
+                 "memory_link: none\n"
+                 "related_memory_ids: \n"
+                 "continue_thinking: yes\n"
+                 "expression_motive: self_reaction\n</entry_reaction>")
 
 
 class V2Provider:
@@ -412,9 +416,11 @@ _REFLECTION = ("<exploration_reflection>\ninitial_belief: 我原来以为只是�
                "result_kind: world_knowledge\nmemory_candidate: 论文实验问题\n"
                "persona_candidate: \nshare_suggestion: \n</exploration_reflection>")
 _SHARE_YES = ("<exploration_share>\nshare: yes\naudience: user\n"
-              "timeliness: now\nreason: 与用户的论文困境直接相关\n"
-              "opening: 我想到一个可能\ncconfidence: high\n"
-              "</exploration_share>").replace("cconfidence", "confidence")
+              "timeliness: now\n"
+              "motivation: practical_relevance\n"
+              "relation_strength: weak\n"
+              "opening_angle: 我想到一个可能\nconfidence: high\n"
+              "</exploration_share>")
 
 
 class _FakeService:

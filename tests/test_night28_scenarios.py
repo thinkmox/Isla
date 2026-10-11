@@ -113,8 +113,9 @@ _REFLECTION = (
     "</exploration_reflection>")
 
 _SHARE_YES = ("<exploration_share>\nshare: yes\naudience: user\n"
-              "timeliness: now\nreason: 与用户的论文项目直接相关\n"
-              "opening: 从之前聊到的实验说起\nconfidence: high\n"
+              "timeliness: now\nmotivation: practical_relevance\n"
+              "relation_strength: weak\n"
+              "opening_angle: 从之前聊到的实验说起\nconfidence: high\n"
               "</exploration_share>")
 
 _SHARE_NO = _SHARE_YES.replace("share: yes", "share: no")
@@ -554,7 +555,11 @@ def test_traceable_chain_demo(tmp_path):
     assert reflection["belief_change"].startswith("判断改变")
     decision = store.list_share_decisions(intent["intent_id"])[0]
     assert decision["share"] == 1
-    assert "论文项目" in decision["reason"]  # 为什么分享
+    # 七字段决策的审计留痕：动机+关联组装进 reason（share_reason 五键
+    # 不为空，可推演「为什么分享」）
+    assert decision["motivation"] == "practical_relevance"
+    assert decision["relation_strength"] == "weak"
+    assert "motivation=practical_relevance" in decision["reason"]
     assert len(plugin._ctx.bus.published) == 1
     # ④ 长期候选：复盘产出的记忆候选带来源；候选行可创建并全链溯源
     assert reflection["memory_candidate"]["source_kind"] == "external"

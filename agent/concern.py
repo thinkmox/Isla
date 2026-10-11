@@ -1,12 +1,14 @@
-"""心事栈读模型（night29-concern-kernel，纯函数零落库）。
+"""候选注意源栈读模型（night29-concern-kernel；PLAN-subjectivity-state
+改造为候选注意源，纯函数零落库）。
 
-主动表达轮的第一道闸（PLAN-subjective-expression §1）：「心事」=
-此刻在想的少数几件事；内容只有撞上心事才可分享，沉默是默认态——
-「心事在先，内容在后」。本模块是**纯读模型**：每次 refresh 现算、
-零落库、零 LLM——供源三类读端全部构造参闭包注入（exploration 活
-跃意图 / SELF 兴趣节关键词 / 近期用户消息，main 装配归后续步骤）；
-匹配是确定性机械函数（keyword casefold 子串 + 字符二元组 Jaccard
-阈值），LLM 的判断力留给反应阶段（night29-reaction-record）。
+主动表达轮的第一道闸：「心事栈」改称**候选注意源**——栈内条目只是
+候选（Isla 可能正在想的事），内容撞上候选只说明相关，不代表正在想
+它；命中后必须经 reaction/admission 才可能表达，沉默是默认态。本模
+块是**纯读模型**：每次 refresh 现算、零落库、零 LLM——供源四类读
+端全部构造参闭包注入（self_state 自我状态 / exploration 活跃意图 /
+SELF 兴趣节关键词 / 近期用户消息，main 装配归装配点）；匹配是确定
+性机械函数（keyword casefold 子串 + 字符二元组 Jaccard 阈值），LLM
+的判断力留给反应阶段（night29-reaction-record）。
 
 - 衰减：priority = base(kind) × 2^(-age_hours/half_life)；无时间
   锚按 age=0 不衰减（兴趣/话题由读端自身限定「近期」范围）。
@@ -24,13 +26,19 @@ from typing import Callable, Optional
 
 logger = logging.getLogger(__name__)
 
-# kind 枚举与基准优先级（§1：探索意图最高 / 兴趣关键词次之 / 近期
-# 话题最低——契约一次定准，后续步骤零改）
-KINDS = ("exploration_intent", "interest_keyword", "recent_topic")
+# kind 枚举与基准优先级（PLAN-subjectivity-state ConcernStack 改造：
+# 心事栈改称「候选注意源」——命中只说明候选相关，不代表正在想它，
+# 命中后必须经 reaction/admission；优先级=active 自我状态 > simmering
+# 自我状态 > 未完成探索意图 > 用户明确近期话题 > 稳定兴趣关键词 >
+# 随机内容——契约一次定准）
+KINDS = ("self_state_active", "self_state_simmering", "exploration_intent",
+         "recent_topic", "interest_keyword")
 BASE_PRIORITY = {
+    "self_state_active": 1.4,
+    "self_state_simmering": 1.2,
     "exploration_intent": 1.0,
-    "interest_keyword": 0.8,
-    "recent_topic": 0.6,
+    "recent_topic": 0.8,
+    "interest_keyword": 0.6,
 }
 
 # 栈上限（工程宽容，§1）
@@ -90,15 +98,16 @@ def decay_priority(concern: dict, now: float, half_life_hours: float) -> float:
 
 
 def screen(text, stack, threshold: float) -> list:
-    """筛选纯函数：内容文本 → 命中心事列表（保持栈序）。
+    """筛选纯函数：内容文本 → 命中候选注意源列表（保持栈序，每个命
+    中项带 ``score`` 匹配分：keyword 类=1.0，Jaccard 类=相似度值）。
 
-    keyword 类 = casefold 子串命中；intent/topic 类 = 字符二元组
-    Jaccard ≥ threshold（边界含：恰等于 threshold 命中）。空文本/
-    空栈 → []（沉默是默认态）。threshold 出域 (0,1] → ValueError
-    fail-loud（=0 时 Jaccard 恒命中、>1 恒不命中，都违背「撞上心
-    事才开口」语义）。匹配分数不入返回值——筛选只回答「撞上哪件
-    心事」，命中强度语义归反应阶段。
-    """
+    **筛选只产生候选**：分数与 source_ref 供决策与审计，命中本身不
+    得直接生成表达（PLAN ConcernStack 改造红线——命中后必须经
+    reaction/admission）。keyword 类 = casefold 子串命中；其余类 =
+    字符二元组 Jaccard ≥ threshold（边界含：恰等于 threshold 命中）。
+    空文本/空栈 → []（沉默是默认态）。threshold 出域 (0,1] →
+    ValueError fail-loud（=0 时 Jaccard 恒命中、>1 恒不命中，都违背
+    「候选相关」语义）。"""
 
     t = float(threshold)
     if not 0 < t <= 1:
@@ -112,27 +121,37 @@ def screen(text, stack, threshold: float) -> list:
     for concern in stack:
         if concern["kind"] == "interest_keyword":
             if concern["text"].casefold() in content:
-                matched.append(concern)
-        elif _jaccard(content_grams,
-                      _bigrams(concern["text"])) >= t:
-            matched.append(concern)
+                matched.append(dict(concern, score=1.0))
+        else:
+            score = _jaccard(content_grams,
+                             _bigrams(concern["text"]))
+            if score >= t:
+                matched.append(dict(concern, score=score))
     return matched
 
 
 class ConcernStack:
-    """心事栈：纯读模型零落库（每次 refresh 现算）。
+    """候选注意源栈（原「心事栈」——PLAN-subjectivity-state 改造：
+    栈内条目只是**候选**，命中不代表 Isla 正在想它，命中后必须经
+    reaction/admission 才可能表达）：纯读模型零落库（每次 refresh
+    现算）。
 
-    供源三读端全部构造参闭包注入（main 装配归 night29 后续步骤，
-    本步测试直构）：
+    供源四读端全部构造参闭包注入（main 装配归装配点，本步测试直构）：
+      self_state_readend  → 自我状态列表（SelfStateStore.list_active
+        同形 dict：state_id/content/status/energy/last_updated_at）
+        ——active/simmering 状态为最高优先候选源（原「心事」语义的
+        升级：先有内部状态，外来内容才可能撞上）
       exploration_readend → 活跃意图列表（exploration.list_intents
         active_only 同形 dict：intent_id/question/created_at）
       interests_readend   → 兴趣关键词列表（persona_interests 解析
         产物同形 str 列表）
       recents_readend     → 近期用户消息文本列表（str 列表）
-    时间锚=意图 created_at（ISO→epoch）；兴趣/话题无锚不衰减。
+    时间锚=状态 last_updated_at / 意图 created_at（ISO→epoch）；兴
+    趣/话题无锚不衰减。
     """
 
-    def __init__(self, exploration_readend: Optional[Callable] = None,
+    def __init__(self, self_state_readend: Optional[Callable] = None,
+                 exploration_readend: Optional[Callable] = None,
                  interests_readend: Optional[Callable] = None,
                  recents_readend: Optional[Callable] = None,
                  half_life_hours: float = 72.0,
@@ -141,6 +160,7 @@ class ConcernStack:
         if half <= 0:
             raise ValueError(
                 f"half_life_hours 须正数（衰减数学要求），实际 {half_life_hours!r}")
+        self._self_state_readend = self_state_readend
         self._exploration_readend = exploration_readend
         self._interests_readend = interests_readend
         self._recents_readend = recents_readend
@@ -148,6 +168,35 @@ class ConcernStack:
         self._clock = clock
 
     # ── 供源（读端 fail-open：异常记 warning 跳过该源） ──────────
+
+    def _from_self_states(self) -> list:
+        if self._self_state_readend is None:
+            return []
+        try:
+            states = list(self._self_state_readend() or [])
+        except Exception as e:
+            logger.warning("[concern] self_state 读端异常（本轮跳过）: %s",
+                           e, exc_info=True)
+            return []
+        out = []
+        for state in states:
+            state = state or {}
+            content = str(state.get("content") or "").strip()
+            if not content:
+                continue
+            status = str(state.get("status") or "")
+            kind = ("self_state_active" if status == "active"
+                    else "self_state_simmering")
+            out.append({
+                "concern_id": f"self_state:"
+                              f"{state.get('state_id') or ''}",
+                "kind": kind,
+                "text": content,
+                "source_ref": str(state.get("state_id") or ""),
+                "base_priority": BASE_PRIORITY[kind],
+                "updated_at": _to_epoch(state.get("last_updated_at")),
+            })
+        return out
 
     def _from_exploration(self) -> list:
         if self._exploration_readend is None:
@@ -233,6 +282,7 @@ class ConcernStack:
         if now is None:
             now = float(self._clock())
         raw = []
+        raw.extend(self._from_self_states())
         raw.extend(self._from_exploration())
         raw.extend(self._from_interests())
         raw.extend(self._from_recents())

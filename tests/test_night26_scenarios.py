@@ -357,12 +357,19 @@ def test_scenario_f_contract_inspect():
         "targets", "governance", "wake_state", "eventmail", "clock",
         "daily_cap", "quiet_hours",
     ]
+    # subjectivity-state 轮尾部追加 self_state_store/natural_
+    # expression_enabled/user_events_readend/expression_log_path
+    # （默认 None/False/None/None=关态逐位同旧，sanction 同款演进）
     assert wake_params[8:] == ["keywords", "keywords_provider",
                                "serendipity_every", "residence_hours",
                                "expression_v2_enabled", "concern_readend",
                                "recall_readend", "concern_match_threshold",
                                "affect_store", "reaction_ttl_hours",
-                               "affect_enabled", "pace_readend"]
+                               "affect_enabled", "pace_readend",
+                               "self_state_store",
+                               "natural_expression_enabled",
+                               "user_events_readend",
+                               "expression_log_path"]
     assert inspect.signature(
         WakePlugin.__init__).parameters["keywords_provider"].default is None
     assert inspect.signature(

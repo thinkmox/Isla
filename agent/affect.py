@@ -32,16 +32,29 @@ logger = logging.getLogger(__name__)
 
 # 反应 LLM 面（独立 system 提示词——结构化任务不入戏不带 VEDA 人格，
 # drift canary 先例）：不编造、没有真实想法就如实 no。
+# PLAN-subjectivity-state 反应阶段纪律：memory_link=none 是正常结果；
+# noticed=no/不想分享都是合法诚实输出。
 REACTION_SYSTEM = (
     "你在帮自己整理对一条内容的真实反应。只依据给出的材料，"
-    "不编造记忆、不夸大；没有真实的想法就如实回答 no。"
+    "不编造记忆、不夸大；没有注意到就如实说没注意到，"
+    "没有真实想法就如实说没有，此刻不想分享也是正常结果。"
     "只输出要求的结构化块，不要多余的话。"
 )
 
 _REACTION_BLOCK_RE = re.compile(
     r"<entry_reaction>(.*?)</entry_reaction>", re.S)
+
+# 关系强度枚举（与 self_state 库同域；local 定义防模块环）
+_RELATION_STRENGTHS = ("none", "weak", "strong")
+# 表达动机枚举（PLAN 反应阶段；share 决策面同表——exploration.MOTIVATIONS
+# 同值，两处独立定义防环）
+MOTIVATIONS = ("self_reaction", "curiosity", "complaint", "discovery",
+               "practical_relevance", "memory_callback",
+               "unfinished_thought", "none")
+
 _REACTION_FIELD_RE = re.compile(
-    r"^(noticed_why|stance|doubt|share_worthy)\s*[:：]\s*(.*)$",
+    r"^(noticed|noticed_why|stance|doubt|memory_link|related_memory_ids"
+    r"|continue_thinking|expression_motive)[ \t]*[:：][ \t]*(.*)$",
     re.MULTILINE)
 
 _REACTION_SCHEMA = """
@@ -99,6 +112,10 @@ INCREMENT_CONCERN_HIT_URGE = 0.5
 INCREMENT_USER_MESSAGE_ATTACHMENT = 0.4
 INCREMENT_REPLY_URGE = 0.5
 INCREMENT_REPLY_ATTACHMENT = 0.5
+# PLAN-subjectivity-state 情绪接线：self-state energy → urge——反应
+# admission 落状态时 +0.2 urge（念头入心的冲动面；显式假设非真理，
+# NOTES 登记可按 shadow 观察调）。
+INCREMENT_STATE_ADMIT_URGE = 0.2
 
 # ── 回应归因与度量（night29-responsiveness）──────────────────────
 # ε 窗（秒）：推送注入本身与其它推送的注入按 ±ε 排除——programmatic
@@ -149,32 +166,117 @@ def _parse_iso(text: str):
     return parsed
 
 
-def build_reaction_prompt(*, title: str, summary: str, concern: str,
+def build_reaction_prompt(*, title: str, summary: str, concern: str = "",
                           recall: str = "") -> str:
-    """反应记录 prompt（纯函数）：条目+命中心事+真实 recall 钩子（可
-    为空——空时显式声明「不要编造」），要求输出 <entry_reaction> 四
-    字段结构化块。"""
+    """反应记录 prompt（纯函数，PLAN-subjectivity-state 反应阶段）：
+    条目本体 + **候选**注意源（concern 只是「此刻可能相关的念头」，
+    不再要求内容命中心事——允许毫不相干地被注意到）+ 真实 recall 钩
+    子（可为空——空时显式声明「不要编造」）。要求输出 <entry_reacti
+    on> 八字段结构化块。
+
+    纪律：memory_link=none 是正常结果；没有真实 recall 禁止编造过
+    去经历；noticed=no 不创建状态；expression_motive=none 不进入主
+    动分享。"""
 
     recall_text = str(recall or "").strip()
     if recall_text:
         recall_line = (f"此刻你真实想起的相关记忆（只可参考，不可夸"
                        f"大）：{recall_text}\n")
     else:
-        recall_line = ("此刻没有真实想起的相关记忆——不要编造任何过"
-                       "去的事。\n")
+        recall_line = ("此刻没有真实想起的相关记忆——memory_link 只能"
+                       "填 none，不要编造任何过去的事。\n")
+    concern_text = str(concern or "").strip()
+    concern_line = (f"此刻心里可能相关的一个念头（仅候选，内容完全可"
+                    f"以与它无关）：{concern_text}\n") if concern_text \
+        else ""
     return (
-        f"你最近一直在想：{concern}\n"
-        f"刚刷到一条相关的内容：《{title}》。\n"
+        f"刚刷到一条内容：《{title}》。\n"
         f"内容要点：{str(summary or '').strip() or '（无摘要）'}\n"
+        f"{concern_line}"
         f"{recall_line}"
-        "请形成你对它的反应记录，输出如下结构化块：\n"
+        "请形成你对它的真实反应，输出如下结构化块：\n"
         "<entry_reaction>\n"
-        "noticed_why: 为什么停下来看（它撞上了心事的哪一点）\n"
-        "stance: 你对它的立场，一句\n"
-        "doubt: 你对它的存疑，一句\n"
-        "share_worthy: yes 或 no（值不值得跟朋友说起）\n"
+        "noticed: yes 或 no（是否真的注意到/停下来想了）\n"
+        "noticed_why: 为什么停下来，允许「没有特别原因」\n"
+        "stance: 当前第一反应或立场，一句\n"
+        "doubt: 存疑或尚未想通的地方，可为空\n"
+        "memory_link: none、weak 或 strong（这条内容让你想到真实过去"
+        "记忆的程度）\n"
+        "related_memory_ids: 真实想起的记忆 ID，逗号分隔，可为空\n"
+        "continue_thinking: yes 或 no（是否想继续想这件事）\n"
+        "expression_motive: self_reaction、curiosity、complaint、"
+        "discovery、practical_relevance、memory_callback、"
+        "unfinished_thought 或 none（此刻想分享的真实动机）\n"
         "</entry_reaction>\n"
+        "纪律：没有真实想起的记忆时 memory_link 必须填 none 且不留记"
+        "忆 ID（宁可没有关联，不许编造关联）；expression_motive=none "
+        "表示此刻不想分享，这是正常且诚实的结果。"
     )
+
+
+def parse_entry_reaction(text: str) -> dict | None:
+    """解析反应块（fail-closed，PLAN 反应阶段八字段契约）：
+
+    - 块缺失 / noticed 非 yes|no / noticed=yes 时 noticed_why 或
+      stance 为空 / memory_link、continue_thinking、expression_motive
+      枚举外 → None（=无反应=本轮不开口，绝不静默采信）；
+    - noticed=no：其余字段宽容（可空），related_memory_ids 清空——
+      「noticed=no 不创建状态」的解析面；
+    - memory_link=none：related_memory_ids 强制清空（字段一致性——
+      none 语义就是没有记忆关联）；
+    - expression_motive=none 时 share_worthy 派生为 False（旧消费方
+      兼容字段；=none 不进入主动分享）。
+    宽容面：键值行半角/全角冒号皆可、块外噪声忽略、related_memory_
+    ids 逗号/顿号/空白分隔。"""
+
+    if not text:
+        return None
+    m = _REACTION_BLOCK_RE.search(str(text))
+    if m is None:
+        return None
+    fields = dict(_REACTION_FIELD_RE.findall(m.group(1)))
+    noticed = (fields.get("noticed") or "").strip().casefold()
+    if noticed not in ("yes", "no"):
+        return None
+    noticed_why = (fields.get("noticed_why") or "").strip()
+    stance = (fields.get("stance") or "").strip()
+    doubt = (fields.get("doubt") or "").strip()
+    memory_link = (fields.get("memory_link") or "").strip().casefold()
+    continue_thinking = (fields.get("continue_thinking") or "") \
+        .strip().casefold()
+    expression_motive = (fields.get("expression_motive") or "") \
+        .strip().casefold()
+    raw_ids = (fields.get("related_memory_ids") or "").strip()
+    memory_ids = [seg.strip() for seg in
+                  raw_ids.replace("，", ",").replace("、", ",")
+                  .split(",") if seg.strip()] if raw_ids else []
+    if noticed == "no":
+        # 没注意到：不创建状态（ids 清空），全部宽容
+        return {"noticed": False, "noticed_why": noticed_why,
+                "stance": "", "doubt": "", "memory_link": "none",
+                "related_memory_ids": [], "continue_thinking": False,
+                "expression_motive": "none", "share_worthy": False}
+    if not noticed_why or not stance:
+        return None
+    if memory_link not in _RELATION_STRENGTHS:
+        return None
+    if continue_thinking not in ("yes", "no"):
+        return None
+    if expression_motive not in MOTIVATIONS:
+        return None
+    if memory_link == "none":
+        memory_ids = []  # none 语义=无记忆关联（字段一致性）
+    return {
+        "noticed": True,
+        "noticed_why": noticed_why,
+        "stance": stance,
+        "doubt": doubt,
+        "memory_link": memory_link,
+        "related_memory_ids": memory_ids,
+        "continue_thinking": continue_thinking == "yes",
+        "expression_motive": expression_motive,
+        "share_worthy": expression_motive != "none",
+    }
 
 
 def hits_negative_signal(text: str) -> bool:
@@ -250,36 +352,22 @@ def smoothed_responsiveness(reply_flags: list) -> float:
             / (BETA_PRIOR_ALPHA + BETA_PRIOR_BETA + len(window)))
 
 
-def parse_entry_reaction(text: str) -> dict | None:
-    """解析反应块（fail-closed）：块缺失/三叙述字段任一空/share_
-    worthy 非 yes|no → None（=无反应=本轮不开口，绝不静默采信）。
-    宽容面：键值行半角/全角冒号皆可（真实模型混用先例）、块外噪声
-    忽略。share_worthy 解析为 bool。"""
-
-    if not text:
-        return None
-    m = _REACTION_BLOCK_RE.search(str(text))
-    if m is None:
-        return None
-    fields = dict(_REACTION_FIELD_RE.findall(m.group(1)))
-    noticed_why = (fields.get("noticed_why") or "").strip()
-    stance = (fields.get("stance") or "").strip()
-    doubt = (fields.get("doubt") or "").strip()
-    share_worthy = (fields.get("share_worthy") or "").strip().casefold()
-    if not noticed_why or not stance or not doubt:
-        return None
-    if share_worthy not in ("yes", "no"):
-        return None
-    return {
-        "noticed_why": noticed_why,
-        "stance": stance,
-        "doubt": doubt,
-        "share_worthy": share_worthy == "yes",
-    }
-
-
 class AffectStore:
-    """情感状态库：reactions（反应记录）+ push_log（推送账本）。"""
+    """情感状态库：reactions（反应记录）+ push_log（推送账本）。
+
+    PLAN-subjectivity-state 增列迁移（只增不改既有列——repo 演进纪
+    律）：reactions 表反应阶段八字段扩展列（noticed/memory_link/
+    related_memory_ids/continue_thinking/expression_motive），pragma
+    守卫幂等；既有行以默认值回填，读取时旧行按 share_worthy 修复
+    （_reaction_row 旧形态兼容）。"""
+
+    _REACTION_V2_COLUMNS = (
+        ("noticed", "INTEGER NOT NULL DEFAULT 1"),
+        ("memory_link", "TEXT NOT NULL DEFAULT 'none'"),
+        ("related_memory_ids", "TEXT NOT NULL DEFAULT '[]'"),
+        ("continue_thinking", "INTEGER NOT NULL DEFAULT 0"),
+        ("expression_motive", "TEXT NOT NULL DEFAULT 'none'"),
+    )
 
     def __init__(self, db_path: str | Path | None = None) -> None:
         self.db_path = Path(db_path) if db_path else Path("data/affect.db")
@@ -292,7 +380,16 @@ class AffectStore:
         self._conn.execute(_REACTION_INDEX)
         self._conn.execute(_EMOTION_SCHEMA)
         self._conn.execute(_SUPPRESSION_SCHEMA)
+        self._migrate_reaction_columns()
         self._conn.commit()
+
+    def _migrate_reaction_columns(self) -> None:
+        existing = {r["name"] for r in self._conn.execute(
+            "PRAGMA table_info(reactions)").fetchall()}
+        for name, decl in self._REACTION_V2_COLUMNS:
+            if name not in existing:
+                self._conn.execute(
+                    f"ALTER TABLE reactions ADD COLUMN {name} {decl}")
 
     def close(self) -> None:
         self._conn.close()
@@ -305,31 +402,89 @@ class AffectStore:
         reaction["memory_hooks"] = json.loads(
             reaction.get("memory_hooks") or "[]")
         reaction["share_worthy"] = bool(reaction["share_worthy"])
+        # 增列读取（旧行默认值兜底）；旧形态修复：迁移回填行使
+        # motive='none' 而 share_worthy=1——新写入行 share_worthy 恒
+        # 由 motive 派生（none ⇒ False），故该组合只可能是旧行，按
+        # self_reaction 修复（TTL 缓存不因迁移误沉默）。
+        motive = (reaction.get("expression_motive") or "none").strip() \
+            or "none"
+        if motive == "none" and reaction["share_worthy"]:
+            motive = "self_reaction"
+        reaction["expression_motive"] = motive
+        reaction["noticed"] = bool(reaction.get("noticed", 1))
+        reaction["memory_link"] = (reaction.get("memory_link")
+                                   or "none").strip() or "none"
+        reaction["related_memory_ids"] = json.loads(
+            reaction.get("related_memory_ids") or "[]")
+        reaction["continue_thinking"] = bool(
+            reaction.get("continue_thinking", 0))
         return reaction
+
+    @staticmethod
+    def expression_allowed(reaction: dict | None) -> tuple:
+        """(motive, allowed)：反应行是否允许进入主动分享（motive!=
+        none）。旧形态行按 share_worthy 修复（见 _reaction_row）。"""
+
+        if reaction is None:
+            return "none", False
+        motive = (reaction.get("expression_motive") or "none").strip() \
+            or "none"
+        return motive, motive != "none"
 
     def save_reaction(self, *, mail_id: str, concern_ref: str = "",
                       noticed_why: str = "", stance: str = "",
                       doubt: str = "", memory_hooks=None,
-                      share_worthy: bool = True,
+                      share_worthy: bool | None = None,
+                      noticed: bool = True,
+                      memory_link: str = "none",
+                      related_memory_ids=None,
+                      continue_thinking: bool = False,
+                      expression_motive: str | None = None,
                       now: float | None = None) -> dict:
-        """落一条反应记录（mail_id 非空强制——溯源锚）；memory_hooks
-        为注入的真实 recall 钩子列表（json 落盘，允许为空列表——宁可
-        没有关联不许编造关联）。"""
+        """落一条反应记录（mail_id 非空强制——溯源锚）。PLAN 反应阶
+        段扩展：noticed（是否注意到）/memory_link（记忆关联强度）/
+        related_memory_ids（真实 recall 的 ID——无关联=空列表是正常
+        结果）/continue_thinking/expression_motive（表达动机，=none
+        不进入主动分享）。share_worthy 派生兼容字段：缺省= motive!=
+        none；memory_link=none 时 related_memory_ids 强制清空（字段
+        一致性）；memory_hooks 为注入的真实 recall 钩子文本列表。"""
 
         mail_id = str(mail_id or "").strip()
         if not mail_id:
             raise ValueError("save_reaction 需要 mail_id（溯源锚）")
+        if memory_link not in _RELATION_STRENGTHS:
+            raise ValueError(
+                f"memory_link 非法: {memory_link!r}"
+                f"（合法: {_RELATION_STRENGTHS}）")
+        memory_ids = [str(m).strip() for m in
+                      (related_memory_ids or []) if str(m).strip()]
+        if memory_link == "none":
+            memory_ids = []  # none 语义=无记忆关联
+        if expression_motive is None:
+            expression_motive = "self_reaction" if share_worthy \
+                else "none"
+        if expression_motive not in MOTIVATIONS:
+            raise ValueError(
+                f"expression_motive 非法: {expression_motive!r}"
+                f"（合法: {MOTIVATIONS}）")
+        if share_worthy is None:
+            share_worthy = expression_motive != "none"
         reaction_id = f"reaction_{uuid.uuid4().hex[:12]}"
         created_at = _iso(now)
         self._conn.execute(
             "INSERT INTO reactions (reaction_id, mail_id, concern_ref,"
             " noticed_why, stance, doubt, memory_hooks, share_worthy,"
-            " created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " created_at, noticed, memory_link, related_memory_ids,"
+            " continue_thinking, expression_motive)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (reaction_id, mail_id, str(concern_ref or ""),
              str(noticed_why or ""), str(stance or ""), str(doubt or ""),
              json.dumps([str(h) for h in (memory_hooks or [])],
                         ensure_ascii=False),
-             1 if share_worthy else 0, created_at))
+             1 if share_worthy else 0, created_at,
+             1 if noticed else 0, memory_link,
+             json.dumps(memory_ids, ensure_ascii=False),
+             1 if continue_thinking else 0, expression_motive))
         self._conn.commit()
         return {
             "reaction_id": reaction_id, "mail_id": mail_id,
@@ -338,6 +493,10 @@ class AffectStore:
             "doubt": str(doubt or ""),
             "memory_hooks": [str(h) for h in (memory_hooks or [])],
             "share_worthy": bool(share_worthy), "created_at": created_at,
+            "noticed": bool(noticed), "memory_link": memory_link,
+            "related_memory_ids": memory_ids,
+            "continue_thinking": bool(continue_thinking),
+            "expression_motive": expression_motive,
         }
 
     def get_reaction(self, mail_id: str) -> dict | None:

@@ -49,6 +49,7 @@ from agent.exploration import (
     parse_intent_proposal,
     parse_reflection,
     parse_share_decision,
+    validate_share_decision,
 )
 from agent.plugins.base import Plugin, PluginContext, TurnHandle
 from agent.plugins.builtin.wake_plugin import (
@@ -56,6 +57,14 @@ from agent.plugins.builtin.wake_plugin import (
     WakePlugin,
 )
 from agent.proactive_governance import ProactiveGovernance
+from agent.self_expression import (
+    NATURAL_EXPRESSION_SYSTEM,
+    build_expression_prompt as build_natural_expression_prompt,
+    check_expression,
+    compose_expression,
+    log_expression,
+    parse_expression_text,
+)
 from bus.events import InboundMessage
 
 logger = logging.getLogger(__name__)
@@ -93,9 +102,11 @@ CYCLE_INTENT_ABANDONED = "intent_abandoned"
 # 搜索节流常量（owner 2026-09-29 控频）：距上次探索搜索不足最小间隔
 CYCLE_SEARCH_THROTTLED = "search_throttled"
 
-# 探索主体性分享模板（PLAN-subjective-exploration §4 三句式骨架参数
-# 化；措辞从 wake 的「主动分享任务」任务化模板改为探索主体性——
-# 断言不含「主动分享任务」，测试钉住）：
+# 探索主体性分享模板（night28 三句式骨架；PLAN-subjectivity-state
+# 起**降级为回退**：自然表达器（natural_expression_enabled）开启时
+# 默认路径走 self_expression 自然生成，本模板只在生成器异常时兜底
+# 回退（旧模板只作回退——PLAN 阶段 3）；断言不含「主动分享任务」，
+# 测试钉住）：
 # 我刚才在继续想我们之前提到的 X。我原本以为 Y，后来查到 Z，发现
 # 这个判断可能不完整。这件事未必现在有用，但我觉得值得告诉你。
 SHARE_TEMPLATE = (
@@ -114,6 +125,10 @@ SHARE_SOURCE_KIND = "exploration"
 # 每轮每意图证据落库上限（条目多于预算时按序截断——证据是复盘原料
 # 不是全集，min_evidence 门槛管下限、本预算管上限）
 MAX_EVIDENCE_PER_CYCLE = 5
+
+
+def _iso(now: float) -> str:
+    return datetime.fromtimestamp(now).isoformat(timespec="seconds")
 
 
 def build_query_prompt(intent: dict) -> str:
@@ -178,7 +193,10 @@ class ExplorationPlugin(Plugin):
                  search_min_interval_minutes: int = 30,
                  affect_store=None,
                  pace_readend=None,
-                 affect_enabled: bool = False) -> None:
+                 affect_enabled: bool = False,
+                 self_state_store=None,
+                 natural_expression_enabled: bool = False,
+                 expression_log_path=None) -> None:
         if share_mode not in ("active", "passive"):
             raise ValueError(
                 f"exploration_share_mode 非法: {share_mode!r}"
@@ -220,6 +238,12 @@ class ExplorationPlugin(Plugin):
         self._affect_store = affect_store
         self._pace_readend = pace_readend
         self._affect_enabled = bool(affect_enabled)
+        # PLAN-subjectivity-state：自我状态库（复盘 admission 落状态/
+        # 分享成功 mark_expressed）+ 自然表达器总开关（False=SHARE_
+        # TEMPLATE 现状路径逐位同旧）+ 表达留痕路径。缺省零回归。
+        self._self_state_store = self_state_store
+        self._natural_expression_enabled = bool(natural_expression_enabled)
+        self._expression_log_path = expression_log_path
         self._ctx: PluginContext | None = None
         self._task: asyncio.Task | None = None
         self._terminated = False
@@ -609,11 +633,90 @@ class ExplorationPlugin(Plugin):
             "[exploration] 意图 %s 复盘完成（next=%s kind=%s 闸=%s）",
             intent["intent_id"], finalized["next_action"],
             finalized["result_kind"], finalized["gates"] or "无")
+        refreshed = store.get_intent(intent["intent_id"])
+        # PLAN 阶段 2/4：复盘 admission（未完成的念头创建/更新自我状
+        # 态——同一状态更新而非无限重复；纯事实只进世界知识不建状态）
+        # + 人格候选证据链沉淀（四条件达标候选才落，带 supporting_
+        # state_ids；零 VEDA 写入）。
+        state_id = self._admit_reflection_state(refreshed, finalized,
+                                                now)
+        self._deposit_persona_candidate(refreshed, finalized, state_id,
+                                        now)
         # 分享决策（night28-share）：探索完成后单独决策——completed
         # 意图才有积极分享资格；deferred（未完成）/abandoned 一律后台
-        refreshed = store.get_intent(intent["intent_id"])
-        decision = await self._decide_and_share(refreshed, finalized, now)
+        decision = await self._decide_and_share(refreshed, finalized,
+                                                now, state_id=state_id)
         return CYCLE_SHARED if decision == "shared" else CYCLE_REFLECTED
+
+    # ── PLAN-subjectivity-state：复盘 admission 与人格候选沉淀 ───
+
+    def _admit_reflection_state(self, intent: dict, finalized: dict,
+                                now: float) -> str:
+        """复盘 admission：有明确 stance（判断变化）或 unresolved
+        question（仍然未知）且探索未完结（continue_or_observe/
+        wait_user_feedback）时创建/更新自我状态——同一念头（同问题）
+        更新既有行而非无限重复（SelfStateStore.create_state 幂等去
+        重）；纯事实/放弃不建状态。origin=reflection、source_ref=
+        intent_id；真实关联记忆 ID 随行。全程 fail-open。"""
+
+        if self._self_state_store is None:
+            return ""
+        try:
+            if finalized.get("next_action") not in (
+                    "continue_or_observe", "wait_user_feedback"):
+                return ""
+            stance = (finalized.get("belief_change")
+                      or finalized.get("initial_belief") or "").strip()
+            unresolved = (finalized.get("remaining_uncertainty")
+                          or "").strip()
+            if not stance and not unresolved:
+                return ""
+            memory_ids = [str(m) for m in
+                          (intent.get("related_memory_ids") or [])]
+            relation = "weak" if memory_ids else "none"
+            created = self._self_state_store.create_state(
+                content=str(intent.get("question") or "").strip(),
+                origin="reflection", source_ref=intent["intent_id"],
+                stance=stance, unresolved_question=unresolved,
+                relation_strength=relation,
+                related_memory_ids=memory_ids, now=now)
+            state = self._self_state_store.admit_reaction(
+                created["state_id"], stance=stance,
+                unresolved_question=unresolved, continue_thinking=True,
+                related_memory_ids=memory_ids, now=now)
+            logger.info(
+                "[exploration] 复盘状态 admission（state=%s dedup=%s）",
+                state["state_id"], created.get("dedup", False))
+            return state["state_id"]
+        except Exception as e:
+            logger.warning(
+                "[exploration] 复盘状态 admission 失败（fail-open）: %s",
+                e)
+            return ""
+
+    def _deposit_persona_candidate(self, intent: dict, finalized: dict,
+                                   state_id: str, now: float) -> None:
+        """人格候选沉淀（PLAN 阶段 4）：四条件达标候选（finalize_
+        reflection 已闸）落 persona_candidates 并携带证据链 metadata
+        （candidate_type/supporting_state_ids）——外部文章不能直接生
+        成稳定人格候选，候选升级须两状态两窗口无反例非情绪高峰
+        （reinforce_persona_candidate 判定）；第一版零 VEDA 写入。"""
+
+        candidate = finalized.get("persona_candidate") or {}
+        if not candidate or self._self_state_store is None:
+            return
+        try:
+            self.store.create_persona_candidate(
+                content=candidate.get("content") or "",
+                intent_id=intent["intent_id"],
+                metadata={
+                    "candidate_type": "recurring_attention",
+                    "supporting_state_ids": ([state_id] if state_id
+                                             else []),
+                },
+                now=now)
+        except ValueError as e:
+            logger.info("[exploration] 人格候选未落（%s）", e)
 
     # ── share：分享决策与治理接线（night28-share）─────────────────
 
@@ -660,10 +763,14 @@ class ExplorationPlugin(Plugin):
         return reasons
 
     async def _decide_and_share(self, intent: dict, finalized: dict,
-                                now: float) -> str:
-        """分享决策 + 推送 + 治理记账。决策照记（share_decisions 表
-        含 share=False 后台记录）；推送面走 wake 同款 programmatic
-        注入（完整 _process 管线进记忆），metadata 必带五键。"""
+                                now: float, state_id: str = "") -> str:
+        """分享决策 + 推送 + 治理记账（PLAN-subjectivity-state 七字
+        段决策：motivation/relation_strength/opening_angle）。决策照
+        记（share=False 后台记录）；memory_callback 无真实记忆 ID 强
+        制后台（宁可没有关联不许编造关联）；推送面默认路径=自然表达
+        器（natural_expression_enabled 开态，质量拒绝=不发送不重写），
+        生成器异常回退 SHARE_TEMPLATE（旧模板只作回退），关态逐位同
+        旧模板路径。metadata 必带五键 + 表达溯源键。"""
         store = self.store
         intent_id = intent["intent_id"]
         tier = self._priority_tier(intent.get("proposal") or {})
@@ -679,12 +786,24 @@ class ExplorationPlugin(Plugin):
         if decision is None:
             # 解析失败=不分享（绝不静默采信），照记后台
             decision = {"share": False, "audience": "internal",
-                        "timeliness": "later",
-                        "reason": "分享决策解析失败，按不分享处理",
-                        "opening": "", "confidence": "low"}
+                        "timeliness": "later", "motivation": "none",
+                        "relation_strength": "none", "opening_angle": "",
+                        "opening": "", "confidence": "low",
+                        "reason": "分享决策解析失败，按不分享处理"}
+        if not decision["reason"]:
+            # 七字段决策无独立 reason——审计原因由动机+关联强度组装
+            # （share_reason 五键留痕不为空，可推演）
+            decision = dict(decision, reason=(
+                f"motivation={decision['motivation']};"
+                f"relation={decision['relation_strength']}"))
+        validation = validate_share_decision(
+            decision, has_memory_ids=bool(
+                intent.get("related_memory_ids")))
         forced = self._force_background_reasons(decision,
                                                 intent.get("status", ""),
                                                 tier)
+        if decision["share"] and not validation["ok"]:
+            forced = forced + [validation["reject_reason"]]
         if forced:
             decision = dict(decision, share=False, timeliness="later",
                             reason="；".join(
@@ -693,6 +812,7 @@ class ExplorationPlugin(Plugin):
         gate_note = ""
         push_allowed = bool(decision["share"]) \
             and self._share_mode == "active"
+        natural_result = None
         if push_allowed:
             # 治理闸（继承全部主动消息治理）：探索独立日上限（night29
             # pace：经读端取有效值——active 态乘数生效，shadow/关态原
@@ -713,12 +833,32 @@ class ExplorationPlugin(Plugin):
             elif self._governance.cooldown_active(now):
                 push_allowed = False
                 gate_note = "gated: 全局冷却"
+        if push_allowed and self._natural_expression_enabled:
+            # 自然表达器默认路径：状态材料+复盘关键事实+动机 → 一条
+            # 自然消息 → 机械质量检查。检查失败=不发送不重写（落后
+            # 台）；生成异常回退旧模板（只作回退，仍可发送）。
+            natural_failed = False
+            try:
+                natural_result = await self._compose_expression(
+                    intent, finalized, decision, state_id=state_id)
+            except Exception as e:
+                logger.warning(
+                    "[exploration] 自然表达生成异常（回退旧模板）: %s",
+                    e)
+                natural_failed = True
+            if natural_result is None and not natural_failed:
+                push_allowed = False
+                gate_note = "gated: 自然表达质量拒绝（不重写）"
         if push_allowed:
             channel, chat_id = self._share_target()
-            content = SHARE_TEMPLATE.format(
-                topic=intent.get("question") or "之前的话题",
-                initial_belief=finalized.get("initial_belief") or "不太确定",
-                observed=finalized.get("observed") or "一些新的资料")
+            if natural_result is not None:
+                content = natural_result["content"]
+            else:
+                content = SHARE_TEMPLATE.format(
+                    topic=intent.get("question") or "之前的话题",
+                    initial_belief=finalized.get("initial_belief")
+                    or "不太确定",
+                    observed=finalized.get("observed") or "一些新的资料")
             await self._ctx.bus.publish_inbound(InboundMessage(
                 channel=channel, sender="exploration", chat_id=chat_id,
                 content=content,
@@ -728,11 +868,24 @@ class ExplorationPlugin(Plugin):
                     "intent_id": intent_id,
                     "exploration_track": intent.get("track") or "",
                     "share_reason": decision["reason"] or gate_note,
+                    "state_id": (natural_result or {}).get("state_id")
+                    or state_id,
+                    "motivation": decision["motivation"],
+                    "relation_strength": decision["relation_strength"],
+                    "used_memory_ids": (natural_result or {}).get(
+                        "used_memory_ids") or [],
+                    "expression_path": ("natural" if natural_result
+                                        is not None else "template"),
                 },
             ))
             self._governance.mark_pushed(now)  # 共账本（全局冷却+全局日上限）
             self._share_counts[today] = \
                 self._share_counts.get(today, 0) + 1  # 独立日计数
+            # 表达成功标记（publish 返回=发送成功；闸/拒绝路径走不到
+            # 这里——发送失败不标记已表达）
+            self._mark_state_expressed(
+                (natural_result or {}).get("state_id") or state_id,
+                now=now)
             # night29 探索侧推送落账（回应归因的锚）+ 情绪埋点（分享
             # 成功 +urge——撞心事探索侧同源，分享天然以意图=心事为源）
             if self._affect_store is not None:
@@ -759,8 +912,10 @@ class ExplorationPlugin(Plugin):
                         else decision["timeliness"]),
             reason="；".join(x for x in (decision["reason"], gate_note)
                              if x),
-            opening=decision["opening"],
-            confidence=decision["confidence"], now=now)
+            opening=decision["opening_angle"],
+            confidence=decision["confidence"],
+            motivation=decision["motivation"],
+            relation_strength=decision["relation_strength"], now=now)
         # night29 统一决策日志：分享决策行（outcome=shared/gated/
         # background，gate_note 已含闸位原因——影子期可推演）
         share_outcome = "shared" if (decision["share"] and
@@ -771,6 +926,81 @@ class ExplorationPlugin(Plugin):
         return "shared" if (decision["share"] and
                             self._share_mode == "active" and not gate_note
                             and not forced) else "background"
+
+    # ── PLAN-subjectivity-state：自然表达与表达标记 ───────────────
+
+    async def _compose_expression(self, intent: dict, finalized: dict,
+                                  decision: dict, *,
+                                  state_id: str = "") -> dict | None:
+        """自然表达生成（默认路径）：自我状态材料（state 行在库时取
+        content/stance/unresolved_question，否则复盘字段代位）+ 至多
+        两条关键事实 + 动机/关联纪律 → 一条自然消息 → 机械质量检查
+        （失败返回 None——不发送不重写）。表达尝试留痕 jsonl。"""
+
+        state = None
+        if state_id and self._self_state_store is not None:
+            state = self._self_state_store.get_state(state_id)
+        content = (state or {}).get("content") \
+            or intent.get("question") or ""
+        stance = (state or {}).get("stance") \
+            or finalized.get("belief_change") \
+            or finalized.get("initial_belief") or ""
+        unresolved = (state or {}).get("unresolved_question") \
+            or finalized.get("remaining_uncertainty") or ""
+        used_ids = list((state or {}).get("related_memory_ids")
+                        or intent.get("related_memory_ids") or [])
+        relation = decision.get("relation_strength") or "none"
+        if decision.get("motivation") == "memory_callback" \
+                and not used_ids:
+            # 机械校验已在决策面强制后台；双保险
+            return None
+        prompt = build_natural_expression_prompt(
+            content=content, stance=str(stance or ""),
+            unresolved_question=str(unresolved or ""),
+            facts=[finalized.get("observed") or "",
+                   finalized.get("trust_assessment") or ""],
+            motivation=decision.get("motivation") or "self_reaction",
+            relation_strength=relation)
+        response = await self._ctx.provider.chat(
+            messages=[{"role": "user", "content": prompt}],
+            tools=[], model=self._ctx.model,
+            max_tokens=self._ctx.max_tokens,
+            system=NATURAL_EXPRESSION_SYSTEM)
+        draft = parse_expression_text(response.content or "")
+        verdict = check_expression(
+            draft, used_memory_ids=used_ids, relation_strength=relation)
+        result = compose_expression(
+            content=draft, state_id=state_id,
+            motivation=decision.get("motivation") or "self_reaction",
+            relation_strength=relation, used_memory_ids=used_ids)
+        log_expression(self._expression_log_path, dict(
+            result, ts=_iso(float(self._clock())), source="exploration",
+            intent_id=intent.get("intent_id") or "", ok=verdict["ok"],
+            violations=verdict["violations"]))
+        if not verdict["ok"]:
+            logger.info("[exploration] 自然表达质量拒绝（不发送不重写）"
+                        ": %s", verdict["violations"])
+            return None
+        return result
+
+    def _mark_state_expressed(self, state_id: str, *, now: float = 0.0):
+        """表达成功标记（publish 返回才调用；simmering 先迁 active；
+        时钟注入与 wake 同纪律；fail-open——状态层故障不影响已成功的
+        推送）。"""
+
+        if not state_id or self._self_state_store is None:
+            return
+        now = float(now) or float(self._clock())
+        try:
+            state = self._self_state_store.get_state(state_id)
+            if state is not None and state["status"] == "simmering":
+                self._self_state_store.update_state(state_id,
+                                                    status="active",
+                                                    now=now)
+            self._self_state_store.mark_expressed(state_id, now=now)
+        except Exception as e:
+            logger.warning(
+                "[exploration] mark_expressed 失败（fail-open）: %s", e)
 
     def _same_focus_count(self, intent: dict) -> int:
         """同关注独立探索数（四条件①）：同归一化问题的意图总数

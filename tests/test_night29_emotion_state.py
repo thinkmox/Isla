@@ -39,8 +39,11 @@ HOUR = 3600.0
 
 CLEAN_DRAFT = "我最近一直在想推荐算法。刚刷到一条相关的，跟我想的不太一样。"
 GOOD_REACTION = ("<entry_reaction>\n"
+                 "noticed: yes\n"
                  "noticed_why: 撞上心事\nstance: 有点怀疑\ndoubt: 没来源\n"
-                 "share_worthy: yes\n</entry_reaction>")
+                 "memory_link: none\nrelated_memory_ids: \n"
+                 "continue_thinking: yes\n"
+                 "expression_motive: self_reaction\n</entry_reaction>")
 
 
 class FakeProvider:

@@ -429,8 +429,10 @@ class TestShareDecision:
         assert decisions[0]["audience"] == "user"
         assert decisions[0]["confidence"] == "medium"
         intent = store.get_intent(intent_id)
+        # 增列审计键随行（motivation/relation_strength 默认 none）
         assert json.loads(intent["share_decision"]) == {
-            "share": True, "audience": "user", "confidence": "medium"}
+            "share": True, "audience": "user", "confidence": "medium",
+            "motivation": "none", "relation_strength": "none"}
 
     def test_background_record_share_false(self, tmp_path):
         store = _store(tmp_path)

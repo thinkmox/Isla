@@ -80,8 +80,9 @@ _SHARE_YES = (
     "share: yes\n"
     "audience: user\n"
     "timeliness: now\n"
-    "reason: 与用户正在做的推荐项目直接相关\n"
-    "opening: 从之前聊到的算法话题说起\n"
+    "motivation: practical_relevance\n"
+    "relation_strength: weak\n"
+    "opening_angle: 从之前聊到的算法话题说起\n"
     "confidence: high\n"
     "</exploration_share>")
 
@@ -94,11 +95,21 @@ _SHARE_NO = _SHARE_YES.replace("share: yes", "share: no")
 class TestParseShareDecision:
     def test_normal_parses(self):
         decision = parse_share_decision(_SHARE_YES)
-        assert decision == {
-            "share": True, "audience": "user", "timeliness": "now",
-            "reason": "与用户正在做的推荐项目直接相关",
-            "opening": "从之前聊到的算法话题说起",
-            "confidence": "high"}
+        assert decision["share"] is True
+        assert decision["audience"] == "user"
+        assert decision["timeliness"] == "now"
+        assert decision["motivation"] == "practical_relevance"
+        assert decision["relation_strength"] == "weak"
+        assert decision["opening_angle"] == "从之前聊到的算法话题说起"
+        assert decision["confidence"] == "high"
+
+    def test_relation_none_is_legal(self):
+        """relation_strength=none 是合法决策（PLAN：没有关联就如实
+        填 none，绝不为了分享而寻找或编造用户记忆）。"""
+        decision = parse_share_decision(
+            _SHARE_YES.replace("relation_strength: weak",
+                               "relation_strength: none"))
+        assert decision["relation_strength"] == "none"
 
     def test_missing_block_is_none(self):
         assert parse_share_decision("模型入戏说了一堆") is None
@@ -108,6 +119,11 @@ class TestParseShareDecision:
         lambda t: t.replace("audience: user", "audience: world"),
         lambda t: t.replace("timeliness: now", "timeliness: someday"),
         lambda t: t.replace("confidence: high", "confidence: certain"),
+        lambda t: t.replace("motivation: practical_relevance",
+                            "motivation: 突然想"),
+        lambda t: t.replace("relation_strength: weak",
+                            "relation_strength: 算有吧"),
+        lambda t: t.replace("motivation: practical_relevance\n", ""),
     ])
     def test_invalid_fields_rejected(self, mutation):
         assert parse_share_decision(mutation(_SHARE_YES)) is None
@@ -117,7 +133,8 @@ class TestParseShareDecision:
             _SHARE_YES.replace("share: yes", "share：yes")) is not None
 
     def test_prompt_carries_exploration_record(self):
-        intent = {"question": "推荐算法的时长权重", "track": "relationship"}
+        intent = {"question": "推荐算法的时长权重", "track": "relationship",
+                  "related_memory_ids": ["mem_1"]}
         finalized = {"initial_belief": "只看互动量",
                      "observed": "时长权重更高",
                      "belief_change": "判断改变",
@@ -125,10 +142,36 @@ class TestParseShareDecision:
                      "share_suggestion": "share"}
         prompt = build_share_prompt(intent, finalized)
         for fragment in ("推荐算法的时长权重", "只看互动量", "时长权重更高",
-                         "判断改变", "权重未知", "share_suggestion" if
-                         False else "复盘建议"):
+                         "判断改变", "权重未知", "复盘建议", "mem_1"):
             assert fragment in prompt
         assert "不得打扰" in prompt or "不应打扰" in prompt
+        # 允许 none 的纪律行（不再强制说明用户关系）
+        assert "none" in prompt
+
+
+# ── memory_callback 校验（PLAN：只有 memory_callback 才要求真实 ID） ──
+
+class TestValidateShareDecision:
+    def test_memory_callback_without_ids_rejected(self):
+        from agent.exploration import validate_share_decision
+        decision = {"motivation": "memory_callback"}
+        verdict = validate_share_decision(decision, has_memory_ids=False)
+        assert verdict["ok"] is False
+        assert "memory_callback" in verdict["reject_reason"]
+
+    def test_memory_callback_with_ids_ok(self):
+        from agent.exploration import validate_share_decision
+        verdict = validate_share_decision({"motivation": "memory_callback"},
+                                          has_memory_ids=True)
+        assert verdict["ok"] is True
+
+    def test_other_motives_allow_none_relation(self):
+        from agent.exploration import validate_share_decision
+        for motive in ("self_reaction", "curiosity", "discovery",
+                       "unfinished_thought"):
+            verdict = validate_share_decision({"motivation": motive},
+                                              has_memory_ids=False)
+            assert verdict["ok"] is True
 
 
 # ── 插件分享全链 ─────────────────────────────────────────────────

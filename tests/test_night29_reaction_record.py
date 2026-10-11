@@ -40,13 +40,27 @@ HOUR = 3600.0
 
 CLEAN_DRAFT = "我最近一直在想推荐算法。刚刷到一条相关的，跟我想的不太一样。"
 GOOD_REACTION = ("<entry_reaction>\n"
+                 "noticed: yes\n"
                  "noticed_why: 它正面撞上了我在想的算法透明度问题\n"
                  "stance: 我觉得它的说法太乐观了\n"
                  "doubt: 它没给出任何数据来源\n"
-                 "share_worthy: yes\n"
+                 "memory_link: none\n"
+                 "related_memory_ids: \n"
+                 "continue_thinking: yes\n"
+                 "expression_motive: self_reaction\n"
                  "</entry_reaction>")
-NO_REACTION = GOOD_REACTION.replace("share_worthy: yes",
-                                    "share_worthy: no")
+NO_REACTION = GOOD_REACTION.replace("expression_motive: self_reaction",
+                                    "expression_motive: none")
+NOT_NOTICEED = ("<entry_reaction>\n"
+                "noticed: no\n"
+                "noticed_why: 没有特别原因\n"
+                "stance: \n"
+                "doubt: \n"
+                "memory_link: none\n"
+                "related_memory_ids: \n"
+                "continue_thinking: no\n"
+                "expression_motive: none\n"
+                "</entry_reaction>")
 
 
 class V2Provider:
@@ -149,6 +163,53 @@ class TestAffectStore:
             store.save_reaction(mail_id="  ", noticed_why="a", stance="b",
                                 doubt="c", share_worthy=True, now=BASE)
 
+    def test_save_reaction_v2_fields_roundtrip(self, tmp_path):
+        store = AffectStore(tmp_path / "affect.db")
+        saved = store.save_reaction(
+            mail_id="m", noticed_why="为何停", stance="立场", doubt="疑",
+            noticed=True, memory_link="weak",
+            related_memory_ids=["mem_1"], continue_thinking=True,
+            expression_motive="memory_callback", now=BASE)
+        assert saved["share_worthy"] is True  # memory_callback ⇒ 派生
+        row = store.get_reaction("m")
+        assert row["noticed"] is True
+        assert row["memory_link"] == "weak"
+        assert row["related_memory_ids"] == ["mem_1"]
+        assert row["continue_thinking"] is True
+        assert row["expression_motive"] == "memory_callback"
+
+    def test_save_reaction_none_link_clears_ids(self, tmp_path):
+        store = AffectStore(tmp_path / "affect.db")
+        store.save_reaction(mail_id="m", noticed_why="a", stance="b",
+                            doubt="c", memory_link="none",
+                            related_memory_ids=["mem_x"],
+                            expression_motive="self_reaction", now=BASE)
+        assert store.get_reaction("m")["related_memory_ids"] == []
+
+    def test_save_reaction_invalid_enums_fail_loud(self, tmp_path):
+        store = AffectStore(tmp_path / "affect.db")
+        with pytest.raises(ValueError, match="memory_link"):
+            store.save_reaction(mail_id="m", noticed_why="a", stance="b",
+                                doubt="c", memory_link="maybe", now=BASE)
+        with pytest.raises(ValueError, match="expression_motive"):
+            store.save_reaction(mail_id="m", noticed_why="a", stance="b",
+                                doubt="c", expression_motive="随便",
+                                now=BASE)
+
+    def test_legacy_row_motive_repair(self, tmp_path):
+        """旧形态行（迁移回填 motive='none' 而 share_worthy=1）读取时
+        按 self_reaction 修复——TTL 缓存不因迁移误沉默。"""
+        store = AffectStore(tmp_path / "affect.db")
+        store.save_reaction(mail_id="m", noticed_why="a", stance="b",
+                            doubt="c", expression_motive="self_reaction",
+                            now=BASE)
+        store._conn.execute(
+            "UPDATE reactions SET expression_motive='none',"
+            " related_memory_ids='[]' WHERE mail_id='m'")
+        store._conn.commit()
+        motive, allowed = store.expression_allowed(store.get_reaction("m"))
+        assert motive == "self_reaction" and allowed is True
+
     def test_ttl_validity_window(self, tmp_path):
         store = AffectStore(tmp_path / "affect.db")
         store.save_reaction(mail_id="m", noticed_why="a", stance="b",
@@ -193,21 +254,59 @@ class TestReactionLLMFace:
         assert "entry_reaction" in prompt
         assert "标题" in prompt and "要点" in prompt and "心事X" in prompt
         assert "真实回忆" in prompt  # 真实 recall 才入注入
-        for field in ("noticed_why", "stance", "doubt", "share_worthy"):
+        for field in ("noticed", "noticed_why", "stance", "doubt",
+                      "memory_link", "related_memory_ids",
+                      "continue_thinking", "expression_motive"):
             assert field in prompt
+        assert "仅候选" in prompt  # concern 降级为候选注意源（不再强制命中）
 
     def test_prompt_without_recall_forbids_fabrication(self):
         prompt = build_reaction_prompt(title="t", summary="s",
                                        concern="c", recall="")
         assert "不要编造" in prompt  # 宁可没有关联，不许编造关联
+        assert "memory_link 只能" in prompt  # 无 recall 硬纪律
         assert REACTION_SYSTEM  # 独立 system 提示词非空
 
     def test_parse_valid(self):
         parsed = parse_entry_reaction("前置噪声\n" + GOOD_REACTION + "\n尾噪声")
-        assert parsed == {"noticed_why": "它正面撞上了我在想的算法透明度问题",
+        assert parsed == {"noticed": True,
+                          "noticed_why": "它正面撞上了我在想的算法透明度问题",
                           "stance": "我觉得它的说法太乐观了",
                           "doubt": "它没给出任何数据来源",
+                          "memory_link": "none",
+                          "related_memory_ids": [],
+                          "continue_thinking": True,
+                          "expression_motive": "self_reaction",
                           "share_worthy": True}
+
+    def test_parse_memory_link_with_ids(self):
+        block = GOOD_REACTION.replace(
+            "related_memory_ids: \n",
+            "related_memory_ids: mem_1, mem_2、mem_3\n").replace(
+            "memory_link: none", "memory_link: weak")
+        parsed = parse_entry_reaction(block)
+        assert parsed["related_memory_ids"] == ["mem_1", "mem_2", "mem_3"]
+        assert parsed["memory_link"] == "weak"
+
+    def test_parse_none_link_forces_empty_ids(self):
+        # memory_link=none 时 IDs 强制清空（字段一致性——none 语义=无关联）
+        block = GOOD_REACTION.replace(
+            "related_memory_ids: \n", "related_memory_ids: mem_9\n")
+        parsed = parse_entry_reaction(block)
+        assert parsed["memory_link"] == "none"
+        assert parsed["related_memory_ids"] == []
+
+    def test_parse_motive_none_silences(self):
+        parsed = parse_entry_reaction(NO_REACTION)
+        assert parsed["noticed"] is True
+        assert parsed["expression_motive"] == "none"
+        assert parsed["share_worthy"] is False  # =none 不进入主动分享
+
+    def test_parse_not_noticed_clears_state_fields(self):
+        parsed = parse_entry_reaction(NOT_NOTICEED)
+        assert parsed["noticed"] is False  # noticed=no 不创建状态
+        assert parsed["share_worthy"] is False
+        assert parsed["related_memory_ids"] == []
 
     def test_parse_fail_closed_matrix(self):
         assert parse_entry_reaction("") is None  # 空
@@ -215,20 +314,37 @@ class TestReactionLLMFace:
         no_stance = GOOD_REACTION.replace("stance: 我觉得它的说法太乐观了\n",
                                           "")
         assert parse_entry_reaction(no_stance) is None  # 叙述字段空
-        bad_field = GOOD_REACTION.replace("share_worthy: yes",
-                                          "share_worthy: 也许")
+        bad_field = GOOD_REACTION.replace("memory_link: none",
+                                          "memory_link: 也许")
         assert parse_entry_reaction(bad_field) is None  # 枚举外
+        bad_motive = GOOD_REACTION.replace(
+            "expression_motive: self_reaction", "expression_motive: 随便")
+        assert parse_entry_reaction(bad_motive) is None
+        bad_continue = GOOD_REACTION.replace("continue_thinking: yes",
+                                             "continue_thinking: 可能")
+        assert parse_entry_reaction(bad_continue) is None
+        no_noticed = GOOD_REACTION.replace("noticed: yes\n", "")
+        assert parse_entry_reaction(no_noticed) is None  # noticed 缺失
 
     def test_parse_full_width_colon_tolerated(self):
         block = ("<entry_reaction>\n"
+                 "noticed：yes\n"
                  "noticed_why：撞上心事\n"
                  "stance：有点怀疑\n"
                  "doubt：来源不明\n"
-                 "share_worthy：no\n"
+                 "memory_link：weak\n"
+                 "related_memory_ids：mem_1\n"
+                 "continue_thinking：no\n"
+                 "expression_motive：curiosity\n"
                  "</entry_reaction>")
         parsed = parse_entry_reaction(block)  # 全角冒号宽容兜底
-        assert parsed == {"noticed_why": "撞上心事", "stance": "有点怀疑",
-                          "doubt": "来源不明", "share_worthy": False}
+        assert parsed == {"noticed": True, "noticed_why": "撞上心事",
+                          "stance": "有点怀疑", "doubt": "来源不明",
+                          "memory_link": "weak",
+                          "related_memory_ids": ["mem_1"],
+                          "continue_thinking": False,
+                          "expression_motive": "curiosity",
+                          "share_worthy": True}
 
 
 # ── wake 接线 ────────────────────────────────────────────────────
@@ -314,13 +430,29 @@ class TestWakeReactionWiring:
         provider = V2Provider(reaction_blocks=[NO_REACTION])
         plugin, _gov, _mail, state, store = _wake(tmp_path, provider=provider)
         assert asyncio.run(plugin.tick(BASE)) == 0
-        assert plugin._ctx.bus.inbound == []  # 不值得说 → 沉默
+        assert plugin._ctx.bus.inbound == []  # motive=none → 沉默
         assert len(provider.calls) == 1  # 零生成稿回合
         saved = [store.get_reaction(mid)
                  for mid in plugin._fixture_mail_ids]
         saved = [r for r in saved if r is not None]
         assert len(saved) == 1  # 反应照记（可审计）
         assert saved[0]["share_worthy"] is False
+        assert saved[0]["expression_motive"] == "none"
+        assert state.last_attempt()["outcome"] == "model_skip"
+
+    def test_not_noticed_silences_and_records(self, tmp_path):
+        """noticed=no：没注意到=诚实结果，沉默且不进表达（状态创建
+        门在 admission 面，见 test_subjectivity_decision）。"""
+        provider = V2Provider(reaction_blocks=[NOT_NOTICEED])
+        plugin, _gov, _mail, state, store = _wake(tmp_path,
+                                                  provider=provider)
+        assert asyncio.run(plugin.tick(BASE)) == 0
+        assert plugin._ctx.bus.inbound == []
+        saved = [store.get_reaction(mid)
+                 for mid in plugin._fixture_mail_ids]
+        saved = [r for r in saved if r is not None]
+        assert len(saved) == 1  # 反应照记（noticed=0）
+        assert saved[0]["noticed"] is False
         assert state.last_attempt()["outcome"] == "model_skip"
 
     def test_push_recorded_on_success(self, tmp_path):

@@ -296,11 +296,67 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
         # 零写入红线）。
         v2_expression_enabled = bool(config.expression_v2_enabled)
         affect_on = bool(config.affect_enabled)
+        self_state_on = bool(config.self_state_enabled)
+        natural_on = bool(config.natural_expression_enabled)
         v2_concern_readend = None
         v2_recall_readend = None
         v2_affect_store = None
         v2_pace_readend = None
+        v2_self_state_store = None
 
+        # night29 装配（NOTES/proactive-assumptions 记载的共享作用域
+        # 形态——PLAN-subjectivity-state 恢复并扩展）：AffectStore+
+        # AdaptivePace 在 wake/exploration 两装配块之前构造（expression_
+        # v2 / affect_enabled / self_state / natural_expression 任一
+        # 开启才构造，全关态构造参逐位同旧=零回归）；两插件共享同一
+        # 实例（同库同日志同控制器）。user_events_readend 闭包=会话
+        # 事件库只读 SELECT（epoch 界→ISO 比较，零写入红线，失败
+        # fail-open）。SelfStateStore 与探索同库（计划指定 self_
+        # states 表入 data/exploration.db），self_state/natural 任一
+        # 开启才构造。
+        if v2_expression_enabled or affect_on or self_state_on \
+                or natural_on:
+            from agent.affect import AffectStore, AdaptivePace
+
+            v2_affect_store = AffectStore(WORKSPACE / "data" / "affect.db")
+
+            def _affect_user_events_readend(start: float, end: float):
+                try:
+                    rows = store._conn.execute(
+                        "SELECT created_at, content FROM events"
+                        " WHERE role='user' AND created_at >= ?"
+                        " AND created_at <= ? ORDER BY id",
+                        (datetime.fromtimestamp(start)
+                         .isoformat(timespec="seconds"),
+                         datetime.fromtimestamp(end)
+                         .isoformat(timespec="seconds"))).fetchall()
+                    out = []
+                    for r in rows:
+                        try:
+                            epoch = datetime.fromisoformat(
+                                str(r[0] or "")).timestamp()
+                        except ValueError:
+                            continue  # 时间锚损坏按无事件（宁缺不虚）
+                        out.append({"ts": epoch,
+                                    "text": str(r[1] or "")})
+                    return out
+                except Exception as e:
+                    logger.warning(
+                        f"affect 回应读端失败（本轮零回应信息）: {e}")
+                    return []
+
+            v2_pace_readend = AdaptivePace(
+                affect_store=v2_affect_store,
+                user_events_readend=_affect_user_events_readend,
+                reply_window_hours=config.push_reply_window_hours,
+                shadow=config.pace_shadow,
+                affect_enabled=affect_on,
+                log_path=WORKSPACE / "data" / "affect.jsonl")
+        if self_state_on or natural_on:
+            from agent.self_state import SelfStateStore
+
+            v2_self_state_store = SelfStateStore(
+                WORKSPACE / config.exploration_db_path)
 
         if config.wake_enabled:
             keywords_provider = None
@@ -366,7 +422,23 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
                             f"wake recall 读端失败（按无钩子处理）: {e}")
                         return ""
 
+                def _v2_self_state_readend() -> list:
+                    # 自我状态读端（PLAN：ConcernStack 优先读 active/
+                    # simmering；关态/读失败返回空——ConcernStack
+                    # fail-open 兜底，宁可无候选不硬造）
+                    if v2_self_state_store is None:
+                        return []
+                    try:
+                        return v2_self_state_store.list_active(limit=3)
+                    except Exception as e:
+                        logger.warning(
+                            f"wake 自我状态读端失败（本轮跳过）: {e}")
+                        return []
+
                 v2_concern_readend = lambda: ConcernStack(  # noqa: E731
+                    self_state_readend=(
+                        _v2_self_state_readend
+                        if v2_self_state_store is not None else None),
                     exploration_readend=(
                         _v2_exploration_readend
                         if config.exploration_enabled else None),
@@ -395,6 +467,13 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
                 reaction_ttl_hours=config.reaction_ttl_hours,
                 affect_enabled=affect_on,
                 pace_readend=v2_pace_readend,
+                self_state_store=v2_self_state_store,
+                natural_expression_enabled=natural_on,
+                user_events_readend=(
+                    _affect_user_events_readend
+                    if v2_self_state_store is not None else None),
+                expression_log_path=WORKSPACE / "data"
+                / "self_expression.jsonl",
             ))
 
         # 探索闭环（night28-exploration-plugin）：exploration_enabled
@@ -445,6 +524,10 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
                 affect_store=v2_affect_store,
                 pace_readend=v2_pace_readend,
                 affect_enabled=affect_on,
+                self_state_store=v2_self_state_store,
+                natural_expression_enabled=natural_on,
+                expression_log_path=WORKSPACE / "data"
+                / "self_expression.jsonl",
             ))
 
     # 技能目录（night23-skills-loader）：skills.enabled 显式开启才装配

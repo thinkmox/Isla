@@ -75,11 +75,18 @@ NEXT_ACTION_TO_STATUS = {
     "abandon": "abandoned",
 }
 
-# 分享决策枚举（§4；低置信/纯随机兴趣/未完成探索强制后台记录的判定
-# 归插件分享决策面，本库只记录事实）
+# 分享决策枚举（PLAN-subjectivity-state：motivation=表达动机枚举与
+# affect.MOTIVATIONS 同值表；relation_strength=记忆关联强度三档——
+# memory_callback 才要求真实 related_memory_ids，其它动机允许 none；
+# 低置信/纯随机兴趣/未完成探索强制后台记录的判定归插件分享决策面，
+# 本库只记录事实）
 AUDIENCES = ("user", "session", "internal")
 CONFIDENCE_LEVELS = ("high", "medium", "low")
 TIMELINESS = ("now", "later")
+MOTIVATIONS = ("self_reaction", "curiosity", "complaint", "discovery",
+               "practical_relevance", "memory_callback",
+               "unfinished_thought", "none")
+RELATION_STRENGTHS = ("none", "weak", "strong")
 
 # 外部材料只能作为证据：source_kind=external（PLAN §1 红线）；用户
 # 本人在对话中的明确表达可作为 user 理解类证据（复盘分类校验归
@@ -212,7 +219,19 @@ def normalize_question(question: str) -> str:
 
 
 class ExplorationStore:
-    """探索状态库：五表（意图/证据/复盘/分享决策/人格候选）。"""
+    """探索状态库：五表（意图/证据/复盘/分享决策/人格候选）。
+
+    PLAN-subjectivity-state 增列迁移（只增不改既有列）：share_
+    decisions 增 motivation/relation_strength 审计列、persona_
+    candidates 增 metadata_json 证据链列——pragma 守卫幂等。"""
+
+    _SHARE_V2_COLUMNS = (
+        ("motivation", "TEXT NOT NULL DEFAULT 'none'"),
+        ("relation_strength", "TEXT NOT NULL DEFAULT 'none'"),
+    )
+    _PERSONA_V2_COLUMNS = (
+        ("metadata_json", "TEXT NOT NULL DEFAULT '{}'"),
+    )
 
     def __init__(self, db_path: str | Path | None = None) -> None:
         self.db_path = Path(db_path) if db_path else Path(
@@ -224,7 +243,19 @@ class ExplorationStore:
         for schema in _SCHEMA:
             self._conn.execute(schema)
         self._conn.execute(_INDEX_SCHEMA)
+        self._migrate_v2_columns()
         self._conn.commit()
+
+    def _migrate_v2_columns(self) -> None:
+        for table, columns in (
+                ("share_decisions", self._SHARE_V2_COLUMNS),
+                ("persona_candidates", self._PERSONA_V2_COLUMNS)):
+            existing = {r["name"] for r in self._conn.execute(
+                f"PRAGMA table_info({table})").fetchall()}
+            for name, decl in columns:
+                if name not in existing:
+                    self._conn.execute(
+                        f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
 
     def close(self) -> None:
         self._conn.close()
@@ -494,10 +525,13 @@ class ExplorationStore:
                               audience: str, timeliness: str,
                               reason: str = "", opening: str = "",
                               confidence: str,
+                              motivation: str = "none",
+                              relation_strength: str = "none",
                               now: float | None = None) -> dict:
         """分享决策落库（决策照记——share=False 的后台记录同样入表，
         可追溯链路「为什么分享或不分享」）。同时回写意图的
-        share_decision 事实引用。"""
+        share_decision 事实引用。PLAN 扩展审计列：motivation（表达
+        动机）与 relation_strength（真实关联强度，none 合法）。"""
         row = self._get_intent_row(intent_id)
         if row is None:
             raise ValueError(f"意图不存在: {intent_id}")
@@ -514,18 +548,30 @@ class ExplorationStore:
             raise ValueError(
                 f"confidence 非法: {confidence!r}"
                 f"（合法: {CONFIDENCE_LEVELS}）")
+        if motivation not in MOTIVATIONS:
+            raise ValueError(
+                f"motivation 非法: {motivation!r}（合法: {MOTIVATIONS}）")
+        if relation_strength not in RELATION_STRENGTHS:
+            raise ValueError(
+                f"relation_strength 非法: {relation_strength!r}"
+                f"（合法: {RELATION_STRENGTHS}）")
         now_iso = _iso(now)
         self._conn.execute(
             "INSERT INTO share_decisions (intent_id, share, audience,"
-            " timeliness, reason, opening, confidence, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            " timeliness, reason, opening, confidence, created_at,"
+            " motivation, relation_strength)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (intent_id, int(share), audience, timeliness,
-             str(reason or ""), str(opening or ""), confidence, now_iso))
+             str(reason or ""), str(opening or ""), confidence, now_iso,
+             motivation, relation_strength))
         self._conn.execute(
             "UPDATE exploration_intents SET share_decision = ?,"
             " last_reviewed_at = ? WHERE intent_id = ?",
             (json.dumps({"share": share, "audience": audience,
-                         "confidence": confidence}, ensure_ascii=False),
+                         "confidence": confidence,
+                         "motivation": motivation,
+                         "relation_strength": relation_strength},
+                        ensure_ascii=False),
              now_iso, intent_id))
         self._conn.commit()
         decision_id = self._conn.execute(
@@ -562,12 +608,19 @@ class ExplorationStore:
     def create_persona_candidate(self, *, content: str,
                                  intent_id: str, conversation_id: str = "",
                                  conflicts: str = "",
+                                 metadata=None,
                                  now: float | None = None) -> dict:
         """人格候选创建（**只能由复盘产出**——意图须存在且已有复盘
         记录，否则 ValueError；六要素必全：候选内容/支持探索 ID/支持
         对话 ID/反例冲突/首现时间/最近验证时间+状态）。候选落 proposed
-        ——晋升器不存在，v1 无任何自动 supported 路径。abandoned 意
-        图拒绝创建（撤销隔离）。"""
+        ——晋升器不存在，v1 无任何自动 supported 路径（自动 supported
+        仅 reinforce_persona_candidate 证据链达标路径）。abandoned 意
+        图拒绝创建（撤销隔离）。
+
+        PLAN 扩展 metadata 证据链：candidate_type（preference|value|
+        recurring_attention|style）/supporting_state_ids（支持的自我
+        状态 ID）/support_count/conflict_count——外部文章不能直接生
+        成稳定人格候选（证据链可审计）。"""
         content = str(content or "").strip()
         if not content:
             raise ValueError("候选内容不能为空")
@@ -585,15 +638,63 @@ class ExplorationStore:
                 f"意图 {intent_id} 已撤销（abandoned）——拒绝创建候选")
         now_iso = _iso(now)
         candidate_id = f"pcand_{uuid.uuid4().hex[:12]}"
+        meta = dict(metadata or {})
+        meta.setdefault("candidate_type", "recurring_attention")
+        meta.setdefault("supporting_state_ids", [])
+        meta.setdefault("support_count", 1)
+        meta.setdefault("conflict_count", 0)
         self._conn.execute(
             "INSERT INTO persona_candidates (candidate_id, content,"
             " intent_id, conversation_id, conflicts, first_seen_at,"
-            " last_verified_at, status, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, 'proposed', ?)",
+            " last_verified_at, status, created_at, metadata_json)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, 'proposed', ?, ?)",
             (candidate_id, content, intent_id, str(conversation_id or ""),
-             str(conflicts or ""), now_iso, now_iso, now_iso))
+             str(conflicts or ""), now_iso, now_iso, now_iso,
+             json.dumps(meta, ensure_ascii=False)))
         self._conn.commit()
         return {"candidate_id": candidate_id, "status": "proposed"}
+
+    def reinforce_persona_candidate(self, candidate_id: str, *,
+                                    supporting_state_ids=(),
+                                    conflict: bool = False,
+                                    now: float | None = None) -> dict:
+        """候选沉淀（PLAN 阶段 4）：追加支持状态/反例计数 → 升级判定
+        （persona_upgrade_verdict：≥2 独立状态、跨 ≥2 时间窗口、无明
+        确反例、不来自一次情绪高峰）→ 达标才 supported（**只推进候选
+        状态，零 VEDA 写入**——VEDA 更新归人工或受控流程）。"""
+        candidate = self.get_persona_candidate(candidate_id)
+        if candidate is None:
+            raise ValueError(f"候选不存在: {candidate_id}")
+        meta = json.loads(candidate.get("metadata_json") or "{}")
+        state_ids = list(meta.get("supporting_state_ids") or [])
+        for sid in (supporting_state_ids or []):
+            sid = str(sid).strip()
+            if sid and sid not in state_ids:
+                state_ids.append(sid)
+        meta["supporting_state_ids"] = state_ids
+        meta["support_count"] = int(meta.get("support_count") or 1) + (
+            0 if conflict else 1)
+        meta["conflict_count"] = int(meta.get("conflict_count") or 0) + (
+            1 if conflict else 0)
+        self._conn.execute(
+            "UPDATE persona_candidates SET metadata_json = ?,"
+            " last_verified_at = ? WHERE candidate_id = ?",
+            (json.dumps(meta, ensure_ascii=False), _iso(now),
+             candidate_id))
+        self._conn.commit()
+        verdict = persona_upgrade_verdict(
+            distinct_state_count=len(state_ids),
+            first_seen_at=candidate["first_seen_at"],
+            last_verified_at=_iso(now),
+            conflict_count=meta["conflict_count"],
+            max_energy=float(meta.get("max_energy") or 0.0),
+            now=now)
+        if verdict["met"] \
+                and candidate["status"] == "proposed":
+            self.set_persona_candidate_status(candidate_id, "supported",
+                                              now=now)
+        return dict(self.get_persona_candidate(candidate_id),
+                    verdict=verdict)
 
     def set_persona_candidate_status(self, candidate_id: str,
                                      new_status: str, *,
@@ -975,6 +1076,45 @@ def persona_candidate_conditions_met(
     return {"met": all(conditions.values()), "conditions": conditions}
 
 
+# 人格候选升级判定（PLAN-subjectivity-state 阶段 4）：候选升级至少
+# 需要两个独立状态、两个时间窗口、无明确反例，且不能来自一次情绪高
+# 峰。第一版不自动写入 VEDA——supported 只是候选区状态推进。
+PERSONA_MIN_DISTINCT_STATES = 2
+PERSONA_MIN_WINDOW_HOURS = 24.0
+PERSONA_PEAK_ENERGY_CAP = 1.5
+
+
+def persona_upgrade_verdict(*, distinct_state_count: int,
+                            first_seen_at: str, last_verified_at: str,
+                            conflict_count: int,
+                            max_energy: float,
+                            now: float | None = None,
+                            min_states: int = PERSONA_MIN_DISTINCT_STATES,
+                            min_window_hours:
+                            float = PERSONA_MIN_WINDOW_HOURS,
+                            peak_cap: float = PERSONA_PEAK_ENERGY_CAP,
+                            ) -> dict:
+    """升级四条件（纯函数，机械可测）：①≥min_states 个独立自我状态
+    支持；②first_seen→last_verified 跨 ≥min_window_hours（两个时间
+    窗口——时间锚损坏按不满足，宁可不升级不可误升）；③conflict_
+    count==0（无明确反例）；④max_energy ≤ peak_cap（不能来自一次情
+    绪高峰）。返回 {"met", "conditions"} 审计面。"""
+
+    first = _parse_iso(first_seen_at)
+    last = _parse_iso(last_verified_at)
+    if first is None or last is None:
+        window_hours = -1.0  # 锚损坏 → 条件不满足
+    else:
+        window_hours = max(0.0, (last - first).total_seconds() / 3600.0)
+    conditions = {
+        "distinct_states_ge_2": int(distinct_state_count) >= min_states,
+        "spans_two_windows": window_hours >= float(min_window_hours),
+        "no_conflict": int(conflict_count) == 0,
+        "not_single_emotional_peak": float(max_energy) <= float(peak_cap),
+    }
+    return {"met": all(conditions.values()), "conditions": conditions}
+
+
 def finalize_reflection(parsed: dict, *, evidence: list,
                         min_evidence: int = 2,
                         user_statement_present: bool = False,
@@ -1094,15 +1234,20 @@ _SHARE_BLOCK_RE = re.compile(
 
 
 def build_share_prompt(intent: dict, finalized: dict) -> str:
-    """分享决策 prompt：探索记录（问题/初始判断/判断变化/看到了什么/
-    剩余未知/复盘建议）→ 六字段决策。要求说明与用户、共同主题或
-    Isla 长期关注的关系（§4：探索分享可不依赖用户刚发消息，但必须
-    说明关系）。"""
+    """分享决策 prompt（PLAN-subjectivity-state 探索与分享决策）：
+    探索记录（问题/初始判断/判断变化/看到了什么/剩余未知/复盘建议）
+    → 七字段决策。不再要求「必须说明与用户的关系」——relation_
+    strength=none 是合法决策（independent 轨尤其如此）；只有
+    motivation=memory_callback 才要求真实 related_memory_ids，其它
+    动机不得为了满足理由去寻找用户记忆。"""
     proposal = intent.get("proposal") or {}
+    memory_ids = intent.get("related_memory_ids") or []
     return (
         f"【探索问题】{intent.get('question') or ''}\n"
         f"【轨】{intent.get('track') or ''}（relationship=与用户/共同"
-        f"主题相关；independent=自有关注）\n"
+        f"主题相关；independent=自有关注，允许与用户完全无关）\n"
+        f"【真实关联的记忆 ID】"
+        f"{'、'.join(str(m) for m in memory_ids) if memory_ids else '（无）'}\n"
         f"【我原来以为】{finalized.get('initial_belief') or '（无）'}\n"
         f"【后来看到】{finalized.get('observed') or '（无）'}\n"
         f"【判断是否改变】{finalized.get('belief_change') or '（无）'}\n"
@@ -1113,20 +1258,27 @@ def build_share_prompt(intent: dict, finalized: dict) -> str:
         "share: yes|no\n"
         "audience: user|session|internal\n"
         "timeliness: now|later（是否现在分享）\n"
-        "reason: 为什么此时值得（或不值得）打扰——须说明与用户、共同"
-        "主题或长期关注的关系\n"
-        "opening: 用什么自然方式引入（一句话）\n"
+        "motivation: self_reaction、curiosity、complaint、discovery、"
+        "practical_relevance、memory_callback、unfinished_thought 或 "
+        "none（真实分享动机；none=此刻不想分享，是正常结果）\n"
+        "relation_strength: none|weak|strong（与用户/共同主题/长期关"
+        "注的真实关联强度；没有关联就如实填 none，绝不为了分享而寻找"
+        "或编造用户记忆）\n"
+        "opening_angle: 想从哪个角度说（一句）\n"
         "confidence: high|medium|low（证据是否足够）\n"
         "</exploration_share>\n"
-        "纪律：低置信度、纯随机兴趣（低优先档来源）和未完成的探索"
-        "只应决定后台记录，不应打扰用户。"
+        "纪律：只有 motivation=memory_callback 才允许引用真实记忆 ID；"
+        "没有关联时 relation_strength 填 none。低置信度、纯随机兴趣"
+        "（低优先档来源）和未完成的探索只应决定后台记录，不应打扰"
+        "用户。"
     )
 
 
 def parse_share_decision(text: str) -> dict | None:
     """分享决策结构化解析（fail-closed）：块缺失/share 字段缺失/
-    audience/timeliness/confidence 枚举外 → None（=不分享，绝不静默
-    采信）。reason/opening 宽容（缺省空串）。"""
+    audience/timeliness/confidence/motivation/relation_strength 枚举
+    外 → None（=不分享，绝不静默采信）。opening_angle 宽容（缺省空
+    串）。share_worthy 兼容字段= motivation 非 none 且 share=yes。"""
     raw = str(text or "")
     m = _SHARE_BLOCK_RE.search(raw)
     if m is None:
@@ -1138,17 +1290,43 @@ def parse_share_decision(text: str) -> dict | None:
     audience = fields.get("audience", "").strip()
     timeliness = fields.get("timeliness", "").strip()
     confidence = fields.get("confidence", "").strip()
+    motivation = fields.get("motivation", "").strip()
+    relation_strength = fields.get("relation_strength", "").strip()
     if audience not in AUDIENCES:
         return None
     if timeliness not in TIMELINESS:
         return None
     if confidence not in CONFIDENCE_LEVELS:
         return None
+    if motivation not in MOTIVATIONS:
+        return None
+    if relation_strength not in RELATION_STRENGTHS:
+        return None
     return {
         "share": share_raw == "yes",
         "audience": audience,
         "timeliness": timeliness,
-        "reason": fields.get("reason", "").strip(),
-        "opening": fields.get("opening", "").strip(),
+        "motivation": motivation,
+        "relation_strength": relation_strength,
+        "opening_angle": fields.get("opening_angle", "").strip(),
         "confidence": confidence,
+        # 兼容消费方（旧插件面 reason/opening 语义由插件组装落库）
+        "reason": "",
+        "opening": fields.get("opening_angle", "").strip(),
     }
+
+
+def validate_share_decision(decision: dict, *,
+                            has_memory_ids: bool) -> dict:
+    """分享决策机械校验（PLAN：memory_callback 才要求真实
+    related_memory_ids）：memory_callback 无真实记忆 ID → 拒绝（
+    {"ok": False, "reject_reason": ...}）——绝不为了满足动机编造记
+    忆关联。其它动机恒通过（relation_strength=none 合法）。"""
+
+    if str(decision.get("motivation") or "") == "memory_callback" \
+            and not has_memory_ids:
+        return {"ok": False,
+                "reject_reason": (
+                    "memory_callback 无真实记忆 ID（拒绝——宁可没有"
+                    "关联不许编造关联）")}
+    return {"ok": True, "reject_reason": ""}
