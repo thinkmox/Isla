@@ -225,6 +225,71 @@ class TestQueuedNotExpressed:
         assert gov.last_push_at is None
         assert affect.list_pushes() == []
 
+    def test_wake_natural_publishes_final_expression_with_path(
+            self, tmp_path):
+        """PLAN-subjectivity-final-loop：wake 自然表达发布即 final
+        expression（final_expression=True + path=natural），路径随账
+        本 metadata 与 jsonl 三面留痕。"""
+        provider = FakeProvider(reaction_blocks=[REACTION_SHARE],
+                                drafts=[NATURAL_CLEAN])
+        plugin, gov, affect, states, ledger = _wake(tmp_path,
+                                                    provider=provider)
+        assert asyncio.run(plugin.tick(BASE)) == 1
+        msg = plugin._ctx.bus.inbound[0]
+        assert msg.metadata["final_expression"] is True
+        assert msg.metadata["expression_path"] == "natural"
+        expr_id = msg.metadata["expression_id"]
+        assert ledger.get(expr_id)["metadata"]["expression_path"] == \
+            "natural"
+        assert ledger.get(expr_id)["metadata"]["fallback_reason"] == ""
+        rows = [json.loads(line) for line in
+                (tmp_path / "expr.jsonl").read_text(
+                    encoding="utf-8").splitlines()]
+        natural_rows = [r for r in rows
+                        if r.get("expression_path") == "natural"]
+        assert len(natural_rows) == 1
+
+    def test_wake_quality_rejection_path_logged(self, tmp_path):
+        """必须覆盖⑬（wake 侧）：质量拒绝 → jsonl expression_path=
+        quality_rejected、零发布零账本（拒绝稿不产生投递账本）。"""
+        provider = FakeProvider(
+            reaction_blocks=[REACTION_SHARE],
+            drafts=["我们之前提到的那个算法又出事了。"])  # 无 ID 提共同经历
+        plugin, gov, affect, states, ledger = _wake(tmp_path,
+                                                    provider=provider)
+        assert asyncio.run(plugin.tick(BASE)) == 0
+        assert plugin._ctx.bus.inbound == []
+        assert ledger.counts()["queued"] == 0
+        rows = [json.loads(line) for line in
+                (tmp_path / "expr.jsonl").read_text(
+                    encoding="utf-8").splitlines()]
+        rejected = [r for r in rows
+                    if r.get("expression_path") == "quality_rejected"]
+        assert len(rejected) == 1
+        assert rejected[0]["fallback_reason"] == ""
+        assert all(r.get("expression_path") != "natural" for r in rows)
+
+    def test_tally_expression_paths_splits_fallback_and_compat(self):
+        """P2 指标数据源：tally 分型计数——fallback_rate 只统计
+        template_fallback；compat_template 不计入。"""
+        from agent.self_expression import tally_expression_paths
+        rows = [
+            {"expression_path": "natural"},
+            {"expression_path": "natural"},
+            {"expression_path": "template_fallback"},
+            {"expression_path": "compat_template"},
+            {"expression_path": "quality_rejected"},
+            {},  # 旧轮次日志无字段 → unknown
+        ]
+        tally = tally_expression_paths(rows)
+        assert tally["natural"] == 2
+        assert tally["template_fallback"] == 1
+        assert tally["compat_template"] == 1
+        assert tally["quality_rejected"] == 1
+        assert tally["unknown"] == 1
+        # template_fallback_rate 口径 = fallback /（自然模式表达数）；
+        # compat 不进分子也不进分母（tally 键独立可查）
+
 
 # ── 失败路径：不结算不计数 ───────────────────────────────────────
 
@@ -608,8 +673,10 @@ class TestExplorationDelivery:
         assert gov.last_push_at == BASE
 
     def test_template_fallback_records_reason(self, tmp_path):
-        """SHARE_TEMPLATE 只作显式回退：生成异常 → 回退发送 + 账本
-        入队 + fallback_reason 留痕（jsonl + metadata）。"""
+        """SHARE_TEMPLATE 只作显式回退（PLAN-subjectivity-final-loop
+        P2 四路径分型）：生成异常 → template_fallback（不再与兼容模
+        板共用 template）+ final expression 直投 + 账本入队 + 路径随
+        账本 metadata 留痕。"""
         class BoomNatural(FakeProvider):
             async def chat(self, **kwargs):
                 if kwargs.get("system") == NATURAL_EXPRESSION_SYSTEM:
@@ -623,20 +690,28 @@ class TestExplorationDelivery:
         assert asyncio.run(plugin.review_cycle(BASE)) == CYCLE_SHARED
         msg = plugin._ctx.bus.inbound[0]
         assert "我刚才在继续想" in msg.content
-        assert msg.metadata["expression_path"] == "template"
+        assert msg.metadata["expression_path"] == "template_fallback"
         assert msg.metadata["fallback_reason"] == "natural_generation_error"
+        assert msg.metadata["final_expression"] is True
         expr_id = msg.metadata["expression_id"]
-        assert ledger.get(expr_id)["status"] == "queued"  # 回退也入队
+        row = ledger.get(expr_id)
+        assert row["status"] == "queued"  # 回退也入队
+        assert row["metadata"]["expression_path"] == "template_fallback"
+        assert row["metadata"]["fallback_reason"] == \
+            "natural_generation_error"
         rows = [json.loads(line) for line in
                 (tmp_path / "expr.jsonl").read_text(
                     encoding="utf-8").splitlines()]
         fallback_rows = [r for r in rows if r.get("fallback")]
         assert len(fallback_rows) == 1
+        assert fallback_rows[0]["expression_path"] == "template_fallback"
         assert fallback_rows[0]["fallback_reason"] == \
             "natural_generation_error"
 
     def test_compat_template_path_writes_no_ledger(self, tmp_path):
-        """兼容模式（natural 关）：旧模板即时结算、不写投递账本。"""
+        """兼容模式（natural 关）：旧模板即时结算、不写投递账本；P2
+        分型：expression_path=compat_template（不再叫 template）、不
+        带 final_expression（旧 programmatic 语义逐位同旧）。"""
         provider = FakeProvider(reflections=[REFLECTION],
                                 shares=[SHARE_PLAIN])
         plugin, store, states, ledger, gov = _exploration(tmp_path, provider,
@@ -644,9 +719,35 @@ class TestExplorationDelivery:
         _reviewing_intent(store)
         assert asyncio.run(plugin.review_cycle(BASE)) == CYCLE_SHARED
         msg = plugin._ctx.bus.inbound[0]
-        assert msg.metadata["expression_path"] == "template"
+        assert msg.metadata["expression_path"] == "compat_template"
         assert msg.metadata.get("fallback_reason", "") == ""
+        assert "final_expression" not in msg.metadata
         assert gov.last_push_at == BASE  # 旧即时结算语义同旧
         assert ledger.counts() == {s: 0 for s in (
             "queued", "generated", "delivered", "generation_failed",
             "delivery_failed")}  # 账本零写入
+
+    def test_natural_share_path_distinct_from_fallback_and_compat(
+            self, tmp_path):
+        """必须覆盖⑬（探索侧）：natural 成功路径三面留痕分型——入站
+        metadata=natural+final_expression、账本 metadata=natural、
+        jsonl expression_path=natural。"""
+        provider = FakeProvider(reflections=[REFLECTION],
+                                shares=[SHARE_PLAIN])
+        plugin, store, states, ledger, gov = _exploration(tmp_path, provider)
+        _reviewing_intent(store)
+        assert asyncio.run(plugin.review_cycle(BASE)) == CYCLE_SHARED
+        msg = plugin._ctx.bus.inbound[0]
+        assert msg.metadata["expression_path"] == "natural"
+        assert msg.metadata["fallback_reason"] == ""
+        assert msg.metadata["final_expression"] is True
+        expr_id = msg.metadata["expression_id"]
+        assert ledger.get(expr_id)["metadata"]["expression_path"] == \
+            "natural"
+        rows = [json.loads(line) for line in
+                (tmp_path / "expr.jsonl").read_text(
+                    encoding="utf-8").splitlines()]
+        natural_rows = [r for r in rows
+                        if r.get("expression_path") == "natural"]
+        assert len(natural_rows) == 1
+        assert natural_rows[0]["fallback_reason"] == ""

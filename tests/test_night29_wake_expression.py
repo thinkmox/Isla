@@ -173,6 +173,10 @@ class TestCandidateContext:
         assert msg.metadata["source_kind"] == "wake"
         assert msg.metadata["state_id"] == ""
         assert "intent_id" not in msg.metadata
+        # P1（PLAN-subjectivity-final-loop）兼容语义：v2 模板路径
+        # （natural 关）不带 final_expression——保持旧 programmatic
+        # 语义（AgentLoop 按任务书继续加工）
+        assert "final_expression" not in msg.metadata
         assert state.last_attempt()["outcome"] == "shared"
         assert gov.last_push_at is None  # 入队≠投递：尚未记账
         # delivered 回执 → 治理记账（唯一结算点）

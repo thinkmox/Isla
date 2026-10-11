@@ -65,7 +65,12 @@ from agent.plugins.builtin.wake_plugin import (
 )
 from agent.proactive_governance import ProactiveGovernance
 from agent.self_expression import (
+    FALLBACK_NATURAL_GENERATION_ERROR,
     NATURAL_EXPRESSION_SYSTEM,
+    PATH_COMPAT_TEMPLATE,
+    PATH_NATURAL,
+    PATH_QUALITY_REJECTED,
+    PATH_TEMPLATE_FALLBACK,
     build_expression_prompt as build_natural_expression_prompt,
     check_expression,
     compose_expression,
@@ -844,6 +849,7 @@ class ExplorationPlugin(Plugin):
         push_allowed = bool(decision["share"]) \
             and self._share_mode == "active"
         natural_result = None
+        expression_path = ""  # P2：本周期实际走的表达路径（决策日志）
         if push_allowed:
             # 治理闸（继承全部主动消息治理）：探索独立日上限（night29
             # pace：经读端取有效值——active 态乘数生效，shadow/关态原
@@ -883,41 +889,55 @@ class ExplorationPlugin(Plugin):
         if push_allowed:
             channel, chat_id = self._share_target()
             fallback_reason = ""
+            final_expression = False
             if natural_result is not None:
                 content = natural_result["content"]
+                expression_path = PATH_NATURAL
+                # P1 final expression：已过质量检查的自然表达稿就是最
+                # 终投递文本——AgentLoop 直投不再二次生成
+                final_expression = True
             elif self._natural_expression_enabled:
                 # 显式 template_fallback：自然表达生成异常时的唯一回
                 # 退路径（PLAN：SHARE_TEMPLATE 只允许作显式回退，须
-                # 记录 fallback_reason——template_fallback_rate 守门）
+                # 记录 fallback_reason——template_fallback_rate 守门；
+                # P2 起与兼容模板分型，不再共用 expression_path=
+                # template）。回退稿同为插件定稿 → final expression
                 content = SHARE_TEMPLATE.format(
                     topic=intent.get("question") or "之前的话题",
                     initial_belief=finalized.get("initial_belief")
                     or "不太确定",
                     observed=finalized.get("observed") or "一些新的资料")
-                fallback_reason = "natural_generation_error"
+                fallback_reason = FALLBACK_NATURAL_GENERATION_ERROR
+                expression_path = PATH_TEMPLATE_FALLBACK
+                final_expression = True
             else:
-                # 兼容模式（natural 关）：旧模板现状路径逐位同旧
+                # 兼容模式（natural 关）：旧模板现状路径逐位同旧（旧
+                # programmatic 语义——AgentLoop 仍按普通任务加工）
                 content = SHARE_TEMPLATE.format(
                     topic=intent.get("question") or "之前的话题",
                     initial_belief=finalized.get("initial_belief")
                     or "不太确定",
                     observed=finalized.get("observed") or "一些新的资料")
+                expression_path = PATH_COMPAT_TEMPLATE
             expression_id = f"expl:{intent_id}:{int(now)}"
             state_ref = (natural_result or {}).get("state_id") or state_id
             if self._natural_expression_enabled:
                 # P1：入队记账（queued）——结算归 delivered 回执（生
-                # 成/投递失败不结算不计数）；模板回退显式留痕
+                # 成/投递失败不结算不计数）；P2：表达路径随账本
+                # metadata 落账 + 回退显式留痕（jsonl）
                 self.ledger.prepare(
                     expression_id, source=EXPRESS_SOURCE_KIND,
-                    state_id=state_ref, intent_id=intent_id, now=now)
-                if fallback_reason:
+                    state_id=state_ref, intent_id=intent_id, now=now,
+                    metadata={"expression_path": expression_path,
+                              "fallback_reason": fallback_reason})
+                if expression_path == PATH_TEMPLATE_FALLBACK:
                     log_expression(self._expression_log_path, dict(
                         content=content, state_id=state_ref,
                         motivation=decision["motivation"],
                         relation_strength=decision["relation_strength"],
                         used_memory_ids=[], ts=_iso(now),
                         source="exploration", intent_id=intent_id,
-                        expression_path="template",
+                        expression_path=PATH_TEMPLATE_FALLBACK,
                         expression_id=expression_id, fallback=True,
                         fallback_reason=fallback_reason, ok=True,
                         violations=[]))
@@ -935,10 +955,14 @@ class ExplorationPlugin(Plugin):
                     "relation_strength": decision["relation_strength"],
                     "used_memory_ids": (natural_result or {}).get(
                         "used_memory_ids") or [],
-                    "expression_path": ("natural" if natural_result
-                                        is not None else "template"),
+                    "expression_path": expression_path,
                     "expression_id": expression_id,
                     "fallback_reason": fallback_reason,
+                    # P1：新模式（natural 开态）走 final expression
+                    # 直投；兼容模式（natural 关）不带此键——旧
+                    # programmatic 语义逐位同旧
+                    **({"final_expression": True}
+                       if final_expression else {}),
                 },
             ))
             if self._natural_expression_enabled:
@@ -983,11 +1007,13 @@ class ExplorationPlugin(Plugin):
             motivation=decision["motivation"],
             relation_strength=decision["relation_strength"], now=now)
         # night29 统一决策日志：分享决策行（outcome=shared/gated/
-        # background，gate_note 已含闸位原因——影子期可推演）
+        # background，gate_note 已含闸位原因——影子期可推演；P2 起
+        # expression_path 随行，兼容/回退/自然分型可从日志还原）
         share_outcome = "shared" if (decision["share"] and
                                      self._share_mode == "active"
                                      and not gate_note and not forced)             else ("gated" if gate_note else "background")
-        self._pace_log(dict(self._base_gates(), quiet=False),
+        self._pace_log(dict(self._base_gates(), quiet=False,
+                            expression_path=expression_path or None),
                        share_outcome, now)
         return "shared" if (decision["share"] and
                             self._share_mode == "active" and not gate_note
@@ -1042,7 +1068,12 @@ class ExplorationPlugin(Plugin):
         log_expression(self._expression_log_path, dict(
             result, ts=_iso(float(self._clock())), source="exploration",
             intent_id=intent.get("intent_id") or "", ok=verdict["ok"],
-            violations=verdict["violations"]))
+            violations=verdict["violations"],
+            # P2 四路径：成功=natural，质量拒绝=quality_rejected（不
+            # 发送不回退——拒绝稿零投递零账本）
+            expression_path=(PATH_NATURAL if verdict["ok"]
+                             else PATH_QUALITY_REJECTED),
+            fallback_reason=""))
         if not verdict["ok"]:
             logger.info("[exploration] 自然表达质量拒绝（不发送不重写）"
                         ": %s", verdict["violations"])

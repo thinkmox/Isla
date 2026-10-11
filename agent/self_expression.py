@@ -89,6 +89,18 @@ SUMMARY_STYLE_PATTERNS = (
     "这篇文章", "文章介绍了", "文章讲了", "文中提到", "报道称",
 )
 
+# ── 表达路径四分型（PLAN-subjectivity-final-loop P2）──────────────
+# 每条主动表达的 expression_path 落 jsonl/账本 metadata/入站 metadata，
+# 使 fallback 率、兼容模式流量与质量拒绝可分开统计：
+PATH_NATURAL = "natural"                    # 自然表达成功（最终稿直投）
+PATH_TEMPLATE_FALLBACK = "template_fallback"  # 自然表达异常后旧模板回退
+PATH_QUALITY_REJECTED = "quality_rejected"  # 质量检查拒绝（不发送不回退）
+PATH_COMPAT_TEMPLATE = "compat_template"    # 兼容模式主动使用旧模板
+EXPRESSION_PATHS = (PATH_NATURAL, PATH_TEMPLATE_FALLBACK,
+                    PATH_QUALITY_REJECTED, PATH_COMPAT_TEMPLATE)
+# 回退原因（PATH_TEMPLATE_FALLBACK 专属；其余路径恒空串）
+FALLBACK_NATURAL_GENERATION_ERROR = "natural_generation_error"
+
 
 def build_expression_prompt(*, content: str, stance: str = "",
                             unresolved_question: str = "",
@@ -208,3 +220,18 @@ def log_expression(path, row: dict) -> bool:
     except Exception as e:
         logger.warning("[self_expression] 留痕失败（fail-open）: %s", e)
         return False
+
+
+def tally_expression_paths(rows) -> dict:
+    """表达路径分型计数（纯函数，PLAN-subjectivity-final-loop P2 指
+    标数据源）：按 expression_path 清点 jsonl 行——template_fallback_
+    rate 只统计 template_fallback 键（自然表达异常后的显式回退）；
+    compat_template 兼容流量与 quality_rejected 质量拒绝各自独立，
+    不计入 fallback。未知/缺省路径归 "unknown"（旧轮次日志可区分）。"""
+
+    tally = {path: 0 for path in EXPRESSION_PATHS}
+    tally["unknown"] = 0
+    for row in list(rows or []):
+        path = str((row or {}).get("expression_path") or "").strip()
+        tally[path if path in EXPRESSION_PATHS else "unknown"] += 1
+    return tally

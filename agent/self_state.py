@@ -434,10 +434,13 @@ class SelfStateStore:
         return [self._row_to_state(r) for r in
                 self._conn.execute(sql, params).fetchall()]
 
-    def list_expressed_unresponded(self, *, now: float,
-                                   window_hours: float = 24.0) -> list:
-        """表达后待回应判定的状态（status=expressed 且表达时间在窗
-        口内且未记录过回应判定——回应记录钩子消费，幂等锚）。"""
+    def list_expressed_unresponded(self) -> list:
+        """表达后待回应判定的状态（status=expressed 且无回应判定锚
+        response_recorded_at——回应记录钩子消费，幂等锚）。回应窗口
+        语义（PLAN-subjectivity-final-loop P1）不在此过滤：窗口内暂
+        无回复的行保持 pending 也返回，窗口结束与否由
+        record_pending_responses 按 last_expressed_at + window_hours
+        判定——提前写未回应会吞掉窗口内迟到的真实回复。"""
         rows = self._conn.execute(
             "SELECT * FROM self_states WHERE status = 'expressed'"
             " ORDER BY last_expressed_at").fetchall()
@@ -446,14 +449,9 @@ class SelfStateStore:
             meta = self._row_to_state(row).get("metadata") or {}
             if meta.get("response_recorded_at"):
                 continue
-            anchor = _parse_iso(row["last_expressed_at"] or "")
-            if anchor is None:
+            if _parse_iso(row["last_expressed_at"] or "") is None:
                 continue
-            age_hours = max(
-                0.0, (datetime.fromtimestamp(now) - anchor)
-                .total_seconds() / 3600.0)
-            if age_hours <= float(window_hours):
-                out.append(self._row_to_state(row))
+            out.append(self._row_to_state(row))
         return out
 
     # ── 状态迁移与更新 ───────────────────────────────────────────
@@ -576,7 +574,12 @@ class SelfStateStore:
                 f"迁 active）")
         now_iso = _iso(now)
         meta = dict(self._row_to_state(row).get("metadata") or {})
+        # 重表达清除上一轮回应判定锚（新一轮表达开启新的回应窗；
+        # response_status/observed 同清——PLAN-subjectivity-final-loop
+        # 三字段 metadata 语义）
         meta.pop("response_recorded_at", None)
+        meta.pop("response_status", None)
+        meta.pop("response_observed_at", None)
         self._conn.execute(
             "UPDATE self_states SET status = 'expressed',"
             " last_expressed_at = ?, last_updated_at = ?,"
@@ -590,24 +593,35 @@ class SelfStateStore:
 
     def record_response(self, state_id: str, *, responded: bool,
                         negative: bool = False,
+                        observed_at: float | None = None,
                         now: float | None = None) -> dict:
         """用户回应记录（state reinforcement / 衰减 / 硬抑制）：
         negative=True → dropped（明确拒绝=状态终止；48h 全局硬压制
         归 affect.suppression，两层独立）；responded=True → 能量加成
         + expressed→active 重新激活；responded=False → 能量减半（表
-        达冷却的落地面；未回应≠拒绝，不减状态——删失数据语义）。"""
+        达冷却的落地面；未回应≠拒绝，不减状态——删失数据语义）。
+        回应判定三字段 metadata（PLAN-subjectivity-final-loop P1）：
+        response_observed_at=用户回复事件时刻（判定依据的锚）、
+        response_recorded_at=判定写入时刻（幂等锚）、response_status
+        =responded|unresponded|negative——pending 态三者皆无（窗口内
+        暂无回复不写任何判定）。"""
         row = self._get_row(state_id)
         if row is None:
             raise ValueError(f"状态不存在: {state_id}")
         now_iso = _iso(now)
         meta = dict(self._row_to_state(row).get("metadata") or {})
         meta["response_recorded_at"] = now_iso
+        if observed_at is not None:
+            meta["response_observed_at"] = _iso(observed_at)
         if negative:
+            meta["response_status"] = "negative"
             meta["rejected_at"] = now_iso
             if row["status"] != "dropped":
                 self.update_state(state_id, status="dropped", now=now)
             return self.update_state(state_id,
                                      metadata_merge=meta, now=now)
+        meta["response_status"] = "responded" if responded \
+            else "unresponded"
         if responded:
             if row["status"] == "expressed":
                 self.update_state(state_id, status="active", now=now)
@@ -681,15 +695,17 @@ def attribute_state_response(user_events: list, expressed_epoch: float,
     """单个状态表达后的回应归因（纯函数）：(expressed_at+ε,
     expressed_at+window] 内的真实用户消息=一次回应；恰在任何推送时
     刻 ±ε 内的用户事件排除（programmatic 注入本身，affect 同款）。
-    返回 {"responded": bool, "reply_text": str, "negative": False}
-    （negative 恒 False 占位——负信号判定归调用方经
-    affect.hits_negative_signal 消费 reply_text，本模块不复制词表）。
+    返回 {"responded": bool, "reply_text": str, "reply_ts": float|None,
+    "negative": False}（negative 恒 False 占位——负信号判定归调用方经
+    affect.hits_negative_signal 消费 reply_text，本模块不复制词表；
+    reply_ts=回应用户事件时刻，response_observed_at 的数据源）。
     时间锚非法 → 未回应（保守向下）。"""
 
     try:
         anchor = float(expressed_epoch)
     except (TypeError, ValueError):
-        return {"responded": False, "reply_text": "", "negative": False}
+        return {"responded": False, "reply_text": "", "reply_ts": None,
+                "negative": False}
     window_end = anchor + float(window_hours) * 3600.0
     pushes = [p for p in (push_epochs or [])
               if isinstance(p, (int, float))]
@@ -707,8 +723,10 @@ def attribute_state_response(user_events: list, expressed_epoch: float,
             continue
         return {"responded": True,
                 "reply_text": str(event.get("text") or ""),
+                "reply_ts": ts,
                 "negative": False}
-    return {"responded": False, "reply_text": "", "negative": False}
+    return {"responded": False, "reply_text": "", "reply_ts": None,
+            "negative": False}
 
 
 def record_pending_responses(store: SelfStateStore,
@@ -720,9 +738,17 @@ def record_pending_responses(store: SelfStateStore,
     取 expressed 未判定状态 → 读端拉用户事件（闭包注入，会话库只读）
     → 逐状态归因 → record_response（responded/negative 经负信号词表
     判定，词表归 affect.hits_negative_signal——本模块不复制词表）→
-    metadata 幂等锚。读端异常 fail-open 返回 0（不炸周期）。"""
-    pending = store.list_expressed_unresponded(now=now,
-                                               window_hours=window_hours)
+    metadata 幂等锚。读端异常 fail-open 返回 0（不炸周期）。
+
+    回应窗口语义（PLAN-subjectivity-final-loop P1）：窗口=
+    (expressed_at+ε, expressed_at+window]。
+    - 窗口内找到用户回复（含明确负信号）→ 立即归因结算（负信号不等
+      完整窗口）；
+    - 窗口内暂无回复 → 保持 pending，不写 responded=false、不写
+      response_recorded_at（提前写未回应会吞掉窗口内迟到的真实回复）；
+    - 当前时间越过窗口结束仍无回复 → 才写入 responded=false。
+    """
+    pending = store.list_expressed_unresponded()
     if not pending:
         return 0
     events = []
@@ -761,15 +787,23 @@ def record_pending_responses(store: SelfStateStore,
         parsed = _parse_iso(state.get("last_expressed_at") or "")
         if parsed is None:
             continue
+        anchor_ts = parsed.timestamp()
         verdict = attribute_state_response(
-            events, parsed.timestamp(), push_epochs=push_epochs,
+            events, anchor_ts, push_epochs=push_epochs,
             window_hours=window_hours, epsilon=epsilon)
-        store.record_response(
-            state["state_id"], responded=verdict["responded"],
-            negative=(verdict["responded"]
-                      and hits_negative_signal(verdict["reply_text"])),
-            now=now)
-        count += 1
+        if verdict["responded"]:
+            # 窗口内真实回复（明确负信号立即抑制，不等完整窗口）
+            store.record_response(
+                state["state_id"], responded=True,
+                negative=hits_negative_signal(verdict["reply_text"]),
+                observed_at=verdict.get("reply_ts"), now=now)
+            count += 1
+        elif float(now) >= anchor_ts + float(window_hours) * 3600.0:
+            # 窗口结束仍无回复才结算 unresponded；窗口内沉默=pending
+            # 零写入（迟到回复仍可被后续周期归因）
+            store.record_response(state["state_id"], responded=False,
+                                  now=now)
+            count += 1
     return count
 
 
@@ -840,8 +874,11 @@ def compute_subjectivity_delivery_metrics(*, reactions_total: int = 0,
     - state_fade_rate：状态衰减迁移 / 建状态数（念头自然淡出观测）；
     - state_duplicate_merge_rate：去重合并 / 建状态数（P2 收紧后的
       过合并观测）；
-    - template_fallback_rate：模板回退占表达的比例（SHARE_TEMPLATE
-      只允许异常回退的守门观测）。
+    - template_fallback_rate：模板回退占表达的比例（守门观测；
+      PLAN-subjectivity-final-loop P2 起 fallback 只统计
+      expression_path=template_fallback——自然表达器异常后的显式回
+      退；compat_template 兼容模式流量与 quality_rejected 拒绝均不计
+      入，计数源用 tally_expression_paths 分型口径）。
 
     分母为零 → 0.0（无数据不虚构比率）。"""
 

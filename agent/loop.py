@@ -83,6 +83,14 @@ _FAILED_GENERATION_TEXTS = ("", "（无响应）", "（已达到最大迭代次�
 _EXPRESSION_META_KEYS = ("expression_id", "state_id", "intent_id",
                          "source_kind")
 
+# final expression（PLAN-subjectivity-final-loop P1）：插件内已通过质
+# 量检查的自然表达稿就是最终准备投递的文本——不再经普通 agent 回合
+# 二次生成。入站 metadata 携带 final_expression=true 时按直投语义处
+# 理：不追加 user 历史、不调用 provider、不触发记忆召回/prompt/工具，
+# 直接构造带溯源四键的 OutboundMessage 交给既有 outbound dispatcher，
+# 由真实渠道回执结算（生成成功≠delivered）。
+_FINAL_EXPRESSION_KEY = "final_expression"
+
 
 def _expression_passthrough(metadata: dict | None) -> dict:
     """从 programmatic 入站 metadata 提取表达溯源键（缺省/空值不透传）。"""
@@ -305,7 +313,11 @@ class AgentLoop:
                 msg = await asyncio.wait_for(self.bus.consume_inbound(), timeout=1.0)
                 try:
                     response = await self.handle_message(msg)
-                    await self.bus.publish_outbound(response)
+                    # final expression 生成失败（空稿/占位形态）返回空
+                    # 文本零溯源载体——不发布（渠道不收空消息；回执已
+                    # 按 generation_failed 落账）
+                    if response.text.strip() or response.metadata:
+                        await self.bus.publish_outbound(response)
                 except Exception as e:
                     logger.error(f"处理消息出错: {e}", exc_info=True)
                     await self.bus.publish_outbound(OutboundMessage(
@@ -390,6 +402,11 @@ class AgentLoop:
     # ── 私有方法 ──────────────────────────────────────────────────
 
     async def _process(self, msg: InboundMessage, on_delta=None) -> OutboundMessage:
+        # final expression 直投（PLAN-subjectivity-final-loop P1）：插件
+        # 内已定稿的自然表达——一切普通回合加工都不发生（命令拦截也无
+        # 意义），见 _process_final_expression。
+        if bool((msg.metadata or {}).get(_FINAL_EXPRESSION_KEY)):
+            return await self._process_final_expression(msg)
         # night25-commands：命令早期拦截（/undo /status /chatid）——命中
         # 不进 history、不触发记忆/压缩/整合/wake，直返回执 Outbound-
         # Message（回执以 assistant 事件落库保持渠道回放一致，声明）。
@@ -531,6 +548,45 @@ class AgentLoop:
             delivery_status="delivered",
             chat_id=msg.chat_id if programmatic else None,
             media=outbound_media,
+            metadata=expr_meta or None,
+        )
+
+    # ── final expression 直投（PLAN-subjectivity-final-loop P1）─────
+
+    async def _process_final_expression(
+            self, msg: InboundMessage) -> OutboundMessage:
+        """final expression：内容已是最终消息。不追加 user 历史、不调
+        provider、不触发记忆召回/普通对话 prompt/工具调用（不进任何插
+        件回合分发），直接构造带溯源 metadata 的 OutboundMessage 交给
+        既有 outbound bus/channel dispatcher——delivered 与否由渠道回
+        执结算（本方法不结算表达）。空稿/占位形态=生成失败：回执
+        generation_failed、出站剥键（不产生 delivered）。assistant 事
+        件照常落会话库（渠道回放一致：用户看到过这条），user 侧零落
+        库零入史。"""
+
+        meta = msg.metadata or {}
+        expr_meta = _expression_passthrough(meta)
+        text = str(msg.content or "").strip()
+        if not text or _is_failed_generation(text):
+            expr_id = expr_meta.get("expression_id")
+            if expr_id:
+                try:
+                    await self.bus.emit_delivery_receipt(
+                        expr_id, STATUS_GENERATION_FAILED)
+                except Exception as e:
+                    logger.warning("投递回执（generation_failed）广播失败: %s", e)
+            logger.error("final expression 空稿/失败形态（不投递，"
+                         "expression_id=%s）", expr_id or "")
+            return OutboundMessage(
+                channel=msg.channel, role="assistant", text="",
+                chat_id=msg.chat_id, metadata=None)
+        stored = self._log_event(msg.channel, "assistant", text,
+                                 delivery_status="delivered")
+        return OutboundMessage(
+            channel=msg.channel, role="assistant", text=text,
+            seq=stored.seq if stored is not None else None,
+            delivery_status="delivered",
+            chat_id=msg.chat_id,
             metadata=expr_meta or None,
         )
 

@@ -62,7 +62,10 @@ from agent.expression_delivery import (
 from agent.plugins.base import Plugin, PluginContext
 from agent.proactive_governance import ProactiveGovernance
 from agent.self_expression import (
+    FALLBACK_NATURAL_GENERATION_ERROR,
     NATURAL_EXPRESSION_SYSTEM,
+    PATH_NATURAL,
+    PATH_QUALITY_REJECTED,
     SUMMARY_STYLE_PATTERNS,
     build_expression_prompt as build_natural_expression_prompt,
     check_expression,
@@ -820,6 +823,11 @@ class WakePlugin(Plugin):
         log_expression(self._expression_log_path, dict(
             result, ts=_iso(float(self._clock())), source="wake",
             ok=verdict["ok"], violations=verdict["violations"],
+            # P2 四路径：成功=natural，质量拒绝=quality_rejected（不
+            # 发送不回退——拒绝稿零投递零账本）
+            expression_path=(PATH_NATURAL if verdict["ok"]
+                             else PATH_QUALITY_REJECTED),
+            fallback_reason="",
             **(log_extra or {})))
         if not verdict["ok"]:
             logger.info(
@@ -1135,8 +1143,13 @@ class WakePlugin(Plugin):
                         "motivation": natural["motivation"],
                         "relation_strength": natural["relation_strength"],
                         "used_memory_ids": natural["used_memory_ids"],
-                        "expression_path": "natural",
+                        "expression_path": PATH_NATURAL,
+                        # P1 final expression：已过质量检查的稿就是最
+                        # 终投递文本——AgentLoop 直投不再二次生成
+                        "final_expression": True,
+                        "fallback_reason": "",
                     }
+                    gates["expression_path"] = PATH_NATURAL
                 else:
                     thought = (concern or {}).get("text") or (
                         (reaction or {}).get("stance")
@@ -1151,6 +1164,7 @@ class WakePlugin(Plugin):
                             "memory_link") or "",
                         "expression_path": "v2",
                     }
+                    gates["expression_path"] = "v2"
                     log_expression(self._expression_log_path, dict(
                         content=content, state_id=state_id,
                         motivation=expr_meta["motivation"],
@@ -1160,13 +1174,22 @@ class WakePlugin(Plugin):
                         expression_id=expression_id,
                         concern_hit=concern_hit,
                         summary_style_retry=retried, ok=True,
-                        violations=[]))
+                        violations=[], fallback_reason=""))
                 # P1：入队记账（queued）+ 真实投递回执结算——publish_
                 # inbound 返回只代表进入 inbound 队列，mark_expressed/
                 # 治理记账/推送落账/推送计数全部延迟到 delivered 回执
-                # （_on_delivery_receipt）；生成/投递失败不结算不计数
+                # （_on_delivery_receipt）；生成/投递失败不结算不计数。
+                # P2：表达路径随账本 metadata 落账（经 expression_id
+                # 可追踪路径与最终结果）
                 self.ledger.prepare(expression_id, source=WAKE_SOURCE_KIND,
-                                    state_id=state_id, now=now)
+                                    state_id=state_id, now=now,
+                                    metadata={
+                                        "expression_path":
+                                            expr_meta["expression_path"],
+                                        "fallback_reason":
+                                            expr_meta.get(
+                                                "fallback_reason", ""),
+                                    })
                 await self._ctx.bus.publish_inbound(InboundMessage(
                     channel=channel, sender="wake", chat_id=chat_id,
                     content=content,

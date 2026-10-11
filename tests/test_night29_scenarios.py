@@ -386,11 +386,14 @@ class TestDecisionLogReplayability:
         row = rows[0]
         assert row["source"] == "wake" and row["outcome"] == "shared"
         gates = row["gates"]
+        # P2（PLAN-subjectivity-final-loop）新增 expression_path 位：
+        # 决策日志可还原本拍走的表达路径（本测=v2 模板路径）
         assert set(gates) == {"quiet", "throttle", "pool", "concern",
                               "reaction", "emotion_urge", "pace_tier",
-                              "multiplier"}
+                              "multiplier", "expression_path"}
         assert gates["pool"] == "ok" and gates["concern"] == "hit"
         assert gates["reaction"] in ("generated", "cache_yes")
+        assert gates["expression_path"] == "v2"
         assert gates["emotion_urge"] > 0
         assert gates["pace_tier"] == "neutral"  # 零回应中性档
         assert gates["multiplier"] == 1.0

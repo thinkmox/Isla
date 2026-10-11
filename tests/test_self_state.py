@@ -5,11 +5,13 @@
 +能量累加+状态推进 noticed→simmering/fading→active）、读取（get/
 list_active active 优先于 simmering 能量降序/list_states 过滤）、
 admit_reaction（noticed→simmering、expressed→active、dropped 拒绝）、
-mark_expressed（仅 active、last_expressed_at 落盘）、record_response
-（回应加成+expressed→active、未回应能量减半、负信号 dropped）、
-fade_expired（过期 dropped/久置 fading 能量减半/fading 久置
-dropped/时间锚损坏跳过）、回应归因纯函数与 record_pending_responses
-编排（幂等/ε 排除/负信号 dropped）、指标纯函数六率、损坏库 fail-loud。
+mark_expressed（仅 active、last_expressed_at 落盘、回应判定锚同清）、
+record_response（回应加成+expressed→active、未回应能量减半、负信号
+dropped、三字段回应判定 metadata）、fade_expired（过期 dropped/久置
+fading 能量减半/fading 久置 dropped/时间锚损坏跳过）、回应归因纯函
+数与 record_pending_responses 编排（幂等/ε 排除/负信号 dropped/窗
+口语义=PLAN-subjectivity-final-loop，窗口内沉默零写入）、指标纯函数
+六率、损坏库 fail-loud。
 """
 from __future__ import annotations
 
@@ -240,21 +242,26 @@ class TestAdmitAndExpress:
         assert out["last_expressed_at"] == _iso(BASE + HOUR)
 
     def test_record_response_reinforces_and_reactivates(self, tmp_path):
-        """用户回应 → state reinforcement + expressed→active。"""
+        """用户回应 → state reinforcement + expressed→active。P1 三字
+        段 metadata：response_status=responded + observed_at=回复时刻。"""
         store = _store(tmp_path)
         state = store.create_state(content="念头", origin="feed", now=BASE)
         store.update_state(state["state_id"], status="simmering", now=BASE)
         store.update_state(state["state_id"], status="active", now=BASE)
         store.mark_expressed(state["state_id"], now=BASE)
         out = store.record_response(state["state_id"], responded=True,
+                                    observed_at=BASE + 5 * 60,
                                     now=BASE + HOUR)
         assert out["status"] == "active"
         assert out["energy"] > 0
         assert out["metadata"]["response_recorded_at"]
+        assert out["metadata"]["response_status"] == "responded"
+        assert out["metadata"]["response_observed_at"] == \
+            _iso(BASE + 5 * 60)
 
     def test_record_response_no_reply_halves_energy(self, tmp_path):
         """未回应 → 表达冷却与状态衰减（能量减半；未回应≠拒绝不减状
-        态——沉默是删失数据）。"""
+        态——沉默是删失数据）。response_status=unresponded。"""
         store = _store(tmp_path)
         state = store.create_state(content="念头", origin="feed",
                                    energy=0.8, now=BASE)
@@ -264,6 +271,8 @@ class TestAdmitAndExpress:
                                     now=BASE + HOUR)
         assert out["energy"] == pytest.approx(0.4)
         assert out["status"] == "active"
+        assert out["metadata"]["response_status"] == "unresponded"
+        assert "response_observed_at" not in out["metadata"]
 
     def test_record_response_negative_drops_state(self, tmp_path):
         """明确拒绝 → 状态终止（dropped）；48h 全局硬压制归 affect
@@ -277,6 +286,7 @@ class TestAdmitAndExpress:
                                     negative=True, now=BASE + HOUR)
         assert out["status"] == "dropped"
         assert out["metadata"]["rejected_at"]
+        assert out["metadata"]["response_status"] == "negative"
         with pytest.raises(ValueError, match="非法状态迁移"):
             store.update_state(state["state_id"], status="active",
                                now=BASE)  # 终态零出边

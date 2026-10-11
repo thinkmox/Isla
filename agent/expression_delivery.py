@@ -3,10 +3,14 @@
 把「入队」与「真实投递」拆开：publish_inbound 返回只代表进入 inbound
 队列，不代表 provider 生成成功或渠道真实投递成功。表达生命周期：
 
-    queued（入队） → generated（agent 生成成功） → delivered（渠道真实
-                      ├→ generation_failed（provider 异常/空回复/中断）
-                      │    发送成功）
+    queued（入队） → generated（出站定稿就绪） → delivered（渠道真实
+                      ├→ generation_failed（provider 异常/空回复/中断/
+                      │    发送成功）        质量稿缺失）
                       └→ delivery_failed（渠道发送失败）
+
+generated 的含义按路径分两种（PLAN-subjectivity-final-loop P1）：旧
+programmatic 路径=AgentLoop 生成成功；final expression 路径=插件内
+已过质量检查的定稿进入出站分发（零 provider 调用，文本即最终文本）。
 
 结算纪律（审计修复的语义核心）：
 
@@ -24,6 +28,7 @@
 """
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import datetime
 from pathlib import Path
@@ -55,6 +60,12 @@ CREATE TABLE IF NOT EXISTS expression_deliveries (
 )
 """
 
+# 表达路径 metadata 列（PLAN-subjectivity-final-loop P2：每条主动表
+# 达经 expression_id 可追踪路径——expression_path/fallback_reason 随
+# prepare 落账）。旧库零破坏迁移（pragma 守卫增列，reactions 同款）。
+_METADATA_MIGRATION_SQL = (
+    "ALTER TABLE expression_deliveries ADD COLUMN metadata_json TEXT")
+
 
 def _iso(now: float | None) -> str:
     if now is None:
@@ -75,6 +86,10 @@ class ExpressionDeliveryLedger:
         self._conn = sqlite3.connect(str(self.db_path))
         self._conn.row_factory = sqlite3.Row
         self._conn.execute(_SCHEMA)
+        cols = {r[1] for r in self._conn.execute(
+            "PRAGMA table_info(expression_deliveries)").fetchall()}
+        if "metadata_json" not in cols:
+            self._conn.execute(_METADATA_MIGRATION_SQL)
         self._conn.commit()
 
     def close(self) -> None:
@@ -84,17 +99,23 @@ class ExpressionDeliveryLedger:
 
     def prepare(self, expression_id: str, *, source: str = "",
                 state_id: str = "", intent_id: str = "",
+                metadata: dict | None = None,
                 now: float | None = None) -> None:
         """入队记账（queued 起点）。INSERT OR IGNORE：同 expression_id
-        重复 prepare 幂等保留首行（发布面重试不重置生命周期）。"""
+        重复 prepare 幂等保留首行（发布面重试不重置生命周期）。
+        metadata：表达路径溯源（expression_path/fallback_reason，
+        PLAN-subjectivity-final-loop P2——经 expression_id 可追踪路径
+        与最终结果）。"""
         now_iso = _iso(now)
         self._conn.execute(
             "INSERT OR IGNORE INTO expression_deliveries"
             " (expression_id, source, state_id, intent_id, status,"
-            "  created_at, updated_at, settled_at, detail)"
-            " VALUES (?, ?, ?, ?, 'queued', ?, ?, NULL, NULL)",
+            "  created_at, updated_at, settled_at, detail, metadata_json)"
+            " VALUES (?, ?, ?, ?, 'queued', ?, ?, NULL, NULL, ?)",
             (str(expression_id), str(source or ""), str(state_id or ""),
-             str(intent_id or ""), now_iso, now_iso))
+             str(intent_id or ""), now_iso, now_iso,
+             json.dumps(dict(metadata), ensure_ascii=False)
+             if metadata else None))
         self._conn.commit()
 
     def mark_generated(self, expression_id: str, *,
@@ -127,7 +148,12 @@ class ExpressionDeliveryLedger:
         row = self._conn.execute(
             "SELECT * FROM expression_deliveries WHERE expression_id = ?",
             (str(expression_id),)).fetchone()
-        return dict(row) if row is not None else None
+        if row is None:
+            return None
+        out = dict(row)
+        out["metadata"] = (json.loads(out["metadata_json"])
+                           if out.get("metadata_json") else {})
+        return out
 
     def counts(self) -> dict:
         """按状态计数（queued_to_delivered_rate 等指标的数据源）。"""

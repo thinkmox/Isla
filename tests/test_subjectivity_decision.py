@@ -179,6 +179,7 @@ class TestWakeAdmissionAndExpression:
         msg = plugin._ctx.bus.inbound[0]
         assert msg.content == NATURAL_CLEAN
         assert msg.metadata["expression_path"] == "natural"
+        assert msg.metadata["final_expression"] is True  # P1 直投定稿
         assert msg.metadata["used_memory_ids"] == []
         assert msg.metadata["expression_id"].startswith("wake:mail_")
         assert msg.metadata["source_kind"] == "wake"
@@ -489,8 +490,10 @@ class TestExplorationShareDecision:
         msg = plugin._ctx.bus.published[0]
         assert msg.content == NATURAL_CLEAN
         assert msg.metadata["expression_path"] == "natural"
+        assert msg.metadata["final_expression"] is True  # P1 直投定稿
         assert "我们之前提到" not in msg.content
-        # 回退：自然表达生成异常 → 旧模板兜底
+        # 回退：自然表达生成异常 → 旧模板兜底（P2 四路径分型：
+        # template_fallback，不再与兼容模板共用 template）
         import dataclasses
         plugin2, store2, _s2 = _exploration(tmp_path / "b", [_reflection()],
                                             shares=[])
@@ -507,17 +510,20 @@ class TestExplorationShareDecision:
         assert asyncio.run(plugin2.review_cycle(BASE)) == CYCLE_SHARED
         msg2 = plugin2._ctx.bus.published[0]
         assert "我刚才在继续想" in msg2.content  # 旧模板回退
-        assert msg2.metadata["expression_path"] == "template"
+        assert msg2.metadata["expression_path"] == "template_fallback"
 
     def test_template_path_when_natural_off(self, tmp_path):
-        """natural_expression_enabled=False → 现状模板路径逐位同旧。"""
+        """natural_expression_enabled=False → 现状模板路径逐位同旧
+        （P2 分型：compat_template；不带 final_expression——旧
+        programmatic 语义）。"""
         plugin, store, _states = _exploration(
             tmp_path, [_reflection()], [_SHARE_PLAIN], natural=False)
         _reviewing_intent(store)
         assert asyncio.run(plugin.review_cycle(BASE)) == CYCLE_SHARED
         msg = plugin._ctx.bus.published[0]
         assert "我刚才在继续想" in msg.content
-        assert msg.metadata["expression_path"] == "template"
+        assert msg.metadata["expression_path"] == "compat_template"
+        assert "final_expression" not in msg.metadata
 
     def test_quality_rejection_background_and_not_marked(self, tmp_path):
         """质量拒绝 → 不发送不重写落后台；已建状态不被标记已表达。"""
