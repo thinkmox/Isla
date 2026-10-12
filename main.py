@@ -749,6 +749,8 @@ def _build_qq(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus, 
         interrupt=agent_loop.interrupt,
         images=config.qq_images,
         inbox=inbox,
+        # 出站结构化纯文本排版（night32-md-formatter）：默认开
+        plain_text=config.qq_plain_text,
     )
     return agent_loop, bus, channel
 

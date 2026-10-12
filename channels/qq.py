@@ -19,6 +19,7 @@ from agent.dispatch.events import RECEIPT_SUCCESS
 from bus.events import InboundMessage
 from bus.queue import MessageBus
 from channels.qq_api import OneBotApiError
+from channels.qq_text_format import markdown_to_plain
 from channels.qq_utils import (
     extract_image_urls,
     extract_text,
@@ -61,6 +62,7 @@ class QQChannel:
         images: bool = False,
         attachments_dir: str = "data/attachments",
         inbox=None,
+        plain_text: bool = True,
     ) -> None:
         self.bus = bus
         self.client = client
@@ -80,6 +82,10 @@ class QQChannel:
         self._attachments_dir = attachments_dir
         # durable 出站账本（opt9-im-delivery）：None = 现状直发零回归
         self._inbox = inbox
+        # 出站结构化纯文本排版（night32-md-formatter）：默认开——
+        # OneBot 文本消息不渲染 md，与 qqbot 渠道共享同一排版器
+        # （channels/qq_text_format）；关 = 原文直发（旧行为）
+        self._plain_text = plain_text
         self._dispatcher = ChannelDispatcher(inbox) if inbox is not None else None
         bus.subscribe_outbound(CHANNEL, self._on_response)
         self._reply_chat_id: str | None = None
@@ -256,8 +262,12 @@ class QQChannel:
                 if target is None:
                     return
             # night25-meme-channels：CQ 码在 send 闭包（final 投递路径）
-            # 尾接——账本/切片不感知 media（账本存原文，replay 原样）
+            # 尾接——账本/切片不感知 media。night32-md-formatter：出站
+            # 文本在 dispatch/直发前整段排版（排版后文本进账本——replay
+            # 续投原样不再转，排版器对纯文本幂等；切片因此只见已排版
+            # 文本，跨片结构不被切碎）
             media_suffix = _cq_image_suffix(getattr(msg, "media", None))
+            out_text = self._out_text(msg.text)
             if self._dispatcher is not None and msg.seq is not None:
                 delivery_id = f"qq|{target}|{msg.seq}"
 
@@ -265,14 +275,21 @@ class QQChannel:
                     await self._send_to(target, text + media_suffix)
 
                 receipt = await self._dispatcher.dispatch(
-                    CHANNEL, delivery_id, msg.text, send,
+                    CHANNEL, delivery_id, out_text, send,
                 )
                 if receipt.status != RECEIPT_SUCCESS:
                     raise RuntimeError(f"投递失败: {receipt.detail}")
                 return
-            await self._send_to(target, msg.text + media_suffix)
+            await self._send_to(target, out_text + media_suffix)
         finally:
             self._response_ready.set()
+
+    def _out_text(self, text: str) -> str:
+        """出站文本排版（night32-md-formatter）：plain_text 开时受控
+        Markdown → 结构化纯文本；关 = 原样直发（旧行为）。"""
+        if not self._plain_text:
+            return text
+        return markdown_to_plain(text)
 
     async def replay_pending(self) -> int:
         """重启续投（opt9-im-delivery）：failed→pending 后逐条重投；

@@ -167,6 +167,10 @@ class Config:
     # 渲染），发送前受控转纯文本（channels/qqbot_utils.py）；关 =
     # markdown 原文直发（E8 旧行为）
     qqbot_plain_text: bool = True
+    # QQ（NapCat OneBot）出站结构化纯文本排版（night32-md-formatter）：
+    # 默认开——OneBot 文本消息不渲染 md，与 qqbot 渠道共享同一排版器
+    # （channels/qq_text_format.py）；关 = 原文直发（旧行为）
+    qq_plain_text: bool = True
     # 思考两键（night15-cot）：默认关——零回归。thinking_enabled 为请求
     # 侧开关（True 时 provider 请求附加 enable_thinking=True 透传，qwen3
     # 类需要、deepseek-reasoner 恒思考无需）；show_thinking 为出站展示
@@ -388,6 +392,7 @@ class Config:
             qqbot_stream_preview=data.get("qqbot_stream_preview", False),
             qqbot_delivery=data.get("qqbot_delivery", False),
             qqbot_plain_text=data.get("qqbot_plain_text", True),
+            qq_plain_text=data.get("qq_plain_text", True),
             thinking_enabled=data.get("thinking_enabled", False),
             show_thinking=data.get("show_thinking", False),
             vision_enabled=data.get("vision_enabled", False),
@@ -452,6 +457,7 @@ _BOOL_KEYS = (
     "delivery_sharded", "telegram_live_edit", "telegram_markdown",
     "telegram_delivery", "qq_images", "qq_delivery",
     "qqbot_stream_preview", "qqbot_delivery", "qqbot_plain_text",
+    "qq_plain_text",
     "wake_enabled",
     "thinking_enabled", "show_thinking", "vision_enabled",
     "shell_safety_enabled", "shell_restore_enabled", "commands_enabled",

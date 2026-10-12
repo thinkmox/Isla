@@ -91,16 +91,20 @@ def test_code_block_content_not_emphasis_processed():
 
 # ── 行级结构 ─────────────────────────────────────────────────────
 
-def test_headings_stripped_requires_space():
-    assert markdown_to_plain("# 标题一") == "标题一"
-    assert markdown_to_plain("### 三级 标题") == "三级 标题"
-    assert markdown_to_plain("## 带粗体 **重点**") == "带粗体 重点"
+def test_headings_become_bracketed_with_blank_line():
+    """night32-md-formatter：标题→【标题】（行内强调先剥再包；后随
+    正文时补一空行分隔，块尾无多余空行）。"""
+    assert markdown_to_plain("# 标题一") == "【标题一】"
+    assert markdown_to_plain("### 三级 标题") == "【三级 标题】"
+    assert markdown_to_plain("## 带粗体 **重点**") == "【带粗体 重点】"
+    assert markdown_to_plain("# 标题\n\n正文") == "【标题】\n\n正文"
     assert markdown_to_plain("#话题 不受影响") == "#话题 不受影响"
 
 
-def test_blockquote_stripped():
-    assert markdown_to_plain("> 引用一句") == "引用一句"
-    assert markdown_to_plain(">> 嵌套引用") == "嵌套引用"
+def test_blockquote_becomes_corner_brackets():
+    """night32-md-formatter：引用→「」（嵌套逐层剥后单层包）。"""
+    assert markdown_to_plain("> 引用一句") == "「引用一句」"
+    assert markdown_to_plain(">> 嵌套引用") == "「嵌套引用」"
 
 
 def test_bullets_become_dot():
@@ -110,13 +114,15 @@ def test_bullets_become_dot():
 
 
 def test_horizontal_rule_becomes_divider():
-    assert markdown_to_plain("上\n\n---\n\n下") == "上\n\n——————\n\n下"
-    assert markdown_to_plain("***") == "——————"
+    """night32-md-formatter：分隔线→———。"""
+    assert markdown_to_plain("上\n\n---\n\n下") == "上\n\n———\n\n下"
+    assert markdown_to_plain("***") == "———"
 
 
-def test_table_separator_dropped_and_pipes_spaced():
+def test_table_becomes_key_value_columns():
+    """night32-md-formatter：表格→数据行「键：值」竖排（分隔行删除）。"""
     text = "| a | b |\n|---|---|\n| 1 | 2 |"
-    assert markdown_to_plain(text) == "a  b\n\n1  2"
+    assert markdown_to_plain(text) == "a：1\nb：2"
 
 
 # ── 链接与图片 ───────────────────────────────────────────────────
