@@ -93,6 +93,24 @@ def _parse_time(value: str) -> datetime:
     return datetime.fromisoformat(text)
 
 
+def _format_event_time(timestamp: datetime, now: datetime) -> str:
+    """night32-time-memory：hit/事件卡 t= 三档时刻格式化（绝对 + 相对）。
+
+    Δ<48h → 「%m-%d %H:%M（N小时前）」；Δ<60 天 → 「%m-%d（N天前）」；
+    更老（典型=跨年）→ 「%Y-%m-%d（N天前）」——60 天内跨年仍属「近」
+    段按第二档（顺序判定，行为确定）。N 取 floor；时刻晚于 now（时钟
+    偏差）按 0 计。naive/aware 混排以 now 的时区补齐（存量库两种都
+    有，本地语义）。"""
+    ts = (timestamp if timestamp.tzinfo is not None
+          else timestamp.replace(tzinfo=now.tzinfo))
+    delta_s = max(0.0, (now - ts).total_seconds())
+    if delta_s < 48 * 3600:
+        return f"{ts:%m-%d %H:%M}（{int(delta_s // 3600)}小时前）"
+    if delta_s < 60 * 86400:
+        return f"{ts:%m-%d}（{int(delta_s // 86400)}天前）"
+    return f"{ts:%Y-%m-%d}（{int(delta_s // 86400)}天前）"
+
+
 def _query_type(text: str) -> str:
     """查询长度分型（recall-freeze 阶段5.1 诊断维度）：empty/short/
     medium/long——长 wake 查询与短消息的压力画像可区分。"""
@@ -1931,7 +1949,9 @@ class MemoryEngine:
         if not hits:
             return ""
         now = now or datetime.now().astimezone()
-        parts = [f"# Memory now={now:%m-%d}"]
+        # night32-time-memory：注入头升级为绝对+时刻（原 %m-%d 无年份
+        # 无时刻——生产实证虚构深夜时钟的放大面之一）
+        parts = [f"# Memory now={now:%Y-%m-%d %H:%M}"]
         direct = [hit for hit in hits if hit.direct]
         graph = [hit for hit in hits if not hit.direct]
         if direct:
@@ -1996,18 +2016,24 @@ class MemoryEngine:
         return (
             f"- user={json.dumps(hit.user_text, ensure_ascii=False)} "
             f"assistant={json.dumps(_assistant_preview(hit.assistant_text), ensure_ascii=False)} "
-            f"t={timestamp:%m-%d}"
+            # night32-time-memory：三档时刻（绝对 + 相对）
+            f"t={_format_event_time(timestamp, now)}"
             # 引用锚点（night15-citation）：行尾 [mem:{node_id}] 标注
             f" [mem:{hit.node_id}]"
         )
 
     def _format_card_lines(
-        self, hub_id: int, members: list[int], turns_by_node: dict
+        self, hub_id: int, members: list[int], turns_by_node: dict,
+        now: datetime,
     ) -> list[str]:
         rows = [turns_by_node[n] for n in members if n in turns_by_node]
         if rows:
             times = [_parse_time(t.started_at) for t in rows]
-            span = f"{min(times):%m-%d}~{max(times):%m-%d}"
+            # night32-time-memory：span 行 min/max 各自三档格式化
+            span = (
+                f"{_format_event_time(min(times), now)}"
+                f"~{_format_event_time(max(times), now)}"
+            )
         else:
             span = "时间未知"
         lines = [f"- 事件卡#{hub_id}（{len(rows)} 条 · {span}）:"]
@@ -2016,7 +2042,7 @@ class MemoryEngine:
             lines.append(
                 f"  - user={json.dumps(turn.user_text, ensure_ascii=False)} "
                 f"assistant={json.dumps(_assistant_preview(turn.assistant_text), ensure_ascii=False)} "
-                f"t={timestamp:%m-%d} [mem:{turn.node_id}]"
+                f"t={_format_event_time(timestamp, now)} [mem:{turn.node_id}]"
             )
         return lines
 
@@ -2056,7 +2082,8 @@ class MemoryEngine:
                             group["primary"], group["forced"], item
                         )
                         lines.extend(
-                            self._format_card_lines(item, members, turns_by_node)
+                            self._format_card_lines(
+                                item, members, turns_by_node, now)
                         )
                 return "\n".join(lines)
         for hit in hits:

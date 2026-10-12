@@ -9,6 +9,7 @@ night20 逐位一致；引用协议行与逐节点 [mem:N] 锚零扩展。
 from __future__ import annotations
 
 import tempfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -26,6 +27,11 @@ from agent.memory.store import MemoryStore
 T0 = "2026-09-01T10:00:00+08:00"
 T1 = "2026-09-02T10:00:00+08:00"
 T2 = "2026-09-05T10:00:00+08:00"
+# night32-time-memory：渲染钉显式 now（三档相对格式确定性，不随真实
+# 时钟漂移）。NOW=09-12 10:00 → node i（09-{i+1} 10:00）Δ=(11-i) 天，
+# 全部落第二档（%m-%d（N天前））。
+_NOW = datetime(2026, 9, 12, 10, 0, 0,
+                tzinfo=timezone(timedelta(hours=8)))
 
 
 class KeywordEmbedder:
@@ -133,10 +139,15 @@ def test_card_aggregation_member_order_and_anchors(tmp_path):
         hits = engine.recall("苹果", limit=8)
         hit_nodes = [h.node_id for h in hits]
         assert 5 in hit_nodes and 9 in hit_nodes  # 苹果两节点均直接命中
-        block = engine.context_block(hits)
+        block = engine.context_block(hits, now=_NOW)
         # 唯一卡：node 5 的 own hub；node 9 无 own hub 保持原行
         assert block.count("事件卡#") == 1
-        assert f"- 事件卡#{hub_id}（3 条 · 09-04~09-10）:" in block
+        # night32：span 行 min/max 各自三档格式化（node3=09-04 Δ8天、
+        # node9=09-10 Δ2天）
+        assert (
+            f"- 事件卡#{hub_id}（3 条 · 09-04（8天前）~09-10（2天前））:"
+            in block
+        )
         card_start = block.index("事件卡#")
         card_end = block.index("\n\n（引用协议", card_start)
         card_body = block[card_start:card_end]
@@ -151,9 +162,9 @@ def test_card_aggregation_member_order_and_anchors(tmp_path):
         assert member_lines[0].endswith("[mem:3]")
         assert member_lines[1].endswith("[mem:5]")
         assert member_lines[2].endswith("[mem:9]")
-        # node 9 无 own hub → 原行
-        assert '- user="苹果第九天" assistant="又是苹果" t=09-10 [mem:9]' \
-            in block
+        # node 9 无 own hub → 原行（night32 三档：09-10 Δ2天）
+        assert '- user="苹果第九天" assistant="又是苹果" ' \
+            "t=09-10（2天前） [mem:9]" in block
         # 协议行原样收尾
         assert block.rstrip().endswith("未用到不要标注。）")
     finally:
@@ -220,10 +231,11 @@ def test_no_own_hub_keeps_original_line(tmp_path):
     store, engine = _make_engine(tmp_path)  # 零 commit → 零 hub
     try:
         hits = [_hit(5, "苹果的问题"), _hit(7, "联想节点", direct=False)]
-        block = engine.context_block(hits)
+        block = engine.context_block(hits, now=_NOW)
         lines = block.splitlines()
+        # night32 三档：T0=09-01 Δ11 天 → 第二档
         assert (
-            '- user="苹果的问题" assistant="回复" t=09-01 [mem:5]'
+            '- user="苹果的问题" assistant="回复" t=09-01（11天前） [mem:5]'
             in lines
         )
         assert "- 事件卡#" not in block
@@ -244,16 +256,20 @@ def test_switch_off_bitwise_night20(tmp_path):
             _commit_corpus(engine)
             _manual_hub(engine, created_event=0, members=(0, 5, 9))
         hits = engine_on.recall("苹果", limit=8)
-        block_off = engine_off.context_block(hits)
-        block_on = engine_on.context_block(hits)
-        # OFF：无卡；每 hit 一条 night20 原行（逐字段格式断言）
+        block_off = engine_off.context_block(hits, now=_NOW)
+        block_on = engine_on.context_block(hits, now=_NOW)
+        # OFF：无卡；每 hit 一条原行（逐字段格式断言；night32 三档——
+        # corpus Δ≥2 天恒第二档，t={m-d}（N天前））
         assert "事件卡#" not in block_off
         off_lines = set(block_off.splitlines())
         for hit in hits:
-            month_day = f"{int(hit.started_at[5:7]):02d}-{int(hit.started_at[8:10]):02d}"
+            month, day = int(hit.started_at[5:7]), int(hit.started_at[8:10])
+            delta_days = (_NOW.date()
+                          - datetime(2026, month, day, 10, 0,
+                                     tzinfo=_NOW.tzinfo).date()).days
             expected = (
                 f'- user="{hit.user_text}" assistant="{hit.assistant_text}" '
-                f"t={month_day} [mem:{hit.node_id}]"
+                f"t={month:02d}-{day:02d}（{delta_days}天前） [mem:{hit.node_id}]"
             )
             assert expected in off_lines, expected
         # ON：同一 hits 出卡，两态渲染不同
