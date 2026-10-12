@@ -113,6 +113,9 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
     provider = LLMProvider(
         api_key=config.api_key,
         base_url=config.base_url,
+        # 采样护栏（night32b-md-fix）：None（缺省）= 不发送该参数
+        temperature=config.llm_temperature,
+        frequency_penalty=config.llm_frequency_penalty,
     )
 
     # VEDA 人格：live 文件缺失时从模板初始化，损坏时抛 VedaLoadError（显式恢复入口 veda-reset）。

@@ -67,6 +67,8 @@ class LLMProvider:
         system_prompt: str = "",
         *,
         client=None,
+        temperature: float | None = None,
+        frequency_penalty: float | None = None,
     ) -> None:
         # client 注入点（night11 r11-provider-retry）：离线测试用假 client
         # 驱动重试路径；缺省仍构造真实 AsyncOpenAI（既有位置调用零改动）
@@ -75,6 +77,11 @@ class LLMProvider:
             else AsyncOpenAI(api_key=api_key, base_url=base_url)
         )
         self._system = system_prompt
+        # 采样护栏（night32b-md-fix）：None = 不发送该参数（服务端默认
+        # 语义零变化）；显式配置才透传——生产实证的重复退化（逐字加粗
+        # 循环 8192 token 撞满）需要频率惩罚类刹车，但默认零回归
+        self._temperature = temperature
+        self._frequency_penalty = frequency_penalty
 
     async def chat(
         self,
@@ -96,6 +103,10 @@ class LLMProvider:
             if sys_text else messages
         )
         kwargs: dict = dict(model=model, max_tokens=max_tokens, messages=full_messages)
+        if self._temperature is not None:
+            kwargs["temperature"] = self._temperature
+        if self._frequency_penalty is not None:
+            kwargs["frequency_penalty"] = self._frequency_penalty
         if tools:
             kwargs["tools"] = tools  # 已是 OpenAI function calling 格式，直接传
         # night16-usage：usage 恒请求（标准 OpenAI stream_options 参数，

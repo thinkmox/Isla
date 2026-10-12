@@ -308,6 +308,13 @@ class Config:
     # 阈值（分钟），0 = 禁用间隔标记只留日期锚（负数校验拒绝）
     history_time_markers_enabled: bool = True
     history_gap_marker_minutes: int = 30
+    # 采样护栏（night32b-md-fix）：可选键——缺省/null = 请求不携带该
+    # 参数（服务端默认，语义零变化），显式配置才透传给 provider。生
+    # 产实证的重复退化（逐字加粗循环冲满 8192 token 截断）需要频率
+    # 惩罚类刹车；域校验 temperature ∈ [0,2]、frequency_penalty ∈
+    # [-2,2]（OpenAI 兼容域）
+    llm_temperature: float | None = None
+    llm_frequency_penalty: float | None = None
 
     @classmethod
     def load(cls, path: str | Path = "config.json") -> Config:
@@ -438,6 +445,8 @@ class Config:
                 "history_time_markers_enabled", True),
             history_gap_marker_minutes=data.get(
                 "history_gap_marker_minutes", 30),
+            llm_temperature=data.get("llm_temperature"),
+            llm_frequency_penalty=data.get("llm_frequency_penalty"),
         )
 
 
@@ -566,6 +575,21 @@ def _validate(data: dict) -> None:
             errors.append(
                 "config.history_gap_marker_minutes 期望非负 int"
                 f"（0=禁用间隔标记），实际 {type(v).__name__}({v!r})")
+
+    # 采样护栏（night32b-md-fix）：可选键——null/缺省 = 不发送；显式
+    # 值域 temperature [0,2]、frequency_penalty [-2,2]（OpenAI 兼容
+    # 域），bool 排除，非数值拒绝
+    for _key, _low, _high in (
+        ("llm_temperature", 0, 2),
+        ("llm_frequency_penalty", -2, 2),
+    ):
+        if _key in data and data[_key] is not None:
+            v = data[_key]
+            if (isinstance(v, bool) or not isinstance(v, (int, float))
+                    or not _low <= v <= _high):
+                errors.append(
+                    f"config.{_key} 期望 {_low}~{_high} 的 number 或 null"
+                    f"，实际 {type(v).__name__}({v!r})")
 
     for key in _LIST_KEYS:
         if key in data and not isinstance(data[key], list):

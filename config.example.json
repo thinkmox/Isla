@@ -102,5 +102,7 @@
   "self_state_stale_hours": 72,
   "self_state_drop_hours": 168,
   "history_time_markers_enabled": true,
-  "history_gap_marker_minutes": 30
+  "history_gap_marker_minutes": 30,
+  "llm_temperature": null,
+  "llm_frequency_penalty": null
 }
