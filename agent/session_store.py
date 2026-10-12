@@ -62,10 +62,11 @@ class SessionStore:
         """按 seq 升序返回该渠道最近 limit 条事件。
 
         since_seq 非空时只取 seq > since_seq 的事件（compaction 恢复用），
-        None 时行为不变。
+        None 时行为不变。created_at 随读路径回填（night32-time-anchor：
+        时间锚基准恢复用，写路径 append_event 不设）。
         """
         query = (
-            "SELECT seq, channel, role, content, delivery_status"
+            "SELECT seq, channel, role, content, delivery_status, created_at"
             " FROM events WHERE channel = ?"
         )
         params: list[object] = [channel]
@@ -78,7 +79,7 @@ class SessionStore:
         return [
             OutboundMessage(
                 channel=row[1], role=row[2], text=row[3],
-                seq=row[0], delivery_status=row[4],
+                seq=row[0], delivery_status=row[4], created_at=row[5],
             )
             for row in reversed(rows)
         ]

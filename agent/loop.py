@@ -4,6 +4,8 @@ import asyncio
 import json
 import logging
 import time
+from dataclasses import replace
+from datetime import datetime
 from typing import TYPE_CHECKING
 
 from agent.commands import match_command
@@ -215,6 +217,8 @@ class AgentLoop:
         context_pressure_window_tokens: int = 65536,
         context_pressure_ratio: float = 0.8,
         meme_catalog=None,
+        history_time_markers_enabled: bool = True,
+        history_gap_marker_minutes: int = 30,
     ) -> None:
         self.bus = bus
         self.provider = provider
@@ -300,6 +304,15 @@ class AgentLoop:
         # （meme_enabled 关）= 零装饰零 media，逐位零回归。开态在
         # _process 回复产出后剥标记/选图（装饰点见 _process 注释）。
         self._meme_catalog = meme_catalog
+        # 历史时间锚（night32-time-anchor，keyword-only）：默认开。
+        # enabled 关 = 锚判定整体短路逐字节同旧；gap_minutes=0 = 只留
+        # 跨日日期锚、禁用间隔标记。_last_user_append 为 session_key →
+        # 上一次 user append wall-clock（epoch 秒）——锚判定基准；
+        # 内存无基准时 _restore_history 从 events created_at 恢复。
+        # 仅内部状态，开关关态不读不显（行为零回归）。
+        self._history_time_markers_enabled = history_time_markers_enabled
+        self._history_gap_marker_minutes = history_gap_marker_minutes
+        self._last_user_append: dict[str, float] = {}
 
     async def run(self) -> None:
         self._running = True
@@ -419,7 +432,8 @@ class AgentLoop:
         history = self._history.get(msg.session_key)
         if history is None:
             # 新会话：从事件存储恢复历史，重启后会话仍在
-            history, seqs = self._restore_history(msg.channel)
+            history, seqs = self._restore_history(
+                msg.channel, session_key=msg.session_key)
             self._history[msg.session_key] = history
             self._seqs[msg.session_key] = seqs
             await self._lru_enforce(msg.session_key)
@@ -436,6 +450,18 @@ class AgentLoop:
         # 开关关或 media 空 → 现状路径逐字节（media 此前本就被忽略）。
         # SessionStore 只存文本：带图回合正文空白时以「[图片]」占位落库
         # （media 不入库——多模态历史挂账）。
+        # 历史时间锚（night32-time-anchor）：user 消息进史前做锚判定，
+        # 标记写进 content 字符串本体（不引平行结构）——compaction 摘要
+        # 输入与 memory commit 的 user_text 自动继承，落库随读路径回放
+        # 持久；programmatic 注入（wake 任务书/调度播报）同面。空正文
+        # （纯图）不加锚不破「[图片]」占位契约。开关关 = 逐字节同旧
+        # （基准仍记录，仅内部状态不可见）。
+        now = time.time()
+        if self._history_time_markers_enabled and _nonempty_content(msg.content):
+            anchor = self._time_anchor_prefix(msg.session_key, msg.channel, now)
+            if anchor:
+                msg = replace(msg, content=anchor + msg.content)
+        self._last_user_append[msg.session_key] = now
         media = list(getattr(msg, "media", None) or [])
         user_event_text = msg.content
         if media and self._vision_enabled:
@@ -637,16 +663,19 @@ class AgentLoop:
         deleted = store.delete_last_turn(msg.channel)
         if deleted is None:
             return commands_mod.UNDO_EMPTY
-        # 内存会话驱逐（不走 on_session_evicted——整理计数保留无碍）
+        # 内存会话驱逐（不走 on_session_evicted——整理计数保留无碍；
+        # 时间锚基准同 pop，下条消息从事件库重恢复基准——被删事件不在
+        # 基准内，night32-time-anchor）
         self._history.pop(msg.session_key, None)
         self._seqs.pop(msg.session_key, None)
+        self._last_user_append.pop(msg.session_key, None)
         logger.info("undo channel=%s deleted_seqs=%s（记忆未回滚）",
                     msg.channel, deleted)
         return commands_mod.undo_ok_text()
 
     def _lru_touch(self, session_key: str) -> None:
         """会话 LRU 访问续期：已存在的 key 移到末尾（平行字典统一）。"""
-        for d in (self._history, self._seqs):
+        for d in (self._history, self._seqs, self._last_user_append):
             if session_key in d:
                 d[session_key] = d.pop(session_key)
 
@@ -655,17 +684,23 @@ class AgentLoop:
         session_key 在平行字典中的条目；插件 per-session 状态（如整理
         计数/最近轮次）经 on_session_evicted 钩子联动清理（night12）。
         被淘汰会话下次消息自然走 _restore_history 从事件库重建，
-        语义无损。"""
+        语义无损（时间锚基准同面恢复，night32-time-anchor）。"""
         while len(self._history) > _MAX_TRACKED_SESSIONS:
             oldest = next(iter(self._history))
-            for d in (self._history, self._seqs):
+            for d in (self._history, self._seqs, self._last_user_append):
                 d.pop(oldest, None)
             await self._plugins.dispatch_on_session_evicted(oldest)
 
-    def _restore_history(self, channel: str) -> "tuple[list[dict], list[int | None]]":
+    def _restore_history(
+        self, channel: str, session_key: str | None = None,
+    ) -> "tuple[list[dict], list[int | None]]":
         """恢复 (history, 平行 seqs)。checkpoint 恢复语义（已摘要事件
         截断 + 摘要前置消息前缀）经 on_restore 分发给特权插件处理
-        （night12）；无插件时本方法即纯 load+build。"""
+        （night12）；无插件时本方法即纯 load+build。
+        时间锚基准恢复（night32-time-anchor）：session_key 非空时从
+        恢复事件中取最后一条 user 事件的 created_at（load_history 读
+        路径顺手带回）写 _last_user_append——重启/驱逐后下一条消息的
+        锚判定不丢基准；损坏时刻与缺失一律跳过（fail-open）。"""
         if self.session_store is None:
             return [], []
         events = self.session_store.load_history(channel)
@@ -674,7 +709,51 @@ class AgentLoop:
             {"role": e.role, "content": e.text} for e in kept
         ]
         seqs: list[int | None] = [e.seq for e in kept]
+        if session_key is not None:
+            for event in reversed(kept):
+                if event.role != "user" or not event.created_at:
+                    continue
+                try:
+                    ts = datetime.fromisoformat(event.created_at).timestamp()
+                except (TypeError, ValueError):
+                    logger.warning(
+                        "时间锚基准恢复跳过损坏 created_at: %r",
+                        event.created_at)
+                    break
+                self._last_user_append[session_key] = ts
+                break
         return history, seqs
+
+    def _time_anchor_prefix(
+        self, session_key: str, channel: str, now: float | None = None,
+    ) -> str:
+        """night32-time-anchor：本条 user 消息应携带的时间锚前缀。
+
+        基准 = 本会话上一次 user append 的 wall-clock（内存无基准时已
+        由 _restore_history 从 events created_at 恢复）。跨日首条 →
+        「[今天 YYYY-MM-DD]」（信息覆盖：跨日不再注间隔）；同日距上条
+        ≥ gap 阈值 → 「[距上条消息 N 小时 M 分]」（不足 1 小时只注
+        M 分）；无基准或未达阈值 → 空串（零标记）。gap_minutes=0 =
+        禁用间隔标记只留日期锚。"""
+        if now is None:
+            now = time.time()
+        baseline = self._last_user_append.get(session_key)
+        if baseline is None:
+            return ""
+        now_dt = datetime.fromtimestamp(now)
+        base_dt = datetime.fromtimestamp(baseline)
+        if now_dt.date() != base_dt.date():
+            return f"[今天 {now_dt:%Y-%m-%d}]\n"
+        if self._history_gap_marker_minutes <= 0:
+            return ""
+        elapsed_s = now - baseline
+        if elapsed_s < self._history_gap_marker_minutes * 60:
+            return ""
+        total_minutes = int(elapsed_s // 60)
+        hours, minutes = divmod(total_minutes, 60)
+        if hours > 0:
+            return f"[距上条消息 {hours} 小时 {minutes} 分]\n"
+        return f"[距上条消息 {minutes} 分]\n"
 
     def _pad_seqs(self, session_key: str, history: list[dict]) -> None:
         """seqs 与 history 对齐：新增条目先记 None，事件 seq 由调用方回填。"""

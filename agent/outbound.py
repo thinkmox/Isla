@@ -30,3 +30,7 @@ class OutboundMessage:
     # source_kind）——渠道分发按它产生统一 delivered 回执；None = 无溯
     # 源（普通回合逐位零回归；生成失败的回合不携带，不产生投递回执）
     metadata: dict | None = None
+    # 事件落库时刻（night32-time-anchor）：ISO 字符串，仅 load_history
+    # 读路径回填（append_event 不设——时间锚基准恢复用；None = 非读
+    # 路径构造，逐位零回归）
+    created_at: str | None = None

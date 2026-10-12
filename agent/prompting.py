@@ -90,12 +90,22 @@ def behavior_rules_block(text: str = "", priority: int = 100) -> PromptBlock:
 
 
 def session_context_block(priority: int = 200) -> PromptBlock:
-    """当前渠道与时间。ctx 需含 channel（缺省省略该行）。"""
+    """当前渠道与时间。ctx 需含 channel（缺省省略该行）。
+
+    时间判断纪律行（night32-time-anchor）：对话历史无逐条时间戳（仅
+    [今天]/[距上条消息] 显式标记），凡涉「现在几点/今天/今晚/凌晨/
+    去睡」类表述一律以当前时间为准——堵生产实证的叙事惯性虚构时钟
+    （系统提示时间存在但被对话内容压过）。"""
     def render(ctx: dict) -> str:
         lines = ["会话上下文："]
         if ctx.get("channel"):
             lines.append(f"- 渠道：{ctx['channel']}")
         lines.append(f"- 当前时间：{datetime.now():%Y-%m-%d %H:%M}")
+        lines.append(
+            "- 时间判断纪律：对话历史不含逐条时间戳（仅有 [今天]/"
+            "[距上条消息] 显式标记）；凡涉现在几点/今天/今晚/凌晨/"
+            "去睡等表述，一律以当前时间为准，不得从对话内容或记忆推断"
+            "当前时刻。")
         return "\n".join(lines)
     return PromptBlock("session_context", priority, render)
 

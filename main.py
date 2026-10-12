@@ -230,6 +230,10 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
         context_pressure_ratio=config.context_pressure_ratio,
         # meme 表情包（night25-meme-kernel）：None（默认关）= 零装饰
         meme_catalog=meme_catalog,
+        # 历史时间锚（night32-time-anchor）：默认开——user 消息进史前
+        # 注入 [今天]/[距上条消息] 锚标记，堵虚构时钟；关 = 逐字节同旧
+        history_time_markers_enabled=config.history_time_markers_enabled,
+        history_gap_marker_minutes=config.history_gap_marker_minutes,
     )
 
     # 人格演化开关（night26-self-interest-kernel）：agent/loop.py 本轮

@@ -297,6 +297,13 @@ class Config:
     # 均须正整数；wake tick 每周期恰一次 fade_expired 消费。
     self_state_stale_hours: int = 72
     self_state_drop_hours: int = 168
+    # 历史时间锚（night32-time-anchor）：默认开——user 消息进史前按
+    # 基准（本会话上一次 user append）注入 [今天 YYYY-MM-DD] 跨日锚
+    # 或 [距上条消息 N 小时 M 分] 间隔标记，堵生产实证的叙事惯性虚构
+    # 时钟；关 = 逐字节同旧。history_gap_marker_minutes 为间隔标记
+    # 阈值（分钟），0 = 禁用间隔标记只留日期锚（负数校验拒绝）
+    history_time_markers_enabled: bool = True
+    history_gap_marker_minutes: int = 30
 
     @classmethod
     def load(cls, path: str | Path = "config.json") -> Config:
@@ -422,6 +429,10 @@ class Config:
                 "natural_expression_enabled", False),
             self_state_stale_hours=data.get("self_state_stale_hours", 72),
             self_state_drop_hours=data.get("self_state_drop_hours", 168),
+            history_time_markers_enabled=data.get(
+                "history_time_markers_enabled", True),
+            history_gap_marker_minutes=data.get(
+                "history_gap_marker_minutes", 30),
         )
 
 
@@ -449,6 +460,7 @@ _BOOL_KEYS = (
     "exploration_enabled", "exploration_independent_interest_enabled",
     "expression_v2_enabled", "affect_enabled", "pace_shadow",
     "self_state_enabled", "natural_expression_enabled",
+    "history_time_markers_enabled",
 )
 # 正整数键（consolidation_every_turns / wake_daily_cap /
 # wake_serendipity_every / schedule_cooldown_seconds /
@@ -538,6 +550,16 @@ def _validate(data: dict) -> None:
             errors.append(
                 "config.concern_match_threshold 期望 0<t<=1 的 int/float，"
                 f"实际 {type(v).__name__}({v!r})")
+
+    # 历史间隔标记阈值（night32-time-anchor）：非负整数，0 = 禁用间
+    # 隔标记只留日期锚（合法终态）；负数违背「分钟阈值」语义拒绝
+    # fail-loud。不入 _INT_KEYS（那里正整数强制与本键 0 合法冲突）
+    if "history_gap_marker_minutes" in data:
+        v = data["history_gap_marker_minutes"]
+        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+            errors.append(
+                "config.history_gap_marker_minutes 期望非负 int"
+                f"（0=禁用间隔标记），实际 {type(v).__name__}({v!r})")
 
     for key in _LIST_KEYS:
         if key in data and not isinstance(data[key], list):
