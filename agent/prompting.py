@@ -81,7 +81,9 @@ def behavior_rules_block(text: str = "", priority: int = 100) -> PromptBlock:
         "- 先弄清用户意图，直接回应，不堆砌套话。\n"
         "- 需要外部信息或执行动作时使用提供的工具，不编造结果。\n"
         "- 工具失败就如实说明原因，不假装成功。\n"
-        "- 不确定就说不确定，用用户的语言回复。"
+        "- 不确定就说不确定，用用户的语言回复。\n"
+        "- 用户未答复的提议与确认请求不反复主动重提；仅当用户问起"
+        "或相关状态变化时才再提。"
     )
     return PromptBlock(
         "behavior_rules", priority,

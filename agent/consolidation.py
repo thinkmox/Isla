@@ -128,6 +128,29 @@ def validate_preserved_bullets(before: str, after: str, document: str) -> None:
         raise ValueError(f"{document} 不得隐式删除既有事实: {removed}")
 
 
+# 长期档案欠账条目识别（night32-ledger）：长期档案不承载待办/待整改/
+# 未确认/等确认类欠账——欠账不是用户长期记忆。计划词表样式（待整改|
+# 尚未执行|等你点头|等X确认|待办）按「同款式」补齐生产实证用词：
+# 「尚未整改」（MEMORY.md 实证欠账行原文）与「尚未落地」。
+_LEDGER_LINE_RE = re.compile(
+    r"待整改|尚未整改|尚未执行|尚未落地|等你点头|等.{0,8}确认|待办")
+
+
+def _strip_ledger_lines(text: str) -> str:
+    """确定性清洗 MEMORY 稿中的欠账类列表行（防 LLM 不听话的机械兜底）。
+
+    只删命中 _LEDGER_LINE_RE 的 '- ' 列表行；标题行、普通段落与无标
+    记事实行原样保留（范围克制：不碰 SELF 段——本函数只被用于 MEMORY
+    文档）。apply_draft 调用链中清洗在 validate_memory 之前，且盘上
+    基线同投影：preserved-bullets 不把欠账删除误判为隐式删事实。"""
+    kept = [
+        line for line in (text or "").splitlines()
+        if not (line.lstrip().startswith("- ")
+                and _LEDGER_LINE_RE.search(line))
+    ]
+    return "\n".join(kept)
+
+
 def bullet_count(text: str) -> int:
     """全文 '- ' 条目计数（strip 后；增幅护栏与变更日志同源口径）。"""
     return sum(
@@ -256,8 +279,11 @@ class ProfileStore:
         evolved=True 接线且只对 SELF——MEMORY 侧不设限）→ 对盘上现
         内容跑 preserved-bullets 双向校验。任一失败抛 ValueError 且
         盘上不变。
+        night32-ledger：MEMORY 稿先经 _strip_ledger_lines 机械清洗
+        （清洗在 validate_memory 之前），盘上基线读入侧同投影——
+        preserved-bullets 不把欠账行删除误判为隐式删事实。
         """
-        memory = memory_text.strip()
+        memory = _strip_ledger_lines(memory_text.strip())
         if memory:
             memory += "\n"
         self_profile = self_text.strip() + "\n"
@@ -266,7 +292,9 @@ class ProfileStore:
         validate_self(self_profile, evolved=evolved)
         if evolved:
             validate_growth(self.read_self(), self_profile)
-        validate_preserved_bullets(self.read_memory(), memory, document="MEMORY.md")
+        validate_preserved_bullets(
+            _strip_ledger_lines(self.read_memory()), memory,
+            document="MEMORY.md")
         validate_preserved_bullets(self.read_self(), self_profile, document="SELF.md")
 
         backup_dir = self._backup_current()
@@ -330,7 +358,9 @@ def build_consolidation_prompt(
 {memory_schema}
 - SELF.md 标题结构：
 {self_schema}
-- 保留原有全部条目（可改写措辞但不得消失），只新增输入中出现的事实。
+- 保留原有全部事实类条目（可改写措辞但不得消失），只新增输入中出现的事实。
+- 所有涉时间条目必须写绝对日期（YYYY-MM-DD），禁止今天/昨天/最近等相对词。
+- 长期档案不承载待办/待整改/未确认/等确认类欠账条目——欠账不是用户长期记忆；助手操作上下文只记已完成事实（带日期）；原档案中的欠账类条目一律删除，不新增。
 {interest_rule}{EXTERNAL_SOURCE_DISCIPLINE_LINE}- 不使用代码块围栏。
 
 当前 MEMORY.md：
