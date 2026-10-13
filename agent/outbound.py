@@ -34,3 +34,13 @@ class OutboundMessage:
     # 读路径回填（append_event 不设——时间锚基准恢复用；None = 非读
     # 路径构造，逐位零回归）
     created_at: str | None = None
+    # 事件类别与归属（PLAN-proactive-complete-remediation §3.1）：事件
+    # 行上的持久分类/目标/表达关联/真实投递时刻。写路径经 append_event
+    # 关键字参数落库；读路径 load_history 回填。默认 None = 旧构造形态
+    # （逐位零回归）；event_id 为稳定事件主键（seq 复用后仍唯一，
+    # PLAN-proactive-identity-receipt-closure 设计一——回执结算以它
+    # 与 expression_id 定位，不再单独依赖可复用语义的 seq）。
+    event_kind: str | None = None
+    expression_id: str | None = None
+    delivered_at: str | None = None
+    event_id: int | None = None

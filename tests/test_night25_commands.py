@@ -185,7 +185,8 @@ def test_undo_rejected_when_checkpoint_crosses(tmp_path):
     loop = _build_loop(provider, session_store=store, compaction=compaction)
     _turn(loop, "第一轮")            # user seq=1, assistant seq=2
     compaction.store.save(CompactionCheckpoint(
-        channel="cli", summary="摘要", source_from_seq=2))
+        channel="cli", summary="摘要", source_from_seq=2,
+        session_key="cli:default"))
     out = _turn(loop, "/undo")
     assert "无法撤销" in out.text
     assert "seq≤2" in out.text
@@ -204,7 +205,8 @@ def test_undo_allowed_when_checkpoint_below_last_turn(tmp_path):
     _turn(loop, "第二轮")
     # checkpoint 只覆盖第一轮（source_from_seq=2 < 末轮 user seq=3）
     compaction.store.save(CompactionCheckpoint(
-        channel="cli", summary="摘要", source_from_seq=2))
+        channel="cli", summary="摘要", source_from_seq=2,
+        session_key="cli:default"))
     out = _turn(loop, "/undo")
     assert "已撤销" in out.text
     texts = [e.text for e in store.load_history("cli")]

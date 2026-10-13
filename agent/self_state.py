@@ -176,6 +176,17 @@ class SelfStateStore:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute(_SCHEMA)
         self._conn.execute(_INDEX_SCHEMA)
+        self._conn.execute("""
+            CREATE TABLE IF NOT EXISTS state_expression_applications (
+                expression_id TEXT PRIMARY KEY,
+                state_id TEXT NOT NULL,
+                delivered_epoch REAL NOT NULL,
+                outcome TEXT NOT NULL
+            )
+        """)
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_state_expression_state_time"
+            " ON state_expression_applications(state_id, delivered_epoch)")
         self._conn.commit()
 
     def close(self) -> None:
@@ -590,6 +601,56 @@ class SelfStateStore:
              state_id))
         self._conn.commit()
         return self.get_state(state_id)
+
+    def apply_expression(self, state_id: str, *, expression_id: str,
+                         delivered_epoch: float) -> str:
+        """原子应用权威表达：身份幂等，故障上抛，旧结果不覆盖新回应窗。"""
+        if not expression_id:
+            raise ValueError("权威状态应用缺少 expression_id")
+        stamp = _iso(delivered_epoch)
+        with self._conn:
+            previous = self._conn.execute(
+                "SELECT state_id FROM state_expression_applications"
+                " WHERE expression_id = ?", (expression_id,)).fetchone()
+            if previous is not None:
+                if previous[0] != state_id:
+                    raise ValueError("表达身份已应用到其他状态")
+                return "duplicate"
+            row = self._get_row(state_id)
+            if row is None:
+                raise ValueError(f"状态不存在: {state_id}")
+            latest = self._conn.execute(
+                "SELECT MAX(delivered_epoch) FROM state_expression_applications"
+                " WHERE state_id = ? AND outcome = 'applied'",
+                (state_id,)).fetchone()[0]
+            old_time = _parse_iso(row["last_expressed_at"] or "")
+            if old_time is not None:
+                latest = max(latest if latest is not None else float("-inf"),
+                             old_time.timestamp())
+            superseded = (latest is not None and latest >= delivered_epoch)
+            if row["status"] in ("dropped", "fading"):
+                superseded = True  # 不因延迟恢复复活已终止/淡出的状态
+            outcome = "superseded" if superseded else "applied"
+            if not superseded:
+                if row["status"] not in ("active", "simmering", "expressed"):
+                    raise ValueError(f"状态不可应用表达: {row['status']}")
+                meta = dict(self._row_to_state(row).get("metadata") or {})
+                for key in ("response_recorded_at", "response_status",
+                            "response_observed_at"):
+                    meta.pop(key, None)
+                meta["last_expression_id"] = expression_id
+                self._conn.execute(
+                    "UPDATE self_states SET status = 'expressed',"
+                    " last_expressed_at = ?, last_updated_at = ?,"
+                    " metadata_json = ? WHERE state_id = ?",
+                    (stamp, max(str(row["last_updated_at"] or ""), stamp),
+                     json.dumps(meta, ensure_ascii=False), state_id))
+            self._conn.execute(
+                "INSERT INTO state_expression_applications"
+                " (expression_id, state_id, delivered_epoch, outcome)"
+                " VALUES (?, ?, ?, ?)",
+                (expression_id, state_id, delivered_epoch, outcome))
+        return outcome
 
     def record_response(self, state_id: str, *, responded: bool,
                         negative: bool = False,

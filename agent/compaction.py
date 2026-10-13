@@ -11,8 +11,9 @@ source_from_seq/threshold_tokens）。
 """
 from __future__ import annotations
 
+import json
 import sqlite3
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
@@ -58,7 +59,23 @@ class CompactionConfig:
 
 @dataclass
 class CompactionCheckpoint:
-    """一次压缩的落盘凭证（字段对应原 checkpoint 载荷的核心五元组）。"""
+    """一次压缩的落盘凭证（字段对应原 checkpoint 载荷的核心五元组）。
+
+    session_key（PLAN-proactive-complete-remediation §3.2）：checkpoint
+    绑定目标会话（channel:chat_id）；旧渠道级行（session_key 为 NULL/
+    空串）不应用到任何具体会话——channel 级旧摘要不复制给新会话。
+    covered_seqs（§3.3）：历代摘要**实际包含**的事件 seq 精确集合
+    （随代际继承累积）——「seq ≤ cutoff」不能区分「已摘要覆盖」与
+    「压缩时 pending、之后才 delivered 的空洞」，精确集合可以。
+
+    covered_expression_ids / coverage_version（PLAN-proactive-identity
+    -receipt-closure 设计二）：主动分享的覆盖身份以稳定表达 ID 精确集
+    合记录（covered_seqs 保留用于普通事件恢复与兼容，不再作为分享回
+    执准入依据）。coverage_version：覆盖集合 schema 版本——1 = 含表
+    达身份精确集合；0 = 旧代行（只有 seq 集合，身份歧义：同号当前事
+    件不得直接当作已覆盖内容，读端按事件创建时刻与 checkpoint 生成时
+    刻的先后作保守判定）。
+    """
 
     channel: str
     generation: int = 0
@@ -66,6 +83,10 @@ class CompactionCheckpoint:
     source_from_seq: int = 0
     created_at: str = ""
     threshold_tokens: int = 0
+    session_key: str = ""
+    covered_seqs: tuple = ()
+    covered_expression_ids: tuple = ()
+    coverage_version: int = 0
 
 
 def _is_cjk(ch: str) -> bool:
@@ -110,9 +131,19 @@ CREATE TABLE IF NOT EXISTS checkpoints (
     source_from_seq INTEGER,
     created_at TEXT,
     threshold_tokens INTEGER,
+    session_key TEXT,
+    covered_seqs TEXT,
     UNIQUE(channel, generation)
 )
 """
+
+# 幂等加列（旧库零破坏）
+_MIGRATION_COLUMNS = (
+    ("session_key", "TEXT"),
+    ("covered_seqs", "TEXT"),
+    ("covered_expression_ids", "TEXT"),
+    ("coverage_version", "INTEGER"),
+)
 
 
 class CompactionStore:
@@ -127,12 +158,23 @@ class CompactionStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(self.db_path))
         self._conn.execute(_SCHEMA)
+        cols = {r[1] for r in self._conn.execute(
+            "PRAGMA table_info(checkpoints)").fetchall()}
+        for name, decl in _MIGRATION_COLUMNS:
+            if name not in cols:
+                self._conn.execute(
+                    f"ALTER TABLE checkpoints ADD COLUMN {name} {decl}")
         self._conn.commit()
 
     def save(self, checkpoint: CompactionCheckpoint) -> CompactionCheckpoint:
-        """写入一代 checkpoint；generation 自增（该渠道当前最大 + 1）。
+        """写入一代 checkpoint；generation 自增（该渠道当前最大 + 1，
+        含旧渠道级行——代次在渠道内全局单调，避开旧 UNIQUE(channel,
+        generation) 与旧行的编号冲突，无需重建表）。
 
-        返回补齐 generation / created_at 后的 checkpoint。
+        覆盖集合（seq + 表达身份）与 checkpoint 同一条 INSERT 落盘
+        （§3.3 / 设计二：覆盖信息与 checkpoint 原子持久，不存在「摘
+        要已换出历史而覆盖集合未落」的窗口）。返回补齐 generation /
+        created_at 后的 checkpoint。
         """
         row = self._conn.execute(
             "SELECT COALESCE(MAX(generation), 0) FROM checkpoints WHERE channel = ?",
@@ -144,7 +186,9 @@ class CompactionStore:
         )
         self._conn.execute(
             "INSERT INTO checkpoints (channel, generation, summary, source_from_seq,"
-            " created_at, threshold_tokens) VALUES (?, ?, ?, ?, ?, ?)",
+            " created_at, threshold_tokens, session_key, covered_seqs,"
+            " covered_expression_ids, coverage_version)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 checkpoint.channel,
                 generation,
@@ -152,21 +196,53 @@ class CompactionStore:
                 checkpoint.source_from_seq,
                 created_at,
                 checkpoint.threshold_tokens,
+                str(checkpoint.session_key or ""),
+                json.dumps(sorted(int(s) for s in checkpoint.covered_seqs)),
+                json.dumps(sorted(str(e) for e in
+                                  checkpoint.covered_expression_ids)),
+                int(checkpoint.coverage_version),
             ),
         )
         self._conn.commit()
         return replace(checkpoint, generation=generation, created_at=created_at)
 
-    def latest(self, channel: str) -> CompactionCheckpoint | None:
-        """返回该渠道最新一代 checkpoint；无则 None。"""
-        row = self._conn.execute(
-            "SELECT channel, generation, summary, source_from_seq, created_at,"
-            " threshold_tokens FROM checkpoints WHERE channel = ?"
-            " ORDER BY generation DESC LIMIT 1",
-            (channel,),
-        ).fetchone()
+    def latest(self, channel: str,
+               session_key: str | None = None
+               ) -> CompactionCheckpoint | None:
+        """返回该渠道最新一代 checkpoint；无则 None。
+
+        session_key 非 None 时精确匹配目标会话（旧行 session_key 为
+        NULL/空串——渠道级旧摘要不应用到任何具体会话，恢复读端不得
+        把它复制给新会话）；None 保持渠道级语义（/undo 等管理面兼容）。
+        """
+        query = ("SELECT channel, generation, summary, source_from_seq,"
+                 " created_at, threshold_tokens, session_key, covered_seqs,"
+                 " covered_expression_ids, coverage_version"
+                 " FROM checkpoints WHERE channel = ?")
+        params: list[object] = [channel]
+        if session_key is not None:
+            query += " AND session_key = ?"
+            params.append(str(session_key or ""))
+        query += " ORDER BY generation DESC LIMIT 1"
+        row = self._conn.execute(query, params).fetchone()
         if row is None:
             return None
+
+        def _json_ids(raw) -> tuple:
+            try:
+                return tuple(str(e) for e in json.loads(raw or "[]"))
+            except (TypeError, ValueError):
+                return ()
+
+        try:
+            covered = tuple(
+                int(s) for s in json.loads(row[7] or "[]"))
+        except (TypeError, ValueError):
+            covered = ()
+        try:
+            version = int(row[9] or 0)
+        except (TypeError, ValueError):
+            version = 0
         return CompactionCheckpoint(
             channel=row[0],
             generation=row[1],
@@ -174,6 +250,10 @@ class CompactionStore:
             source_from_seq=row[3],
             created_at=row[4],
             threshold_tokens=row[5],
+            session_key=str(row[6] or ""),
+            covered_seqs=covered,
+            covered_expression_ids=_json_ids(row[8]),
+            coverage_version=version,
         )
 
     def close(self) -> None:
@@ -215,9 +295,12 @@ class CompactionManager:
         self.store = store
         self.config = config if config is not None else CompactionConfig()
 
-    def latest(self, channel: str) -> CompactionCheckpoint | None:
-        """该渠道最新 checkpoint（恢复语义见 CompactionStore.latest）。"""
-        return self.store.latest(channel)
+    def latest(self, channel: str,
+               session_key: str | None = None) -> CompactionCheckpoint | None:
+        """该渠道最新 checkpoint（恢复语义见 CompactionStore.latest；
+        session_key 非 None 时按目标会话精确匹配——渠道级旧摘要不复制
+        给具体会话）。"""
+        return self.store.latest(channel, session_key=session_key)
 
     @staticmethod
     def summary_prefix_message(summary: str) -> dict:
@@ -252,12 +335,29 @@ class CompactionManager:
         summarize: Callable[[str], "object"],
         source_from_seq: int = 0,
         seqs: "list[int | None] | None" = None,
+        session_key: str = "",
+        share_identity_of: "Callable[[str, int], str | None] | None" = None,
     ) -> list[dict]:
         """水位超限时压缩 history 并落盘 checkpoint；未触发则原样返回。
 
         source_from_seq：被摘要部分对应的会话事件 seq 上界。loop 可传入与
         history 平行的 seqs 列表（None=非事件条目，如摘要前置消息/工具消息），
         据此取被摘要前缀中最后一条事件的精确 seq；否则使用传入的整数值。
+
+        session_key（§3.2）：目标会话键，随 checkpoint 落盘——摘要与
+        覆盖集合都绑定会话，不与同渠道其他目标共享。
+
+        share_identity_of（设计二）：(channel, seq) → 分享表达 ID 的可
+        信映射（受控内部读端，来自事件库）——被摘要前缀中 share 事件
+        的表达身份进入 covered_expression_ids 精确集合。None 时该代
+        coverage_version=0（仅 seq 集合，身份歧义按旧代语义保守处理）。
+
+        竞争守卫（§3.3 / PLAN step4）：摘要经 await summarize 调用
+        provider，期间回执（_on_share_receipt）可能向 history 注入分
+        享。实现取调用前快照，摘要返回后校验 history/seqs 未变（长度
+        +对象同一性），已变则本回合放弃压缩（不落盘、不切片、覆盖集
+        合不推进，下回合以新状态重试）——绝不按调用前的 n 对调用后变
+        化的列表盲目切片。
         """
         if not should_compact(history, self.config):
             return history
@@ -267,6 +367,8 @@ class CompactionManager:
             return history
         n = len(history) - keep_count
         to_summarize = history[:n]
+        snapshot = list(history)
+        snapshot_seqs = list(seqs) if seqs is not None else None
         if seqs is not None and len(seqs) == len(history):
             bounds = [s for s in seqs[:n] if s is not None]
             if bounds:
@@ -275,6 +377,35 @@ class CompactionManager:
         if not summary:
             # 摘要为空不落盘、不替换，保持原历史（下轮再试）
             return history
+        if seqs is not None and (
+                len(history) != len(snapshot)
+                or seqs != snapshot_seqs
+                or any(a is not b for a, b in zip(history, snapshot))):
+            # 摘要期间历史被并发修改（回执注入等）：本回合放弃压缩，
+            # 原样返回完整历史（下回合重试）——摘要输入、覆盖集合与
+            # 实际移除前缀的一致性优先于压缩及时性
+            return history
+        # 覆盖集合 = 历代已摘要（继承）∪ 本代实际进入摘要前缀的事件。
+        # seq 集合（精确成员，非 cutoff 边界——压缩时不在史中的
+        # pending 分享不在此列，之后 delivered 仍可由对账补入）；
+        # share 表达身份走精确集合（covered_expression_ids，设计二：
+        # seq 集合不再作为分享回执准入的唯一依据）。
+        prev = self.store.latest(channel, session_key=session_key or "")
+        covered = set(prev.covered_seqs) if prev is not None else set()
+        covered_exprs = (set(prev.covered_expression_ids)
+                         if prev is not None else set())
+        if seqs is not None and len(seqs) == len(history):
+            covered.update(int(s) for s in seqs[:n] if s is not None)
+            if share_identity_of is not None:
+                for s in seqs[:n]:
+                    if s is None:
+                        continue
+                    try:
+                        expr = share_identity_of(channel, int(s))
+                    except Exception:
+                        expr = None
+                    if expr:
+                        covered_exprs.add(str(expr))
         self.store.save(CompactionCheckpoint(
             channel=channel,
             summary=summary,
@@ -282,5 +413,9 @@ class CompactionManager:
             threshold_tokens=int(
                 self.config.soft_limit_ratio * self.config.context_window_tokens
             ),
+            session_key=str(session_key or ""),
+            covered_seqs=tuple(sorted(covered)),
+            covered_expression_ids=tuple(sorted(covered_exprs)),
+            coverage_version=1 if share_identity_of is not None else 0,
         ))
         return [self.summary_prefix_message(summary)] + history[n:]

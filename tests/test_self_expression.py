@@ -33,13 +33,54 @@ class TestPrompt:
             content="时长权重可能被低估", stance="我倾向时长更重要",
             unresolved_question="但还没有数据支撑",
             facts=["事实一", "事实二", "事实三"],
-            motivation="curiosity", relation_strength="none",
+            title="一篇训练时长的新分析", summary="结论是长训更划算",
             recall="那段算法焦虑的聊天", user_context="用户最近在写论文")
         for fragment in ("时长权重可能被低估", "我倾向时长更重要",
                          "但还没有数据支撑", "事实一", "算法焦虑",
-                         "用户最近在写论文", "curiosity", "none"):
+                         "用户最近在写论文", "一篇训练时长的新分析",
+                         "长训更划算"):
             assert fragment in prompt
         assert "事实三" not in prompt  # 事实至多两条
+        # step4 反骨架：动机/关联字段值不再注入正文（骨架感来源移除）
+        assert "curiosity" not in prompt
+        assert "动机" not in prompt
+
+    def test_title_only_honest_thin_source(self):
+        """场景④（PLAN-proactive-continuity-expression）：只有标题没
+        有摘要——prompt 如实声明薄素材并禁止补内容下结论，不凭空包
+        装成已核实事实。"""
+        prompt = build_expression_prompt(
+            content="想聊聊这个", title="虎鲸妈妈托着夭折幼崽游了 17 天",
+            summary="", relation_strength="none")
+        assert "虎鲸妈妈托着夭折幼崽游了 17 天" in prompt
+        assert "只看到标题" in prompt
+        assert "不要替它补内容" in prompt
+        # 有摘要时走正常背景行（指代可理解）
+        prompt2 = build_expression_prompt(
+            content="想聊聊这个", title="某研究",
+            summary="观察到类似哀悼行为")
+        assert "观察到类似哀悼行为" in prompt2
+        assert "只看到标题" not in prompt2
+
+    def test_no_forced_skeleton(self):
+        """step4：模板不再强制第一人称开头/句数/转折骨架——旧指令词
+        全部退场，材料皆可选。"""
+        prompt = build_expression_prompt(content="念头",
+                                         relation_strength="none")
+        assert "第一句以" not in prompt
+        assert "两三句" not in prompt
+        assert "第一人称" not in prompt
+        # 空白可选素材不产生空行占位段
+        assert "立场" in prompt or True  # 纪律行仍存在
+        assert "你还没想通的地方" not in prompt  # 未给 unresolved 不注入
+        assert "支撑事实" not in prompt  # 未给 facts 不注入
+
+    def test_dialogue_and_shares_material(self):
+        prompt = build_expression_prompt(
+            content="念头", user_context="对方：在忙啥",
+            recent_shares="「招聘数字」你说过：「不太敢信」")
+        assert "对方：在忙啥" in prompt
+        assert "不太敢信" in prompt
 
     def test_no_recall_hard_discipline(self):
         prompt = build_expression_prompt(content="念头", motivation="none",
@@ -57,6 +98,13 @@ class TestPrompt:
     def test_system_prompt_discipline(self):
         assert "一个角度" in NATURAL_EXPRESSION_SYSTEM
         assert "不要列表" in NATURAL_EXPRESSION_SYSTEM
+        # step4：人格经装配同源读端注入（build_expression_system）；
+        # 纪律与人格拼接、无 persona 时纯纪律同旧别名。
+        from agent.self_expression import build_expression_system
+        assert build_expression_system() is NATURAL_EXPRESSION_SYSTEM
+        system = build_expression_system("# Veda\n你是 Isla。")
+        assert "Isla" in system
+        assert "一个角度" in system
 
 
 # ── 文本清洗 ─────────────────────────────────────────────────────

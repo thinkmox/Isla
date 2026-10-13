@@ -363,6 +363,12 @@ def test_scenario_f_contract_inspect():
     # subjectivity-audit-fix 轮尾部追加 delivery_ledger（默认 None=
     # 进程内兜底账本）/self_state_stale_hours/self_state_drop_hours
     # （默认 72/168=计划窗口，计划内变更同步）
+    # PLAN-proactive-continuity-expression 尾部追加 persona_readend/
+    # dialogue_readend（默认 None=纯纪律 system/近况回退，关态逐位同
+    # 旧，sanction 同款尾部追加演进）
+    # PLAN-proactive-authoritative-settlement 尾部追加 settlement_
+    # coordinator（默认 None=未注入协调器的显式兼容模式保留旧原始回
+    # 执订阅面；生产 main 新模式必须注入，keyword-only 尾参演进）
     assert wake_params[8:] == ["keywords", "keywords_provider",
                                "serendipity_every", "residence_hours",
                                "expression_v2_enabled", "concern_readend",
@@ -375,7 +381,13 @@ def test_scenario_f_contract_inspect():
                                "expression_log_path",
                                "delivery_ledger",
                                "self_state_stale_hours",
-                               "self_state_drop_hours"]
+                               "self_state_drop_hours",
+                               "persona_readend",
+                               "dialogue_readend",
+                               "settlement_coordinator"]
+    assert inspect.signature(
+        WakePlugin.__init__).parameters["settlement_coordinator"
+                                        ].default is None
     assert inspect.signature(
         WakePlugin.__init__).parameters["keywords_provider"].default is None
     assert inspect.signature(

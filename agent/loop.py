@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import logging
 import time
@@ -9,7 +10,17 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 
 from agent.commands import match_command
-from agent.expression_delivery import STATUS_GENERATION_FAILED
+from agent.expression_delivery import (
+    STATUS_DELIVERED,
+    STATUS_DELIVERY_FAILED,
+    STATUS_GENERATION_FAILED,
+)
+from agent.session_store import (
+    KIND_SHARE,
+    SETTLE_CONFLICT,
+    SETTLE_MISSING,
+    SETTLE_SETTLED,
+)
 from bus.events import InboundMessage
 from bus.queue import MessageBus
 from agent.interrupt import INTERRUPT_MARK
@@ -93,12 +104,42 @@ _EXPRESSION_META_KEYS = ("expression_id", "state_id", "intent_id",
 # 由真实渠道回执结算（生成成功≠delivered）。
 _FINAL_EXPRESSION_KEY = "final_expression"
 
+# final expression 的会话连续性（PLAN-proactive-continuity-expression
+# step2）：assistant 事件先以 delivery_status=pending 落库（渠道真实
+# 发送前不得自认 delivered），真实投递回执到达后才 (a) 原地结算事件
+# 状态、(b) 把该条 assistant 消息注入目标用户会话缓存——generation_
+# failed/delivery_failed/无回执的分享永不进入历史。回合起点另有按事
+# 件 seq 游标的对账（_reconcile_delivered_shares），覆盖重启恢复、回
+# 执丢失与乱序竞争。_PENDING_SHARES_MAX 为待结算映射上限（防御性——
+# 正常流量下远达不到；超限淘汰最旧，仅丢失该条的内存注入路径，事件
+# 库结算不受影响）。
+_PENDING_SHARES_MAX = 64
+
+# 当前回合目标（PLAN-proactive-complete-remediation §3.2）：recall_share
+# 等运行期工具的可信权限范围来源。ContextVar 是 async 任务本地的——
+# 并发 handle_message（web 直调/subagent）各自持有自己的范围，不共享
+# 可变的 current_channel/current_chat_id（后者保留为实例属性仅供诊断
+# 与 ContextTrackingLoop 兼容）。无活动回合时为 None（工具 fail-closed）。
+_turn_scope: contextvars.ContextVar = contextvars.ContextVar(
+    "agent_turn_scope", default=None)
+
+
+def current_turn_scope():
+    """当前回合的可信目标 (channel, chat_id)；无活动回合返回 None。"""
+    return _turn_scope.get()
+
 
 def _expression_passthrough(metadata: dict | None) -> dict:
     """从 programmatic 入站 metadata 提取表达溯源键（缺省/空值不透传）。"""
     src = metadata or {}
     return {k: src[k] for k in _EXPRESSION_META_KEYS
             if src.get(k) not in (None, "")}
+
+
+def _iso_now() -> str:
+    """当前时刻 ISO 串（事件 delivered_at 落库形态，毫秒精度同
+    created_at）。"""
+    return datetime.now().isoformat(timespec="milliseconds")
 
 
 def _is_failed_generation(reply: str) -> bool:
@@ -219,6 +260,8 @@ class AgentLoop:
         meme_catalog=None,
         history_time_markers_enabled: bool = True,
         history_gap_marker_minutes: int = 30,
+        expression_ledger=None,
+        settlement_coordinator=None,
     ) -> None:
         self.bus = bus
         self.provider = provider
@@ -257,7 +300,8 @@ class AgentLoop:
         self._plugin_ctx = None  # 惰性初始化构造的 PluginContext（start_all 复用）
         self._idle_memory_breaker = MemoryBreaker()  # 无 memory 插件时兜底
         if compaction is not None:
-            self.register_plugin(CompactionPlugin(compaction))
+            self.register_plugin(CompactionPlugin(
+                compaction, share_identity_of=self._share_expression_of_seq))
         if memory is not None:
             self._memory_plugin = MemoryPlugin(memory)
             self.register_plugin(self._memory_plugin)
@@ -313,6 +357,45 @@ class AgentLoop:
         self._history_time_markers_enabled = history_time_markers_enabled
         self._history_gap_marker_minutes = history_gap_marker_minutes
         self._last_user_append: dict[str, float] = {}
+        # final expression 会话连续性（PLAN-proactive-continuity-
+        # expression step2/3；身份收口设计一修订）：待结算分享映射
+        # expression_id → (event_id, channel, session_key, chat_id,
+        # seq, text)——只是加速索引（设计一：不得缓存旧 seq/正文后直
+        # 接写状态），每次终态回执都从事件库按表达身份重新核验并结算
+        # ；expression_ledger 为投递账本（可选——share_records 的
+        # seq/目标/投递时间结算与分享读端；None=跳过账本面，注入与
+        # 事件结算照常）。
+        self._expression_ledger = expression_ledger
+        self._pending_shares: dict[str, tuple] = {}
+        # 当前回合目标（REVIEW P1：recall_share 等运行期工具的可信权限
+        # 范围来源——模型不得经参数自选范围）。ContextTrackingLoop 覆
+        # 写 _process 时先置后调 super，此处置零冲突。
+        self.current_channel: str = ""
+        self.current_chat_id: str = ""
+        # 权威结算协调器（PLAN-proactive-authoritative-settlement，含
+        # keyword-only 尾参）：绑定后历史注入只消费已验证结果，不再
+        # 订阅原始回执——原始回执的成功事实唯一入口在协调器（新 share
+        # 路径不得存在 ledger-only/原始回执成功旁路）。None（纯离线
+        # 测试/显式兼容模式）保留旧 _on_share_receipt 原始回执面——
+        # 生产 main 新模式必须装配协调器（装配错误 fail-loud）。
+        self._settlement_coordinator = None
+        if settlement_coordinator is not None:
+            self.set_settlement_coordinator(settlement_coordinator)
+        else:
+            subscribe = getattr(bus, "subscribe_receipt", None)
+            if callable(subscribe):
+                subscribe(self._on_share_receipt)
+
+    def set_settlement_coordinator(self, coordinator) -> None:
+        """装配权威结算协调器（main 装配点后设，同 session_store/
+        _expression_ledger 先例——协调器依赖事件库与投递账本，均在
+        loop 构造之后才可用）：本 loop 的历史注入订阅已验证结果。重复
+        绑定是装配错误（fail-loud，防两个权威并存）。"""
+        if self._settlement_coordinator is not None:
+            raise ValueError("结算协调器重复装配（只能有一个权威）")
+        self._settlement_coordinator = coordinator
+        coordinator.subscribe_result("history",
+                                     self._on_validated_share)
 
     async def run(self) -> None:
         self._running = True
@@ -390,6 +473,8 @@ class AgentLoop:
             for block in plugin.contribute_prompt_blocks():
                 if self.prompts is not None:
                     self.prompts.add(block)
+        if self._settlement_coordinator is not None:
+            self._settlement_coordinator.recover_unfinished()
 
     async def handle_message(self, msg: InboundMessage, on_delta=None) -> OutboundMessage:
         """处理一条入站消息，返回结构化 turn 输出（供 --once 模式复用）。
@@ -406,8 +491,19 @@ class AgentLoop:
                 "expression_id")
             if expr_id:
                 try:
-                    await self.bus.emit_delivery_receipt(
-                        expr_id, STATUS_GENERATION_FAILED)
+                    if self._settlement_coordinator is not None \
+                            and bool((getattr(msg, "metadata", None)
+                                      or {}).get(_FINAL_EXPRESSION_KEY)):
+                        # final expression 直投异常=生成/发送前失败——
+                        # 走内部入口（事件已在场时协调器按事件权威跳过
+                        # 补造，失败事实不双写）
+                        self._settlement_coordinator \
+                            .record_generation_failure(
+                                str(expr_id),
+                                detail="final_expression_exception")
+                    else:
+                        await self.bus.emit_delivery_receipt(
+                            expr_id, STATUS_GENERATION_FAILED)
                 except Exception as e:
                     logger.warning("投递回执（generation_failed）广播失败: %s", e)
             raise
@@ -415,6 +511,18 @@ class AgentLoop:
     # ── 私有方法 ──────────────────────────────────────────────────
 
     async def _process(self, msg: InboundMessage, on_delta=None) -> OutboundMessage:
+        # 当前回合目标（§3.2）：ContextVar 每回合隔离（并发 handle_
+        # message 各持范围）；实例属性保留供诊断/兼容读。
+        self.current_channel = msg.channel
+        self.current_chat_id = str(msg.chat_id or "")
+        token = _turn_scope.set((msg.channel, str(msg.chat_id or "")))
+        try:
+            return await self._process_inner(msg, on_delta=on_delta)
+        finally:
+            _turn_scope.reset(token)
+
+    async def _process_inner(self, msg: InboundMessage,
+                             on_delta=None) -> OutboundMessage:
         # final expression 直投（PLAN-subjectivity-final-loop P1）：插件
         # 内已定稿的自然表达——一切普通回合加工都不发生（命令拦截也无
         # 意义），见 _process_final_expression。
@@ -429,6 +537,10 @@ class AgentLoop:
             command = match_command(msg.content)
             if command is not None:
                 return await self._handle_command(msg, command)
+        # night13 sched13-soft：调度器注入的 programmatic 回合——防套娃
+        # 剔除工具 schema，回复定向目标会话（user 事件行也以
+        # programmatic_task 类别落库——本值在 user 追加点之前已算好）
+        programmatic = bool((msg.metadata or {}).get("programmatic"))
         history = self._history.get(msg.session_key)
         if history is None:
             # 新会话：从事件存储恢复历史，重启后会话仍在
@@ -439,12 +551,19 @@ class AgentLoop:
             await self._lru_enforce(msg.session_key)
             # 插件恢复钩子（night12）：checkpoint 前缀插入位置。与现行
             # _restore_history 语义一致：无事件存储时不重建、不分发。
+            # checkpoint 按目标会话键精确匹配（§3.2：渠道级旧摘要不复
+            # 制给具体会话）。
             if self.session_store is not None:
                 await self._plugins.dispatch_on_restore(
-                    msg.channel, history, seqs)
+                    msg.channel, history, seqs,
+                    session_key=msg.session_key)
         else:
             # 已跟踪会话：LRU 访问续期（移末尾）
             self._lru_touch(msg.session_key)
+        # 分享对账（step2）：本回合 provider 输入组装前，把事件库中尚
+        # 不在内存的已投递 assistant 事件（含刚成功发送的主动分享）按
+        # seq 游标补入历史——回执与入站竞争、重启丢回执都由此兜底。
+        self._reconcile_delivered_shares(msg)
         # 多模态组装（night15-vision-kernel）：media 非空且开关开时
         # user content 以 build_user_content 结果（list）进 provider 消息；
         # 开关关或 media 空 → 现状路径逐字节（media 此前本就被忽略）。
@@ -473,7 +592,14 @@ class AgentLoop:
         else:
             user_content = msg.content
         history.append({"role": "user", "content": user_content})
-        stored_user = self._log_event(msg.channel, "user", user_event_text)
+        # 事件类别（§3.1）：普通用户回合 vs 程序任务书（调度器/wake 注
+        # 入的 programmatic 回合）——模型上下文读端按它分类，不再靠正
+        # 文标题猜来源；chat_id 同行原子落库（真实目标，不是 sender 标
+        # 识）。
+        stored_user = self._log_event(
+            msg.channel, "user", user_event_text,
+            chat_id=str(msg.chat_id or ""),
+            event_kind="programmatic_task" if programmatic else "user")
         self._pad_seqs(msg.session_key, history)
         if stored_user is not None:
             self._seqs[msg.session_key][-1] = stored_user.seq
@@ -483,6 +609,17 @@ class AgentLoop:
         # 空时全部 no-op。
         self._ensure_plugins_initialized()
         ctx: dict = {"channel": msg.channel}
+        # 最近已投递分享背景（step3）：普通用户回合按当前目标提供简短
+        # 已投递分享记录（供「什么意思」「这不是你发的吗」类追问承接
+        # ——指代理解与发送史确认）；账本缺席/读失败 = 键缺席（块渲染
+        # 为空，零影响）。
+        if self._expression_ledger is not None:
+            try:
+                ctx["recent_shares"] = \
+                    self._expression_ledger.recent_delivered_shares(
+                        msg.channel, str(msg.chat_id or ""), limit=3)
+            except Exception as e:
+                logger.warning("最近分享读端失败（本回合无分享背景）: %s", e)
         turn = TurnHandle(
             msg=msg, session_key=msg.session_key, channel=msg.channel,
             history=history, seqs=self._seqs.get(msg.session_key), ctx=ctx,
@@ -502,10 +639,6 @@ class AgentLoop:
             async def sink(delta: str) -> None:
                 await self.bus.publish_delta(msg.channel, delta)
             on_delta = sink
-
-        # night13 sched13-soft：调度器注入的 programmatic 回合——防套娃
-        # 剔除工具 schema，回复定向目标会话
-        programmatic = bool((msg.metadata or {}).get("programmatic"))
 
         # 思考分片路由（night15-cot）：show_thinking 开且非 programmatic
         # 回合时经 bus delta 通道分发 kind="thinking"（渠道自行决定展示
@@ -554,7 +687,9 @@ class AgentLoop:
                 logger.info("meme 装饰: tag=%s image=%s", meme_tag, image)
             reply = cleaned
         self._pad_seqs(msg.session_key, history)
-        stored = self._log_event(msg.channel, "assistant", reply, delivery_status="delivered")
+        stored = self._log_event(
+            msg.channel, "assistant", reply, delivery_status="delivered",
+            chat_id=str(msg.chat_id or ""), event_kind="assistant")
         if stored is not None:
             self._seqs[msg.session_key][-1] = stored.seq
 
@@ -587,8 +722,11 @@ class AgentLoop:
         既有 outbound bus/channel dispatcher——delivered 与否由渠道回
         执结算（本方法不结算表达）。空稿/占位形态=生成失败：回执
         generation_failed、出站剥键（不产生 delivered）。assistant 事
-        件照常落会话库（渠道回放一致：用户看到过这条），user 侧零落
-        库零入史。"""
+        件以 delivery_status=pending 落会话库（PLAN-proactive-continu
+        ity-expression step2：发送前不自认 delivered），delivered 回执
+        到达后由 _on_share_receipt 原地结算并把该条注入目标用户会话
+        （history 缓存与恢复读路径都只认 delivered），user 侧零落库零
+        入史——没有任何伪造的 user 任务书。"""
 
         meta = msg.metadata or {}
         expr_meta = _expression_passthrough(meta)
@@ -596,18 +734,73 @@ class AgentLoop:
         if not text or _is_failed_generation(text):
             expr_id = expr_meta.get("expression_id")
             if expr_id:
-                try:
-                    await self.bus.emit_delivery_receipt(
-                        expr_id, STATUS_GENERATION_FAILED)
-                except Exception as e:
-                    logger.warning("投递回执（generation_failed）广播失败: %s", e)
+                if self._settlement_coordinator is not None:
+                    # 内部生成失败入口（事件 INSERT 之前的空稿——可信
+                    # 准备记录核验；不产生 raw delivered/missing 回执）
+                    self._settlement_coordinator.record_generation_failure(
+                        str(expr_id), detail="final_expression_empty")
+                else:
+                    try:
+                        await self.bus.emit_delivery_receipt(
+                            expr_id, STATUS_GENERATION_FAILED)
+                    except Exception as e:
+                        logger.warning("投递回执（generation_failed）广播"
+                                       "失败: %s", e)
             logger.error("final expression 空稿/失败形态（不投递，"
                          "expression_id=%s）", expr_id or "")
             return OutboundMessage(
                 channel=msg.channel, role="assistant", text="",
                 chat_id=msg.chat_id, metadata=None)
-        stored = self._log_event(msg.channel, "assistant", text,
-                                 delivery_status="delivered")
+        # 精简来源字段（设计三）：标题/来源引用与表达事件原子落库
+        # （share_sources 与 events 同库同寿命——正文缓存淘汰后标题检
+        # 索与作者确认仍有效）。内部身份元数据不经 _expression_
+        # passthrough 透传出站（不泄漏给模型 API）。
+        source_kind = str(meta.get("source_kind") or "")
+        share_source = None
+        if any(meta.get(k) for k in ("share_title", "share_summary",
+                                     "share_source_ref")) or source_kind:
+            share_source = {
+                "source_kind": source_kind,
+                "source_ref": str(meta.get("share_source_ref") or ""),
+                "title": str(meta.get("share_title") or ""),
+                "summary": str(meta.get("share_summary") or ""),
+            }
+        stored = self._log_event(
+            msg.channel, "assistant", text, delivery_status="pending",
+            chat_id=str(msg.chat_id or ""), event_kind="share",
+            expression_id=expr_meta.get("expression_id"),
+            share_source=share_source)
+        expr_id = expr_meta.get("expression_id")
+        if expr_id:
+            # 待结算映射只是加速索引（设计一）：保存稳定事件 ID 与目
+            # 标；每次终态回执都从事件库重新核验（旧 seq/正文不直接
+            # 写状态）。session_store 缺席时 seq/event_id=None，分享记
+            # 录的投递时间结算照常（事件状态结算跳过）。
+            # 协调器在场（新模式）：pending 登记进协调器（终态回执的
+            # event_id 交叉核验面）；本 loop 不再消费原始回执。
+            if self._settlement_coordinator is not None:
+                self._settlement_coordinator.register_pending(
+                    str(expr_id),
+                    stored.event_id if stored is not None else None)
+            else:
+                if len(self._pending_shares) >= _PENDING_SHARES_MAX:
+                    self._pending_shares.pop(next(iter(self._pending_shares)))
+                self._pending_shares[str(expr_id)] = (
+                    stored.event_id if stored is not None else None,
+                    msg.channel, msg.session_key, str(msg.chat_id or ""),
+                    stored.seq if stored is not None else None, text)
+            # 正文检索缓存（share_records）的目标关联：内容/标题/反应素
+            # 材的检索面用。事件行上的归属已随上方 INSERT 原子落下（§3.1
+            # ——归属的权威在这里，不依赖本调用；它失败只损失缓存检索
+            # 面，不损失隔离），此处 best-effort。不触碰 delivered_at
+            # ，投递与否只由回执结算。
+            if stored is not None and self._expression_ledger is not None:
+                try:
+                    self._expression_ledger.attach_share_target(
+                        str(expr_id), channel=msg.channel,
+                        chat_id=str(msg.chat_id or ""), seq=stored.seq)
+                except Exception as e:
+                    logger.warning("分享目标关联落账失败: %s", e)
         return OutboundMessage(
             channel=msg.channel, role="assistant", text=text,
             seq=stored.seq if stored is not None else None,
@@ -615,6 +808,319 @@ class AgentLoop:
             chat_id=msg.chat_id,
             metadata=expr_meta or None,
         )
+
+    # ── final expression 投递回执与对账（会话连续性） ─────────────
+
+    def _insert_share_ordered(self, session_key: str, seq: int | None,
+                              text: str) -> bool:
+        """把已投递分享按事件 seq **有序**注入目标会话缓存（REVIEW P2
+        修订：不再按「末条是否 user」猜测插入点——插入点=历史中第一个
+        seq 大于本条的既有条目之前，迟到回执、多条回执乱序、回执晚于
+        回合完成都收敛到与事件库一致的时间序）。会话未跟踪（未建/被
+        LRU 驱逐/刚重启）→ False（下次消息从事件库恢复）；seq 缺失或
+        已在史中（重复回执/重复同步）→ False（零重复）。"""
+        if seq is None:
+            return False
+        history = self._history.get(session_key)
+        seqs = self._seqs.get(session_key)
+        if history is None or seqs is None or seq in seqs:
+            return False
+        at = len(history)
+        for i, known in enumerate(seqs):
+            if known is not None and known > seq:
+                at = i
+                break
+        history.insert(at, {"role": "assistant", "content": text})
+        seqs.insert(at, seq)
+        return True
+
+    def _resolve_share_from_ledger(self, expression_id: str):
+        """内存映射丢失且**无事件库**时的兼容恢复面（返回 6 元组或
+        None）。
+
+        设计一：事件库在场时回执定位一律走
+        SessionStore.settle_share_receipt（表达身份 + share 类别 + 稳
+        定主键核验）——已删除/身份不符的事件不得经正文缓存找到「替代
+        事件」复活，故 store 在场时本方法恒 None。"""
+        if self.session_store is not None:
+            return None
+        if self._expression_ledger is None:
+            return None
+        try:
+            row = self._expression_ledger.get_share(str(expression_id))
+        except Exception as e:
+            logger.warning("分享关联恢复查询失败: %s", e)
+            return None
+        if row is None:
+            return None
+        channel = str(row.get("channel") or "")
+        chat_id = str(row.get("chat_id") or "")
+        session_key = f"{channel}:{chat_id}" if chat_id else ""
+        seq = row.get("seq")
+        text = str(row.get("content") or "")
+        if not channel or not chat_id or seq is None or not text:
+            return None
+        return None, channel, session_key, chat_id, int(seq), text
+
+    # ── 统一注入入口（设计二） ───────────────────────────────────
+
+    def ensure_share_visible(self, session_key: str | None,
+                             event: OutboundMessage) -> str:
+        """已投递分享进入目标会话的唯一入口——回执快路径、回合起点
+        对账慢路径与恢复后补入共用同一准入规则。
+
+        event 必须是从事件库取得的权威事件行（不传裸正文和 seq）。
+        入口顺序：
+        1. 核验事件存在、稳定身份（share 类别 + delivered）、目标与
+           当前会话一致；
+        2. 目标未知/类别/状态不符 → rejected（不注入）；
+        3. 会话未跟踪（未建/被驱逐/刚重启）→ deferred_to_restore
+           （不另建孤立会话，下回合恢复+对账补入）；
+        4. 已在摘要覆盖集合（精确表达身份；旧代 seq 集合按事件与
+           checkpoint 生成时刻的先后保守判定）→ already_summarized；
+        5. 已在原文历史（受控平行 seqs 映射，不做正文相等判断）→
+           already_present；
+        6. 否则按 seq 有序注入（history/seqs 对齐、tool 配对合法）→
+           injected。
+        """
+        if event is None or event.event_kind != KIND_SHARE \
+                or event.delivery_status != STATUS_DELIVERED:
+            return "rejected"
+        channel = str(event.channel or "")
+        chat_id = str(event.chat_id or "")
+        if not channel or not chat_id:
+            return "rejected"  # 目标未知不注入
+        if session_key is None:
+            session_key = f"{channel}:{chat_id}"
+        else:
+            want_channel, _, want_chat = str(session_key).partition(":")
+            if want_channel != channel or want_chat != chat_id:
+                return "rejected"  # 目标与当前会话不一致
+        history = self._history.get(session_key)
+        seqs = self._seqs.get(session_key)
+        if history is None or seqs is None:
+            return "deferred_to_restore"
+        if self._share_covered(session_key, event):
+            return "already_summarized"
+        if event.seq is None or event.seq in seqs:
+            return "already_present"
+        self._insert_share_ordered(session_key, event.seq,
+                                   str(event.text or ""))
+        return "injected"
+
+    def _session_checkpoint(self, session_key: str):
+        """会话当前 checkpoint（无 compaction/读取失败返回 None）。"""
+        if self.compaction is None:
+            return None
+        channel = session_key.split(":", 1)[0] if session_key else ""
+        try:
+            return self.compaction.latest(channel,
+                                          session_key=session_key)
+        except Exception as e:
+            logger.warning("checkpoint 读取失败（按无覆盖处理）: %s", e)
+            return None
+
+    def _session_covered_seqs(self, session_key: str) -> set:
+        """会话当前 checkpoint 的精确覆盖 seq 集合（历代摘要实际包含
+        的事件 seq，§3.3）。无 compaction/无 checkpoint 返回空集。
+
+        注意（设计二）：covered_seqs 保留用于普通事件恢复与兼容；分
+        享回执准入走 _share_covered 的精确表达身份集合。"""
+        checkpoint = self._session_checkpoint(session_key)
+        if checkpoint is None:
+            return set()
+        try:
+            return {int(s) for s in checkpoint.covered_seqs}
+        except (TypeError, ValueError):
+            return set()
+
+    def _share_covered(self, session_key: str,
+                       event: OutboundMessage) -> bool:
+        """分享是否已被摘要覆盖（设计二覆盖身份）：
+        - 新代 checkpoint（coverage_version≥1）：精确表达身份集合唯一
+          准入依据（covered_seqs 不再作为分享身份）；
+        - 旧代（只有 covered_seqs）：同号当前事件不得直接当作已覆盖
+          身份——仅当事件创建时刻早于 checkpoint 生成时刻（同目标
+          share 行的时序证据）才按已摘要处理；晚于 checkpoint 的同号
+          新事件不受旧集合影响（身份歧义留日志，不转换）。"""
+        checkpoint = self._session_checkpoint(session_key)
+        if checkpoint is None:
+            return False
+        expr_id = str(event.expression_id or "")
+        if expr_id and expr_id in set(
+                checkpoint.covered_expression_ids or ()):
+            return True
+        try:
+            covered_seqs = {int(s) for s in checkpoint.covered_seqs or ()}
+        except (TypeError, ValueError):
+            covered_seqs = set()
+        if event.seq is None or event.seq not in covered_seqs:
+            return False
+        if int(getattr(checkpoint, "coverage_version", 0) or 0) >= 1:
+            return False
+        ev_created = str(event.created_at or "")
+        cp_created = str(checkpoint.created_at or "")
+        if ev_created and cp_created and ev_created < cp_created:
+            return True
+        logger.info(
+            "covered_seqs 身份歧义（事件晚于 checkpoint 生成，不当作"
+            "已覆盖）: seq=%s expression=%s", event.seq, expr_id)
+        return False
+
+    def _share_expression_of_seq(self, channel: str, seq: int) -> str | None:
+        """(channel, seq) → 分享表达 ID（压缩覆盖身份的可信事件映射，
+        设计二：受控内部读端，seq 永不复用后该地址稳定）。"""
+        if self.session_store is None:
+            return None
+        try:
+            return self.session_store.get_expression_by_seq(
+                str(channel), int(seq))
+        except Exception:
+            return None
+
+    async def _on_share_receipt(self, expression_id: str,
+                                status: str) -> None:
+        """final expression 的统一投递回执处理（与 wake/exploration 的
+        结算订阅并行；身份收口设计一回执定位协议）：
+        - 非终态回执零消费；
+        - 每次终态回执都从事件库按 expression_id 读取 share 事件并核
+          验（行存在、类别、身份、内存映射 event_id、目标非未知、状
+          态允许转移）——经 settle_share_receipt 在同一事务内读取与
+          更新（UPDATE 以稳定主键+表达 ID+share 类别为条件）；
+        - 已删除/身份不符 → 只记录忽略：不写镜像、不注入正文、不回
+          退 share_records 找替代事件；事件库查询失败 → 保守停止本
+          次结算（不猜成功）；
+        - settled：delivered 才同步账本镜像（失败不写成功时间；账本
+          写失败由对账从事件状态重建）；终态冲突 first-terminal-wins
+          留痕；同值重复不改 delivered_at；
+        - 注入一律走 ensure_share_visible 统一准入（摘要覆盖/已入史
+          判定与对账同规则）。"""
+        if self._settlement_coordinator is not None:
+            # 协调器在场（新模式）：原始回执的成功事实唯一入口在协调
+            # 器——本回调即使仍挂在 bus 订阅列表上（装配点后设无法退
+            # 订）也必须零结算，防双权威并存储账本
+            return
+        expr_key = str(expression_id)
+        if status not in (STATUS_DELIVERED, STATUS_DELIVERY_FAILED,
+                          STATUS_GENERATION_FAILED):
+            return
+        info = self._pending_shares.pop(expr_key, None)
+        if self.session_store is not None:
+            try:
+                outcome, event = self.session_store.settle_share_receipt(
+                    expr_key, status,
+                    expected_event_id=(info[0] if info is not None
+                                       else None),
+                    delivered_at=_iso_now()
+                    if status == STATUS_DELIVERED else None)
+            except Exception as e:
+                logger.warning(
+                    "分享事件结算查询失败（保守停止本次结算，不猜成功）"
+                    ": expression=%s %s", expression_id, e)
+                return
+            if outcome == SETTLE_MISSING:
+                logger.info(
+                    "分享事件已删除/不存在/身份不符——忽略回执（不写镜"
+                    "像、不注入正文、不回退缓存）: expression=%s status=%s",
+                    expression_id, status)
+                return
+            if outcome == SETTLE_CONFLICT:
+                logger.warning(
+                    "分享事件终态冲突被保守拒绝（保留先确定事实，"
+                    "expression=%s status=%s）", expression_id, status)
+                return
+        else:
+            # 无事件库（兼容面）：待结算映射/账本关联是唯一事实源
+            outcome, event = SETTLE_SETTLED, None
+            if info is not None:
+                _eid, channel, session_key, chat_id, seq, text = info
+                event = OutboundMessage(
+                    channel=channel, role="assistant", text=text,
+                    seq=seq, delivery_status=status,
+                    chat_id=chat_id, event_kind=KIND_SHARE,
+                    expression_id=expr_key, event_id=_eid)
+            else:
+                resolved = self._resolve_share_from_ledger(expr_key)
+                if resolved is None:
+                    return
+                _eid, channel, session_key, chat_id, seq, text = resolved
+                event = OutboundMessage(
+                    channel=channel, role="assistant", text=text,
+                    seq=seq, delivery_status=status,
+                    chat_id=chat_id, event_kind=KIND_SHARE,
+                    expression_id=expr_key)
+        # 只有事件权威确认 delivered 才同步账本镜像（duplicate=镜像已
+        # 在；失败不写成功时间；镜像写失败由对账从事件状态重建）
+        if status == STATUS_DELIVERED and outcome == SETTLE_SETTLED \
+                and self._expression_ledger is not None:
+            try:
+                self._expression_ledger.mark_share_delivered(
+                    expr_key, channel=str(event.channel),
+                    chat_id=str(event.chat_id), seq=event.seq)
+            except Exception as e:
+                logger.warning("分享记录结算失败（不影响事件结算）: %s", e)
+        if status != STATUS_DELIVERED:
+            logger.info("分享未投递（%s，expression=%s）——不入会话历史",
+                        status, expression_id)
+            return
+        try:
+            self.ensure_share_visible(None, event)
+        except Exception as e:
+            logger.warning("分享注入会话缓存失败（恢复路径兜底）: %s", e)
+
+    # ── 已验证结算结果消费面（权威结算收口 §二） ─────────────────
+
+    def _on_validated_share(self, result) -> None:
+        """历史注入消费者：只有事件权威接受的 delivered 结果才注入目
+        标会话（ensure_share_visible 统一准入——摘要覆盖/已入史判定
+        与对账慢路径同规则）。失败结果不入史；旧 programmatic 兼容路
+        径无会话注入语义；事件已删（已结算成功后删历史）不恢复正文。"""
+        if result.status != STATUS_DELIVERED:
+            return
+        if getattr(result, "mode", "") != "share":
+            return
+        event = getattr(result, "event", None)
+        if event is None:
+            return
+        self.ensure_share_visible(None, event)
+
+    def _reconcile_delivered_shares(self, msg: InboundMessage) -> None:
+        """回合起点对账（PLAN step3/4；设计二统一准入）：只补**当前
+        目标**尚未进入原始历史、也未被摘要覆盖的已投递主动分享。
+
+        身份与归属权威 = 事件库（event_kind='share' + chat_id 列）——
+        正文缓存（share_records）可有界淘汰，淘汰不影响隔离与补入；
+        准入判定与回执快路径共用 ensure_share_visible（摘要覆盖身份
+        走精确表达集合；压缩时 pending、之后才成功投递的 seq 空洞照
+        常补入且只出现一次）。
+        附带自愈：事件已结算而账本投递时间缺失的崩溃窗口，补齐镜像。
+        """
+        store = self.session_store
+        seqs = self._seqs.get(msg.session_key)
+        history = self._history.get(msg.session_key)
+        if store is None or seqs is None or history is None:
+            return
+        chat_id = str(msg.chat_id or "")
+        try:
+            rows = store.load_share_events(msg.channel, chat_id, limit=32)
+        except Exception as e:
+            logger.warning("分享对账读取失败（本回合跳过）: %s", e)
+            return
+        for event in rows:
+            try:
+                self.ensure_share_visible(msg.session_key, event)
+            except Exception as e:
+                logger.warning("分享对账注入失败（下回合重试）: %s", e)
+            if self._expression_ledger is not None and event.expression_id:
+                try:  # 自愈：事件已结算、账本投递时间缺失
+                    row = self._expression_ledger.get_share(
+                        str(event.expression_id))
+                    if row is None or not row.get("delivered_at"):
+                        self._expression_ledger.mark_share_delivered(
+                            str(event.expression_id), channel=msg.channel,
+                            chat_id=chat_id, seq=event.seq)
+                except Exception as e:
+                    logger.warning("分享账本自愈失败: %s", e)
 
     # ── 命令面（night25-commands）─────────────────────────────────
 
@@ -630,7 +1136,8 @@ class AgentLoop:
         else:
             reply = commands_mod.chatid_reply(msg.channel, msg.chat_id)
         stored = self._log_event(
-            msg.channel, "assistant", reply, delivery_status="delivered")
+            msg.channel, "assistant", reply, delivery_status="delivered",
+            chat_id=str(msg.chat_id or ""), event_kind="assistant")
         return OutboundMessage(
             channel=msg.channel, role="assistant", text=reply,
             seq=stored.seq if stored is not None else None,
@@ -640,12 +1147,15 @@ class AgentLoop:
     def _undo_reply(self, msg: InboundMessage) -> str:
         """/undo：checkpoint 越界预检 → 删末轮事件 → 驱逐内存会话
         （下次消息从事件库重建，后续消息不重放被删轮）。toy 降级：
-        记忆不回滚（回执如实声明）。"""
+        记忆不回滚（回执如实声明）。checkpoint 预检与删除都按当前目
+        标会话（多目标同渠道不碰他方末轮；checkpoint 按会话键精确匹
+        配——渠道级旧摘要无法确认归属，不作为越界依据）。"""
         from agent import commands as commands_mod
         store = self.session_store
         if store is None:
             return commands_mod.UNDO_STORE_MISSING
-        events = store.load_history(msg.channel, limit=2)
+        events = store.load_history(msg.channel, limit=2,
+                                    chat_id=str(msg.chat_id or ""))
         if (len(events) < 2 or events[-1].role != "assistant"
                 or events[-2].role != "user"):
             return commands_mod.UNDO_EMPTY
@@ -654,13 +1164,14 @@ class AgentLoop:
         # 事件的 seq 精确上界（恢复重放 seq > source_from_seq）——
         # 末轮 user 事件已进摘要即拒绝，杜绝"删了事件、摘要仍引用"。
         checkpoint = (
-            self.compaction.latest(msg.channel)
+            self.compaction.latest(msg.channel, session_key=msg.session_key)
             if self.compaction is not None else None
         )
         if checkpoint is not None and checkpoint.source_from_seq >= user_seq:
             return commands_mod.undo_checkpoint_rejected(
                 checkpoint.source_from_seq)
-        deleted = store.delete_last_turn(msg.channel)
+        deleted = store.delete_last_turn(msg.channel,
+                                         chat_id=str(msg.chat_id or ""))
         if deleted is None:
             return commands_mod.UNDO_EMPTY
         # 内存会话驱逐（不走 on_session_evicted——整理计数保留无碍；
@@ -700,11 +1211,31 @@ class AgentLoop:
         时间锚基准恢复（night32-time-anchor）：session_key 非空时从
         恢复事件中取最后一条 user 事件的 created_at（load_history 读
         路径顺手带回）写 _last_user_append——重启/驱逐后下一条消息的
-        锚判定不丢基准；损坏时刻与缺失一律跳过（fail-open）。"""
+        锚判定不丢基准；损坏时刻与缺失一律跳过（fail-open）。
+
+        目标过滤（§3.2）：恢复读端按 channel+chat_id 先过滤再限量——
+        事件行 chat_id 与目标精确匹配（load_history SQL 内完成）；
+        归属未知的旧行（chat_id 为 NULL）只在目标为空串时可见，不进
+        具体目标的会话（回填走 tools/backfill_event_targets.py 显式
+        归属映射）。assistant 事件只回放 delivery_status=delivered 的
+        行——final expression 以 pending 落库、失败终态（delivery_
+        failed/generation_failed）永不冒充「用户看到过的消息」。user
+        事件恒回放（含 programmatic 任务书——生成上下文的既有语义，
+        表达材料读端另行按 event_kind 排除）。"""
         if self.session_store is None:
             return [], []
-        events = self.session_store.load_history(channel)
-        kept = [e for e in events if e.role in ("user", "assistant")]
+        chat_id = ""
+        if session_key and session_key.startswith(str(channel) + ":"):
+            chat_id = session_key[len(channel) + 1:]
+        events = self.session_store.load_history(channel, chat_id=chat_id)
+        kept = []
+        for e in events:
+            if e.role == "user":
+                kept.append(e)
+                continue
+            if e.role != "assistant" or e.delivery_status != "delivered":
+                continue
+            kept.append(e)
         history = [
             {"role": e.role, "content": e.text} for e in kept
         ]
@@ -764,12 +1295,17 @@ class AgentLoop:
     # _compaction_summarizer 已随迁 CompactionPlugin._summarizer（night12）。
 
     def _log_event(self, channel: str, role: str, text: str,
-                   delivery_status: str = "received") -> OutboundMessage | None:
+                   delivery_status: str = "received", chat_id: str = "",
+                   event_kind: str | None = None,
+                   expression_id: str | None = None,
+                   share_source: dict | None = None) -> OutboundMessage | None:
         if self.session_store is None:
             return None
         return self.session_store.append_event(OutboundMessage(
             channel=channel, role=role, text=text, delivery_status=delivery_status,
-        ))
+            chat_id=str(chat_id or ""),
+        ), event_kind=event_kind, expression_id=expression_id,
+            share_source=share_source)
 
     def _interrupt_hit(self, session_key: str | None) -> bool:
         """消费该会话的中断请求（interrupt 未装配或会话未知时恒 False）。"""

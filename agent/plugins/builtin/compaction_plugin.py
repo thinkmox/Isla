@@ -27,8 +27,13 @@ class CompactionPlugin(Plugin):
     name = "compaction"
     rewrites_history = True  # 特权声明：唯一被分发 transform_history 的内置件
 
-    def __init__(self, manager) -> None:
+    def __init__(self, manager, share_identity_of=None) -> None:
         self._manager = manager
+        # (channel, seq) → 分享表达 ID 的可信映射（设计二：覆盖身份精
+        # 确集合的来源；None = 该代 coverage_version=0 旧语义）。
+        # AgentLoop 构造时以事件库读端闭包注入（session_store 后设亦
+        # 生效——闭包按调用时读取）。
+        self._share_identity_of = share_identity_of
         self._ctx: PluginContext | None = None
 
     def initialize(self, ctx: PluginContext) -> None:
@@ -44,6 +49,8 @@ class CompactionPlugin(Plugin):
                 history=turn.history,
                 summarize=self._summarizer(),
                 seqs=turn.seqs,
+                session_key=turn.session_key,
+                share_identity_of=self._share_identity_of,
             )
             if len(compacted) != old_len:
                 # 特权就地改写：turn.history/turn.seqs 与 loop._history/
@@ -55,10 +62,12 @@ class CompactionPlugin(Plugin):
             logger.warning(f"compaction 失败（本回合继续完整历史）: {e}", exc_info=True)
 
     async def on_restore(self, channel: str, history: list,
-                         seqs: list) -> None:
+                         seqs: list, session_key: str = "") -> None:
         """checkpoint 恢复：就地截断已摘要事件 + 前插摘要前置消息
-        （不落事件存储，seqs 前插 None）；无 checkpoint 时不改写。"""
-        checkpoint = self._manager.latest(channel)
+        （不落事件存储，seqs 前插 None）；无 checkpoint 时不改写。
+        checkpoint 按目标会话键精确匹配（session_key）——渠道级旧摘要
+        （session_key 为空的旧代行）不应用到任何具体会话。"""
+        checkpoint = self._manager.latest(channel, session_key=session_key)
         if checkpoint is None:
             return
         cutoff = 0

@@ -106,9 +106,10 @@ class Plugin(ABC):
         """run() 单条消息处理失败时分发（自报警的位置）。"""
 
     async def on_restore(self, channel: str, history: list,
-                         seqs: list) -> None:
+                         seqs: list, session_key: str = "") -> None:
         """事件库重建 history/seqs 后分发（checkpoint 前缀插入的位置）；
-        可就地改写传入的两个列表。"""
+        可就地改写传入的两个列表。session_key=目标会话键（checkpoint
+        按它精确匹配；空串=渠道级，旧渠道级摘要不应用到具体会话）。"""
 
     async def on_session_evicted(self, session_key: str) -> None:
         """会话 LRU 淘汰时分发（插件清理 per-session 状态的位置）。"""

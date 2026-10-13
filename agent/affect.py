@@ -527,14 +527,31 @@ class AffectStore:
     # ── 推送账本（回应归因的锚，step5 消费） ─────────────────────
 
     def record_push(self, *, source: str,
-                    now: float | None = None) -> dict:
+                    now: float | None = None,
+                    expression_id: str | None = None) -> dict:
         """落一次 programmatic 推送（source∈{wake,exploration}，CHECK
         库级 fail-loud）；push_id 确定性无语义（uuid），审计锚=
-        (source, pushed_at)。"""
+        (source, pushed_at)。
+
+        expression_id 给出时（权威结算消费面）：push_id 由表达身份确
+        定派生 + INSERT OR IGNORE——存储唯一键防重复增量（结算重试/
+        重复分发/重启恢复零重复落账）；重复调用零新行，duplicate=
+        True 标记、pushed_at 首写保留。"""
 
         if source not in ("wake", "exploration"):
             raise ValueError(
                 f"push source 非法（合法: wake, exploration）: {source!r}")
+        if expression_id:
+            push_id = f"push:{source}:{expression_id}"
+            pushed_at = _iso(now)
+            cur = self._conn.execute(
+                "INSERT OR IGNORE INTO push_log (push_id, source,"
+                " pushed_at) VALUES (?, ?, ?)",
+                (push_id, source, pushed_at))
+            self._conn.commit()
+            return {"push_id": push_id, "source": source,
+                    "pushed_at": pushed_at,
+                    "duplicate": cur.rowcount == 0}
         push_id = f"push_{uuid.uuid4().hex[:12]}"
         pushed_at = _iso(now)
         self._conn.execute(

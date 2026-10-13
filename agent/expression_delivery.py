@@ -66,6 +66,37 @@ CREATE TABLE IF NOT EXISTS expression_deliveries (
 _METADATA_MIGRATION_SQL = (
     "ALTER TABLE expression_deliveries ADD COLUMN metadata_json TEXT")
 
+# ── 已投递分享记录（PLAN-proactive-continuity-expression step3）────
+# 有界的「分享.context」记录：成功投递的主动分享关联目标
+# (channel, chat_id)、assistant seq、定稿与当时反应素材——用户追问
+# 「十七天是什么」时能找回事件背景。与 expression_deliveries 同库：
+# 插件在 prepare 时落上下文（record_share_context），AgentLoop 在
+# delivered 回执时补 seq/目标/投递时间（mark_share_delivered）；
+# 失败投递永不带 delivered_at（recent 读端只取已投递）。行数有界
+# （MAX_SHARE_RECORDS，超出按时间锚淘汰最旧）。
+_SHARE_RECORDS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS share_records (
+    expression_id TEXT PRIMARY KEY,
+    source TEXT NOT NULL DEFAULT '',
+    channel TEXT NOT NULL DEFAULT '',
+    chat_id TEXT NOT NULL DEFAULT '',
+    seq INTEGER,
+    content TEXT NOT NULL DEFAULT '',
+    source_ref TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '',
+    stance TEXT NOT NULL DEFAULT '',
+    doubt TEXT NOT NULL DEFAULT '',
+    state_id TEXT NOT NULL DEFAULT '',
+    intent_id TEXT NOT NULL DEFAULT '',
+    prepared_at TEXT NOT NULL,
+    delivered_at TEXT
+)
+"""
+
+# 记录上限（全表；recent 读端按目标过滤——单目标可见量自然更小）。
+MAX_SHARE_RECORDS = 200
+
 
 def _iso(now: float | None) -> str:
     if now is None:
@@ -90,6 +121,7 @@ class ExpressionDeliveryLedger:
             "PRAGMA table_info(expression_deliveries)").fetchall()}
         if "metadata_json" not in cols:
             self._conn.execute(_METADATA_MIGRATION_SQL)
+        self._conn.execute(_SHARE_RECORDS_SCHEMA)
         self._conn.commit()
 
     def close(self) -> None:
@@ -142,6 +174,25 @@ class ExpressionDeliveryLedger:
                 f"{STATUS_GENERATION_FAILED}, {STATUS_DELIVERY_FAILED}）")
         return self._settle(expression_id, stage, now=now, detail=detail)
 
+    def repair_from_authority(self, expression_id: str, status: str, *,
+                              now: float | None = None,
+                              detail: str = "") -> bool:
+        """镜像修复（PLAN-proactive-authoritative-settlement §三：账
+        本与权威状态冲突时按权威证据修复，不静默吞掉真实结果）——终
+        态互转直改 + repair 痕迹；仅权威协调器在检测到镜像冲突时调用
+        （正常镜像同步走 settle_delivered/settle_failed 的幂等首写）。
+        返回是否发生修复。"""
+        if status not in _TERMINAL_STATUSES:
+            raise ValueError(f"修复目标非法: {status!r}")
+        cur = self._conn.execute(
+            "UPDATE expression_deliveries SET status = ?, updated_at = ?,"
+            " settled_at = ?, detail = ? WHERE expression_id = ?",
+            (status, _iso(now), _iso(now),
+             str(detail or "repair_from_authority"),
+             str(expression_id)))
+        self._conn.commit()
+        return cur.rowcount > 0
+
     # ── 读取 ─────────────────────────────────────────────────────
 
     def get(self, expression_id: str) -> dict | None:
@@ -167,16 +218,179 @@ class ExpressionDeliveryLedger:
             out[row["status"]] = int(row["n"])
         return out
 
-    def in_flight(self, source: str | None = None) -> int:
+    def in_flight(self, source: str | None = None,
+                  today: str | None = None) -> int:
         """在途表达数（queued/generated 未结算）——日上限占用面；
-        source 过滤可选（wake/exploration 各自只看自己的在途量）。"""
+        source 过滤可选（wake/exploration 各自只看自己的在途量）。
+
+        today（PLAN step2：在途额度按日期计算）非 None 时只计创建日
+        为该本地日期（YYYY-MM-DD）的在旧行——崩溃滞留的陈旧 pending
+        不永久占所有未来日额度（跨日后自然释放；不自动重发未知送达
+        消息）。None 保持全量在途语义（兼容面）。"""
         sql = ("SELECT COUNT(*) FROM expression_deliveries"
                " WHERE status IN (?, ?)")
         params: list = [STATUS_QUEUED, STATUS_GENERATED]
         if source is not None:
             sql += " AND source = ?"
             params.append(str(source))
+        if today is not None:
+            sql += " AND substr(created_at, 1, 10) = ?"
+            params.append(str(today))
         return int(self._conn.execute(sql, params).fetchone()[0])
+
+    # ── 已投递分享记录（step3 连续性检索面） ─────────────────────
+
+    def record_share_context(self, expression_id: str, *, source: str,
+                             channel: str, chat_id: str, content: str,
+                             source_ref: str = "", title: str = "",
+                             summary: str = "", stance: str = "",
+                             doubt: str = "", state_id: str = "",
+                             intent_id: str = "",
+                             now: float | None = None) -> None:
+        """prepare 时落分享上下文（INSERT OR IGNORE 幂等——发布面重试
+        不重置首行）：定稿 + 目标 + 来源（source_ref=mail_id/intent_id）
+        + 当时反应素材（stance/doubt）。delivered_at 此处必空——只有
+        真实投递回执才补（失败/在途记录不得冒充已投递）。"""
+        self._conn.execute(
+            "INSERT OR IGNORE INTO share_records"
+            " (expression_id, source, channel, chat_id, seq, content,"
+            "  source_ref, title, summary, stance, doubt, state_id,"
+            "  intent_id, prepared_at, delivered_at)"
+            " VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+            (str(expression_id), str(source or ""), str(channel or ""),
+             str(chat_id or ""), str(content or ""), str(source_ref or ""),
+             str(title or ""), str(summary or ""), str(stance or ""),
+             str(doubt or ""), str(state_id or ""), str(intent_id or ""),
+             _iso(now)))
+        self._prune_share_records()
+        self._conn.commit()
+
+    def mark_share_delivered(self, expression_id: str, *, channel: str,
+                             chat_id: str, seq: int | None,
+                             now: float | None = None) -> bool:
+        """delivered 回执时结算分享记录：补 seq/目标/投递时间。幂等语
+        义：delivered_at 首写 wins（重复回执不翻时间）；seq/channel/
+        chat_id 只在空位时回填（AgentLoop 先到带权威 seq，兜底调用后
+        到不覆盖）。行不存在时以最小行落（上下文缺失不阻断结算）。
+        返回是否本次首次结算。"""
+        now_iso = _iso(now)
+        self._conn.execute(
+            "INSERT OR IGNORE INTO share_records"
+            " (expression_id, source, channel, chat_id, seq, content,"
+            "  prepared_at, delivered_at) VALUES (?, '', ?, ?, ?, '', ?, NULL)",
+            (str(expression_id), str(channel or ""), str(chat_id or ""),
+             int(seq) if seq is not None else None, now_iso))
+        cur = self._conn.execute(
+            "UPDATE share_records SET delivered_at = ?,"
+            " seq = COALESCE(seq, ?),"
+            " channel = CASE WHEN channel = '' THEN ? ELSE channel END,"
+            " chat_id = CASE WHEN chat_id = '' THEN ? ELSE chat_id END"
+            " WHERE expression_id = ? AND delivered_at IS NULL",
+            (now_iso, int(seq) if seq is not None else None,
+             str(channel or ""), str(chat_id or ""), str(expression_id)))
+        self._prune_share_records()
+        self._conn.commit()
+        return cur.rowcount > 0
+
+    def attach_share_target(self, expression_id: str, *, channel: str,
+                            chat_id: str, seq: int | None,
+                            now: float | None = None) -> None:
+        """落库时即持久目标关联（REVIEW P1：恢复/对账的目标过滤依据—
+        —关联不能等回执，回执可能永不到来）。INSERT OR IGNORE + 空位
+        回填，**不触碰 delivered_at**——投递与否只由回执结算。"""
+        self._conn.execute(
+            "INSERT OR IGNORE INTO share_records"
+            " (expression_id, source, channel, chat_id, seq, content,"
+            "  prepared_at, delivered_at)"
+            " VALUES (?, '', ?, ?, ?, '', ?, NULL)",
+            (str(expression_id), str(channel or ""), str(chat_id or ""),
+             int(seq) if seq is not None else None, _iso(now)))
+        self._conn.execute(
+            "UPDATE share_records SET"
+            " seq = COALESCE(seq, ?),"
+            " channel = CASE WHEN channel = '' THEN ? ELSE channel END,"
+            " chat_id = CASE WHEN chat_id = '' THEN ? ELSE chat_id END"
+            " WHERE expression_id = ?",
+            (int(seq) if seq is not None else None, str(channel or ""),
+             str(chat_id or ""), str(expression_id)))
+        self._prune_share_records()
+        self._conn.commit()
+
+    def get_share_by_event(self, channel: str, seq: int) -> dict | None:
+        """事件 (channel, seq) → 分享记录（含未投递行——目标过滤需要
+        完整关联面）；无关联返回 None。"""
+        row = self._conn.execute(
+            "SELECT * FROM share_records WHERE channel = ? AND seq = ?"
+            " ORDER BY COALESCE(delivered_at, prepared_at) DESC,"
+            " expression_id DESC LIMIT 1",
+            (str(channel or ""), int(seq))).fetchone()
+        return self._share_row(row) if row is not None else None
+
+    def recent_delivered_shares(self, channel: str, chat_id: str,
+                                limit: int = 3) -> list:
+        """某目标的最近已投递分享（delivered_at 降序）；失败/在途记录
+        永不出现（delivered_at 空即不可见）。目标隔离：channel+chat_id
+        精确匹配。"""
+        rows = self._conn.execute(
+            "SELECT * FROM share_records WHERE channel = ? AND chat_id = ?"
+            " AND delivered_at IS NOT NULL"
+            " ORDER BY delivered_at DESC, expression_id DESC LIMIT ?",
+            (str(channel or ""), str(chat_id or ""),
+             max(0, int(limit)))).fetchall()
+        return [self._share_row(r) for r in rows]
+
+    def get_share(self, expression_id: str) -> dict | None:
+        """按 expression_id 取分享记录（含未投递——审计面）。"""
+        row = self._conn.execute(
+            "SELECT * FROM share_records WHERE expression_id = ?",
+            (str(expression_id),)).fetchone()
+        return self._share_row(row) if row is not None else None
+
+    def search_shares(self, query: str, *, channel: str | None = None,
+                      chat_id: str | None = None,
+                      limit: int = 5) -> list:
+        """按关键词查已投递分享（content/title/summary 的 LIKE 子串，
+        不区分大小写；空查询返回空——不给全量导出口）。供 recall_share
+        工具查回较早分享（原文/标题检索）。LIKE 的 %/_ 按**字面**子串
+        转义（身份收口设计三：普通文本不得被当作通配符；候选仍需回
+        事件库核验，本查询只产候选）。"""
+        needle = str(query or "").strip().casefold()
+        if not needle:
+            return []
+        escaped = (needle.replace("\\", "\\\\")
+                   .replace("%", "\\%").replace("_", "\\_"))
+        like = f"%{escaped}%"
+        sql = ("SELECT * FROM share_records WHERE delivered_at IS NOT NULL"
+               " AND (lower(content) LIKE ? ESCAPE '\\'"
+               " OR lower(title) LIKE ? ESCAPE '\\'"
+               " OR lower(summary) LIKE ? ESCAPE '\\')")
+        params: list = [like, like, like]
+        if channel is not None:
+            sql += " AND channel = ?"
+            params.append(str(channel))
+        if chat_id is not None:
+            sql += " AND chat_id = ?"
+            params.append(str(chat_id))
+        sql += " ORDER BY delivered_at DESC, expression_id DESC LIMIT ?"
+        params.append(max(1, int(limit)))
+        return [self._share_row(r) for r in
+                self._conn.execute(sql, params).fetchall()]
+
+    @staticmethod
+    def _share_row(row) -> dict:
+        out = dict(row)
+        out["seq"] = int(out["seq"]) if out.get("seq") is not None else None
+        return out
+
+    def _prune_share_records(self) -> None:
+        """有界化：超出 MAX_SHARE_RECORDS 淘汰时间锚最旧行（delivered
+        优先保留语义由时间锚自然体现——未投递行 prepared_at 不随回执
+        推进，最旧最先淘汰）。"""
+        self._conn.execute(
+            "DELETE FROM share_records WHERE expression_id NOT IN"
+            " (SELECT expression_id FROM share_records"
+            "  ORDER BY COALESCE(delivered_at, prepared_at) DESC"
+            "  LIMIT ?)", (int(MAX_SHARE_RECORDS),))
 
     # ── 内部 ─────────────────────────────────────────────────────
 

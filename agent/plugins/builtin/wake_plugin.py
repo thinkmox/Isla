@@ -68,6 +68,7 @@ from agent.self_expression import (
     PATH_QUALITY_REJECTED,
     SUMMARY_STYLE_PATTERNS,
     build_expression_prompt as build_natural_expression_prompt,
+    build_expression_system,
     check_expression,
     compose_expression,
     log_expression,
@@ -245,6 +246,16 @@ def _iso(now: float) -> str:
     return datetime.fromtimestamp(now).isoformat(timespec="seconds")
 
 
+_WEEKDAYS = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+
+
+def _iso_weekday(now: float) -> str:
+    """表达面 current_time：ISO 时刻 + 星期（LLM 从日期自行推算星期
+    不可靠——样本实测把周二说成周一；材料直接给锚）。"""
+    dt = datetime.fromtimestamp(now)
+    return f"{dt.isoformat(timespec='seconds')} {_WEEKDAYS[dt.weekday()]}"
+
+
 class WakePlugin(Plugin):
     """wake 兴趣池插件：池阈值语义 + 静音窗 + 每日上限 + 持久去重。"""
 
@@ -274,7 +285,10 @@ class WakePlugin(Plugin):
                  expression_log_path=None,
                  delivery_ledger=None,
                  self_state_stale_hours: float = 72.0,
-                 self_state_drop_hours: float = 168.0) -> None:
+                 self_state_drop_hours: float = 168.0,
+                 persona_readend: Optional[Callable[[], str]] = None,
+                 dialogue_readend: Optional[Callable] = None,
+                 settlement_coordinator=None) -> None:
         # 共享治理（night14 wake14-governance）：与 SchedulerPlugin
         # 注入同一实例；未注入时自建（targets 白名单，冷却默认 3600s）
         self._governance = (
@@ -340,9 +354,25 @@ class WakePlugin(Plugin):
         self._delivery_ledger = delivery_ledger
         self._stale_hours = max(0.0, float(self_state_stale_hours))
         self._drop_hours = max(0.0, float(self_state_drop_hours))
-        # 每日本地日期 → 已分享条数（进程内存计数；重启清零 = 宽松上
-        # 限，池阈值/滞留/去重仍兜底）
+        # 表达人格与对话材料读端（PLAN-proactive-continuity-expression
+        # step4，装配闭包注入）：persona_readend=装配同源人格文本（VEDA
+        # live 读端——不复制会漂移的副本，缺省 None=纯纪律 system，行
+        # 为同旧 NATURAL_EXPRESSION_SYSTEM）；dialogue_readend(channel,
+        # chat_id)=目标会话双方近期对话（user+assistant 双侧；缺省回
+        # 退旧 user_events_readend 近况）。均为可选素材，读失败降级。
+        self._persona_readend = persona_readend
+        self._dialogue_readend = dialogue_readend
+        # 每日本地日期 → 已分享条数（进程内存计数；权威结算模式下从
+        # 已接受的 delivered 结算记录按 delivered_at 日期重建——重启不
+        # 丢当日成功账；已结算表达身份集合防重复分发重复计数）
         self._push_counts: dict = {}
+        self._settled_expressions: set = set()
+        # 权威结算协调器（PLAN-proactive-authoritative-settlement §二，
+        # keyword-only 尾参）：注入时 initialize 只订阅已验证结果——
+        # 原始回执的成功事实唯一入口在协调器，本插件不再独立结算原始
+        # 回执。None（纯离线测试/显式兼容模式）保留旧原始回执订阅面
+        # （生产 main 新模式必须注入，装配错误 fail-loud）。
+        self._settlement_coordinator = settlement_coordinator
         self._ctx: PluginContext | None = None
         self._task: asyncio.Task | None = None
         self._terminated = False
@@ -354,7 +384,14 @@ class WakePlugin(Plugin):
         # P1 投递回执订阅（v2 开态）：渠道真实发送产生的统一回执由本
         # 插件结算（只有 delivered 才 mark_expressed/治理记账）。bus
         # 无回执面（旧测试垫片）时静默跳过——fail-open。
+        # 权威结算模式（协调器注入）：订阅已验证结果并从权威成功记录
+        # 重建日计数；不订阅原始回执。
         if self._expression_v2_enabled:
+            if self._settlement_coordinator is not None:
+                self._settlement_coordinator.subscribe_result(
+                    WAKE_SOURCE_KIND, self._on_settlement_result)
+                self._rebuild_daily_counts()
+                return
             subscribe = getattr(ctx.bus, "subscribe_receipt", None)
             if callable(subscribe):
                 subscribe(self._on_delivery_receipt)
@@ -722,7 +759,9 @@ class WakePlugin(Plugin):
 
     async def _on_delivery_receipt(self, expression_id: str,
                                    status: str) -> None:
-        """统一投递回执结算（P1 核心）：**只有 delivered 才结算**——
+        """统一投递回执结算（P1 核心，**显式兼容模式**——仅离线测试
+        /未注入协调器的旧构造；生产新模式由协调器产生已验证结果，本
+        方法不再订阅原始回执）：**只有 delivered 才结算**——
         mark_expressed + governance.mark_pushed + affect.record_push +
         推送计数；generated 只推进账本生命周期；generation/delivery 失
         败不结算表达也不计数（失败留痕账本）。账本幂等（同一
@@ -760,6 +799,77 @@ class WakePlugin(Plugin):
         except Exception as e:
             logger.warning("[wake] 投递回执处理失败（fail-open）: %s", e)
 
+    # ── 已验证结算结果消费面（权威结算收口 §二/§四） ─────────────
+
+    def _on_settlement_result(self, result) -> None:
+        """权威结算结果处理器（协调器分发；本插件只处理 source=wake
+        的结果）：delivered 结果驱动 mark_expressed + 治理记账 + 推送
+        落账 + 日计数——每个存储动作各自按表达身份幂等（治理/推送/
+        日计数表达键去重，mark_expressed 状态机幂等），重复分发/恢复
+        重试零重复增量；时间锚=真实 delivered_at（重试/重启不搬动投
+        递日期）。失败结果只更新合法失败事实（镜像归协调器），零成功
+        副作用。异常上抛给协调器（消费者失败记录 + 完成进度不标记 →
+        recover_unfinished 重试补完）。"""
+
+        if not self._expression_v2_enabled:
+            return
+        if getattr(result, "source_kind", "") != WAKE_SOURCE_KIND:
+            return  # 只处理本插件责任范围（§四：先校验 source 与类型）
+        if result.status != STATUS_DELIVERED:
+            return  # 失败终态零成功副作用（失败镜像由协调器同步）
+        expr = str(result.expression_id)
+        delivered_epoch = result.delivered_epoch
+        if delivered_epoch is None:
+            raise ValueError("权威成功结果缺少可信 delivered_at")
+        if result.state_id:
+            if self._self_state_store is None:
+                raise RuntimeError("权威状态应用未装配 self-state 存储")
+            self._self_state_store.apply_expression(
+                result.state_id, expression_id=expr,
+                delivered_epoch=delivered_epoch)
+        self._governance.mark_pushed(delivered_epoch, expression_id=expr)
+        if self._affect_store is not None:
+            self._affect_store.record_push(source="wake",
+                                           now=delivered_epoch,
+                                           expression_id=expr)
+        # 日计数：表达身份唯一键累计（权威重建已计入的表达不重复计）
+        if expr not in self._settled_expressions:
+            self._settled_expressions.add(expr)
+            today = datetime.fromtimestamp(delivered_epoch).strftime(
+                "%Y-%m-%d")
+            self._push_counts[today] = self._push_counts.get(today, 0) + 1
+        logger.info("[wake] 权威结算结果 delivered，表达已结算"
+                    "（expression=%s delivered_at=%s）",
+                    expr, result.delivered_at)
+
+    def _rebuild_daily_counts(self) -> None:
+        """日计数从权威成功记录重建（§四「从已接受成功记录统计」）：
+        重启不丢当日成功账——已结算表达进身份去重集合，重复分发不重
+        复计数；读端故障降级为空（宽松上限语义，池阈值/滞留/去重仍
+        兜底）。"""
+
+        if self._settlement_coordinator is None:
+            return
+        try:
+            rows = self._settlement_coordinator.success_settlements(
+                WAKE_SOURCE_KIND)
+        except Exception as e:
+            logger.warning("[wake] 日计数权威重建读端失败（按空重建）:"
+                           " %s", e)
+            return
+        for row in rows:
+            expr = str(row.get("expression_id") or "")
+            if not expr or expr in self._settled_expressions:
+                continue
+            delivered_at = row.get("delivered_at") or ""
+            try:
+                day = datetime.fromisoformat(delivered_at).strftime(
+                    "%Y-%m-%d")
+            except (TypeError, ValueError):
+                continue  # 时间锚损坏不计（宁缺不虚）
+            self._push_counts[day] = self._push_counts.get(day, 0) + 1
+            self._settled_expressions.add(expr)
+
     def _recent_user_context(self) -> str:
         """用户最近回应与节奏（表达分寸参考，注入 user_context 位）：
         回应读端取最近 3 条用户消息（截断 80 字/条）；读端缺省/异常
@@ -777,15 +887,78 @@ class WakePlugin(Plugin):
             logger.warning("[wake] 用户近况读端失败（空段降级）: %s", e)
             return ""
 
+    def _persona_text(self) -> str:
+        """装配同源人格文本（step4：最终说话与普通对话同一人格来源）：
+        persona_readend 现读（VEDA live 文件每次读，改动即时生效）；
+        读端缺省/异常 → 空串（纯纪律 system 降级，行为同旧）。"""
+
+        if self._persona_readend is None:
+            return ""
+        try:
+            return str(self._persona_readend() or "").strip()
+        except Exception as e:
+            logger.warning("[wake] 表达人格读端失败（纯纪律降级）: %s", e)
+            return ""
+
+    def _dialogue_context(self, channel: str, chat_id: str) -> str:
+        """双方近期对话（表达连续性材料，step4）：dialogue_readend 注
+        入时走它（user+assistant 双侧，各自限长）；缺省/异常回退旧
+        user_events_readend 近况（最近 3 条用户消息）；两端都缺 = 空串
+        （材料缺失不挡表达）。"""
+
+        if self._dialogue_readend is not None:
+            try:
+                turns = self._dialogue_readend(
+                    str(channel), str(chat_id)) or []
+                texts = []
+                for t in list(turns)[-6:]:
+                    t = t or {}
+                    who = "你" if str(t.get("role")) == "assistant" \
+                        else "对方"
+                    line = " ".join(str(t.get("text") or "").split())[:120]
+                    if line:
+                        texts.append(f"{who}：{line}")
+                if texts:
+                    return "；".join(texts)
+            except Exception as e:
+                logger.warning("[wake] 对话读端失败（回退近况）: %s", e)
+        return self._recent_user_context()
+
+    def _recent_shares_material(self, channel: str, chat_id: str) -> str:
+        """最近已投递分享（话题连续性材料，step3）：读投递账本 share_
+        records 的 delivered 行；账本缺省/读失败 = 空串（材料缺失不挡
+        表达）。"""
+
+        if self._delivery_ledger is None:
+            return ""
+        try:
+            rows = self._delivery_ledger.recent_delivered_shares(
+                str(channel), str(chat_id), limit=2)
+        except Exception as e:
+            logger.warning("[wake] 最近分享读端失败（空段降级）: %s", e)
+            return ""
+        items = []
+        for r in rows:
+            title = " ".join(str(r.get("title") or "").split())[:60]
+            text = " ".join(str(r.get("content") or "").split())[:80]
+            if title or text:
+                items.append(f"「{title}」你说过：「{text}」")
+        return "；".join(items)
+
     async def _compose_natural(self, *, source_item: dict,
                                reaction: dict, state_id: str,
-                               recall: str = "", log_extra: dict | None = None
+                               recall: str = "", channel: str = "",
+                               chat_id: str = "",
+                               log_extra: dict | None = None
                                ):
-        """自然表达路径（natural_expression_enabled 开态）：自我状态
-        材料 + 至多两条事实 + 动机/关联纪律 + 真实 recall → 生成一条
-        口语消息 → 机械质量检查。检查失败**不发送不重写**（返回
-        None，调用方落后台记录）。P0：memory_callback 无真实记忆 ID
-        的机械校验在调用方（tick）先行——无 ID 的回调动机到不了这里。"""
+        """自然表达路径（natural_expression_enabled 开态，step4 重构）：
+        核心念头 + 最少事件背景（标题/摘要——只有标题时如实声明薄素
+        材）+ 可选素材（立场/存疑/真实 recall）+ 双方近期对话 + 最近
+        已投递分享 → 一条口语消息（人格=装配同源 VEDA 读端 + 输出纪
+        律，不再要求第一人称开头/句数/转折骨架）。机械质量检查失败**
+        不发送不重写**（返回 None，调用方落后台记录）。P0：memory_
+        callback 无真实记忆 ID 的机械校验在调用方（tick）先行——无 ID
+        的回调动机到不了这里。"""
 
         used_ids = list(reaction.get("related_memory_ids") or [])
         relation = reaction.get("memory_link") or "none"
@@ -798,19 +971,21 @@ class WakePlugin(Plugin):
                      or reaction.get("noticed_why") or "").strip(),
             stance=reaction.get("stance") or "",
             unresolved_question=reaction.get("doubt") or "",
-            facts=[str(source_item.get("title") or ""),
-                   str(source_item.get("summary") or "")],
+            title=str(source_item.get("title") or ""),
+            summary=str(source_item.get("summary") or ""),
             motivation=reaction.get("expression_motive") or
             "self_reaction",
             relation_strength=relation,
             recall=recall_for_prompt,
-            user_context=self._recent_user_context(),
+            user_context=self._dialogue_context(channel, chat_id),
+            recent_shares=self._recent_shares_material(channel, chat_id),
+            current_time=_iso_weekday(float(self._clock())),
         )
         response = await self._ctx.provider.chat(
             messages=[{"role": "user", "content": prompt}],
             tools=[], model=self._ctx.model,
             max_tokens=self._ctx.max_tokens,
-            system=NATURAL_EXPRESSION_SYSTEM)
+            system=build_expression_system(self._persona_text()))
         draft = parse_expression_text(response.content or "")
         verdict = check_expression(
             draft, used_memory_ids=used_ids, relation_strength=relation,
@@ -947,11 +1122,15 @@ class WakePlugin(Plugin):
                 logger.warning("[wake] pace 读端失败（按原上限）: %s", e)
                 effective_cap = self._daily_cap
         # P1：v2 开态在途表达（queued/generated 未结算）占用日上限名
-        # 额——入队未投递的分享不再重复排量；读账失败按已计值（fail-open）
+        # 额——入队未投递的分享不再重复排量；读账失败按已计值（fail-
+        # open）。在途额度按日期计算（PLAN step2）：只计今天创建的在途
+        # 行——崩溃滞留的陈旧 pending 跨日后自然释放，不永久封锁后续
+        # 日的分享（未知送达不自动重发的语义不变）。
         used_today = self._push_counts.get(today, 0)
         if self._expression_v2_enabled and 0 < effective_cap:
             try:
-                used_today += self.ledger.in_flight(WAKE_SOURCE_KIND)
+                used_today += self.ledger.in_flight(WAKE_SOURCE_KIND,
+                                                    today=today)
             except Exception as e:
                 logger.warning("[wake] 在途表达读取失败（按已计数）: %s", e)
         if 0 < effective_cap <= used_today:
@@ -1130,6 +1309,7 @@ class WakePlugin(Plugin):
                     natural = await self._compose_natural(
                         source_item=source_item, reaction=reaction,
                         state_id=state_id, recall=recall,
+                        channel=channel, chat_id=chat_id,
                         log_extra={"expression_id": expression_id,
                                    "concern_hit": concern_hit})
                     if natural is None:
@@ -1189,7 +1369,29 @@ class WakePlugin(Plugin):
                                         "fallback_reason":
                                             expr_meta.get(
                                                 "fallback_reason", ""),
+                                        # 交付模式显式登记（§五旧模式分
+                                        # 类）：final expression 直投=
+                                        # share 事件权威路径；v2 模板=
+                                        # 旧 programmatic（协调器限定兼
+                                        # 面的唯一证据，无登记不降级）
+                                        "delivery_mode":
+                                            "final_expression"
+                                            if expr_meta.get(
+                                                "final_expression")
+                                            else "programmatic",
                                     })
+                # step3：分享上下文随 prepare 落账（seq/目标/投递时间
+                # 延迟到 delivered 回执由 AgentLoop 结算——在途/失败记
+                # 录不带 delivered_at，永不冒充已投递）
+                self.ledger.record_share_context(
+                    expression_id, source=WAKE_SOURCE_KIND,
+                    channel=channel, chat_id=chat_id, content=content,
+                    source_ref=item_id,
+                    title=str(source_item.get("title") or ""),
+                    summary=summary,
+                    stance=(reaction or {}).get("stance") or "",
+                    doubt=(reaction or {}).get("doubt") or "",
+                    state_id=state_id, now=now)
                 await self._ctx.bus.publish_inbound(InboundMessage(
                     channel=channel, sender="wake", chat_id=chat_id,
                     content=content,
@@ -1202,6 +1404,14 @@ class WakePlugin(Plugin):
                                   "reaction_id") or "",
                               "expression_id": expression_id,
                               "source_kind": WAKE_SOURCE_KIND,
+                              # 来源字段（身份收口设计三）：经
+                              # AgentLoop._process_final_expression 与
+                              # 表达事件原子写入 share_sources（与事件
+                              # 同寿命——正文缓存淘汰后标题检索仍有效）
+                              "share_source_ref": item_id,
+                              "share_title": str(
+                                  source_item.get("title") or ""),
+                              "share_summary": str(summary or ""),
                               **expr_meta},
                 ))
             else:

@@ -152,7 +152,8 @@ def test_scenario_b_undo_full_chain(tmp_path):
     loop = _loop(provider, session_store=store, compaction=compaction)
     _turn(loop, "第一轮")
     compaction.store.save(CompactionCheckpoint(
-        channel="cli", summary="摘要", source_from_seq=10))
+        channel="cli", summary="摘要", source_from_seq=10,
+        session_key="cli:default"))
     rejected = _turn(loop, "/undo")
     assert "无法撤销" in rejected.text
     assert [e.text for e in store.load_history("cli")] == [

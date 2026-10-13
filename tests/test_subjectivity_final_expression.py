@@ -65,7 +65,8 @@ class WakeFakeProvider:
     async def chat(self, *, messages, tools, model, max_tokens, system,
                    **kwargs):
         self.calls.append({"system": system})
-        if "私聊" in str(system):  # 自然表达器独立 system
+        # step4 纪律文本标记（最终说话 system 必含；反应 system 不含）
+        if "只输出要说的话" in str(system):
             return SimpleNamespace(tool_calls=None, content=NATURAL_CLEAN)
         return SimpleNamespace(tool_calls=None, content=REACTION_SHARE)
 
@@ -151,9 +152,11 @@ class TestAgentLoopFinalExpression:
         assert provider.calls == 0  # 不调用 _run_agent_loop
         assert out.text == NATURAL_CLEAN  # 质量稿即投递稿
 
-    def test_not_appended_to_user_history(self, tmp_path):
-        """必须②：零 user 历史（内存 _history 不建会话、事件库零
-        user 事件）；assistant 事件照常落库（渠道回放一致）。"""
+    def test_share_enters_history_only_after_delivered_receipt(self, tmp_path):
+        """必须②（PLAN-proactive-continuity-expression 修订契约）：零
+        user 事件恒成立；assistant 事件以 pending 落库（发送前不自认
+        delivered）；回执前不入任何会话缓存。零额外 provider 调用断
+        言保留。"""
         store = SessionStore(tmp_path / "session.db")
 
         async def flow():
@@ -165,10 +168,55 @@ class TestAgentLoopFinalExpression:
             return loop, out
 
         loop, out = asyncio.run(flow())
-        assert loop._history == {}  # 内存历史零追加
+        assert loop._history == {}  # 回执前：零缓存副作用（未跟踪会话）
         events = store.load_history("qqbot")
         assert [e.role for e in events] == ["assistant"]  # 零 user 事件
         assert events[0].text == NATURAL_CLEAN
+        # step2 事实状态修正：pending 落库，delivered 由回执结算
+        assert events[0].delivery_status == "pending"
+
+    def test_delivered_receipt_injects_target_session_only(self, tmp_path):
+        """step2 硬性要求：已跟踪目标会话在 delivered 回执后拿到
+        assistant 原文（seq 对齐、零 user 条目）；失败回执不注入且事
+        件结算为失败值；不同目标零注入。"""
+        store = SessionStore(tmp_path / "session.db")
+
+        async def flow():
+            bus = MessageBus()
+            loop = AgentLoop(bus=bus, provider=LoopCountProvider(),
+                             tools=ToolRegistry(), session_store=store)
+            # 目标会话已有缓存（一次普通交换）
+            await loop.handle_message(InboundMessage(
+                channel="qqbot", sender="owner", chat_id="c2c:x",
+                content="在吗"))
+            # 分享：定向同一目标
+            out = await loop.handle_message(_final_msg())
+            seq = out.seq
+            # 失败回执（先于 delivered）：不注入
+            await loop._on_share_receipt("wake:m1:1", "delivery_failed")
+            history = loop._history["qqbot:c2c:x"]
+            assert all(m["role"] != "assistant" or m["content"] !=
+                       NATURAL_CLEAN for m in history)
+            assert store.load_history("qqbot")[-1].delivery_status \
+                == "delivery_failed"
+            # _pending_shares 已消费：delivered 回执不再注入（失败终态）
+            await loop._on_share_receipt("wake:m1:1", "delivered")
+            assert all(m["role"] != "assistant" or m["content"] !=
+                       NATURAL_CLEAN for m in loop._history["qqbot:c2c:x"])
+            # 另一条成功分享：注入目标会话，且不动其他目标
+            out2 = await loop.handle_message(_final_msg(
+                expression_id="wake:m2:1"))
+            await loop._on_share_receipt("wake:m2:1", "delivered")
+            bus.stop()
+            return loop, out, out2, seq
+
+        loop, out, out2, seq = asyncio.run(flow())
+        history = loop._history["qqbot:c2c:x"]
+        assert history[-1] == {"role": "assistant",
+                               "content": NATURAL_CLEAN}
+        assert loop._seqs["qqbot:c2c:x"][-1] == out2.seq  # seq 对齐
+        assert all(m.get("role") != "user" or "主动分享" not in
+                   str(m.get("content")) for m in history)  # 零 user 伪事件
 
     def test_metadata_passthrough_four_keys(self):
         """必须④：溯源四键透传出站；空值键（intent_id）不透传。"""

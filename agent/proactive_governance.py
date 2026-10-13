@@ -47,6 +47,10 @@ class ProactiveGovernance:
         # 每日计数账本（本地日期 "YYYY-MM-DD" → 当日主动投递次数）；
         # 跨日惰性滚动（读/记时发现日期变化即清零）
         self._daily_counts: dict = {}
+        # 表达身份去重（PLAN-proactive-authoritative-settlement §四：
+        # 同一 expression_id 只入成功账一次——结算重试/重复分发不重复
+        # 推进冷却与日额度；纯内存，重启清零语义不变）
+        self._settled_expressions: set = set()
 
     # ── 白名单 ────────────────────────────────────────────────────
 
@@ -99,10 +103,20 @@ class ProactiveGovernance:
 
         return 0 < self.daily_cap <= self.pushes_today(now)
 
-    def mark_pushed(self, now: float) -> None:
+    def mark_pushed(self, now: float, *,
+                    expression_id: str | None = None) -> None:
         """记账一次主动投递（调度 instant/soft 与 wake 共享推进；
-        Alert 豁免通道**不**调用本方法——语义由调用方保证）。"""
+        Alert 豁免通道**不**调用本方法——语义由调用方保证）。
 
+        expression_id 给出时（权威结算消费面）：同一表达只入成功账一
+        次（重复结算/恢复重试零重复记账）；now 应为真实 delivered_at
+        ——冷却锚与日期归属按真实投递时刻，重试/重启不搬动投递日期。"""
+
+        if expression_id:
+            key = str(expression_id)
+            if key in self._settled_expressions:
+                return
+            self._settled_expressions.add(key)
         self.last_push_at = float(now)
         day = self._today(now)
         self._daily_counts[day] = self._daily_counts.get(day, 0) + 1

@@ -128,10 +128,21 @@ class PluginRegistry:
                     exc_info=True)
 
     async def dispatch_on_restore(self, channel: str, history: list,
-                                  seqs: list) -> None:
+                                  seqs: list,
+                                  session_key: str = "") -> None:
         for plugin in self._plugins:
             try:
-                await plugin.on_restore(channel, history, seqs)
+                await plugin.on_restore(channel, history, seqs,
+                                        session_key=session_key)
+            except TypeError:
+                # 外部插件旧签名 on_restore(channel, history, seqs)：
+                # 降级按渠道级调用（checkpoint 目标绑定是内置件语义）
+                try:
+                    await plugin.on_restore(channel, history, seqs)
+                except Exception as e:
+                    logger.warning(
+                        f"插件 {plugin.name} on_restore 异常（跳过本钩子）: {e}",
+                        exc_info=True)
             except Exception as e:
                 logger.warning(
                     f"插件 {plugin.name} on_restore 异常（跳过本钩子）: {e}",

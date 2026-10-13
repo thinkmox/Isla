@@ -82,10 +82,17 @@ def test_gap_threshold_boundary():
     assert loop._time_anchor_prefix(key, "cli", now=now) == ""
 
 
+def _midday() -> float:
+    """今天本地正午的 epoch（NOTES 挂账修复：真实时钟跨午夜前后跑，
+    now-Δ 与 now 落在不同日期导致期望锚翻转——基准取正午保证同日）。"""
+    return datetime.now().replace(hour=12, minute=0, second=0,
+                                  microsecond=0).timestamp()
+
+
 def test_gap_format_hours_and_minutes():
     loop, _ = _make_loop()
     key = "cli:c"
-    now = time.time()
+    now = _midday()
     loop._last_user_append[key] = now - (5 * 3600 + 19 * 60)
     assert loop._time_anchor_prefix(key, "cli", now=now) == \
         "[距上条消息 5 小时 19 分]\n"
@@ -107,7 +114,7 @@ def test_cross_day_anchor_overrides_gap():
 def test_gap_disabled_keeps_date_anchor_only():
     loop, _ = _make_loop(history_gap_marker_minutes=0)
     key = "cli:c"
-    now = time.time()
+    now = _midday()
     loop._last_user_append[key] = now - 5 * 3600  # 同日大间隔 → 无标记
     assert loop._time_anchor_prefix(key, "cli", now=now) == ""
     now_dt = datetime.fromtimestamp(now)

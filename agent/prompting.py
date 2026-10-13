@@ -140,3 +140,36 @@ def long_term_memory_block(priority: int = 30) -> PromptBlock:
     return PromptBlock(
         "long_term_memory", priority, lambda ctx: ctx.get("long_term_memory") or "",
     )
+
+
+# 最近分享背景块的截断（字符；有界注入——不搬运全库）
+_SHARE_TITLE_MAX = 60
+_SHARE_TEXT_MAX = 100
+
+
+def recent_shares_block(priority: int = 55) -> PromptBlock:
+    """最近已投递主动分享背景位（PLAN-proactive-continuity-expression
+    step3；priority 位于 memory=50 与 behavior_rules=100 之间）。
+
+    ctx['recent_shares'] 由 AgentLoop 预取放入（当前目标最近已投递分
+    享行列表，delivered 才可见）；键缺失或为空时本块渲染为空。用途：
+    用户追问/引用主动分享时，模型能确认发送史并找回事件背景——只提
+    供事实材料，不替模型决定如何回应。"""
+    def render(ctx: dict) -> str:
+        rows = ctx.get("recent_shares") or []
+        lines = []
+        for row in rows[:3]:
+            title = " ".join(str((row or {}).get("title") or "").split())
+            text = " ".join(str((row or {}).get("content") or "").split())
+            seq = (row or {}).get("seq")
+            head = f"- 你发送过（seq={seq}）" if seq else "- 你发送过"
+            if title:
+                head += f"，主题「{title[:_SHARE_TITLE_MAX]}」"
+            if text:
+                head += f"，原文：「{text[:_SHARE_TEXT_MAX]}」"
+            lines.append(head)
+        if not lines:
+            return ""
+        return ("你最近主动分享给对方的记录（供理解追问与指代；"
+                "对话历史里这些是你的原话）：\n" + "\n".join(lines))
+    return PromptBlock("recent_shares", priority, render)

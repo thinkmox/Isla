@@ -72,6 +72,7 @@ from agent.self_expression import (
     PATH_QUALITY_REJECTED,
     PATH_TEMPLATE_FALLBACK,
     build_expression_prompt as build_natural_expression_prompt,
+    build_expression_system,
     check_expression,
     compose_expression,
     log_expression,
@@ -147,6 +148,16 @@ def _iso(now: float) -> str:
     return datetime.fromtimestamp(now).isoformat(timespec="seconds")
 
 
+_WEEKDAYS = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+
+
+def _iso_weekday(now: float) -> str:
+    """表达面 current_time：ISO 时刻 + 星期（LLM 从日期自行推算星期
+    不可靠——样本实测把周二说成周一；材料直接给锚）。"""
+    dt = datetime.fromtimestamp(now)
+    return f"{dt.isoformat(timespec='seconds')} {_WEEKDAYS[dt.weekday()]}"
+
+
 def build_query_prompt(intent: dict) -> str:
     """查询生成 prompt：意图 question/初始判断/停止条件 → 一条查询词
     +理由。查询词由已批准意图生成（intent_id 由插件落账本），定时器
@@ -213,7 +224,12 @@ class ExplorationPlugin(Plugin):
                  self_state_store=None,
                  natural_expression_enabled: bool = False,
                  expression_log_path=None,
-                 delivery_ledger=None) -> None:
+                 delivery_ledger=None,
+                 persona_readend: Optional[Callable[[], str]] = None,
+                 dialogue_readend: Optional[Callable] = None,
+                 recall_readend: Optional[Callable[[list], str]] = None,
+                 settlement_coordinator=None,
+                 ) -> None:
         if share_mode not in ("active", "passive"):
             raise ValueError(
                 f"exploration_share_mode 非法: {share_mode!r}"
@@ -266,6 +282,23 @@ class ExplorationPlugin(Plugin):
         # 治理记账/推送落账/日计数）；模板兼容路径（natural 关）不写
         # 账本、维持旧即时结算语义（零回归）。
         self._delivery_ledger = delivery_ledger
+        # 表达人格与对话材料读端（PLAN-proactive-continuity-expression
+        # step4，装配闭包注入，与 wake 同形）：persona_readend=装配同
+        # 源人格文本（VEDA live 读端；None=纯纪律 system 同旧）；
+        # dialogue_readend(channel, chat_id)=目标会话双方近期对话。
+        # REVIEW P2：recall_readend(memory_ids)=真实记忆文本读端——
+        # used_ids 有关联声明时取可验证文本，取不到文本就不能暗示读到
+        # 记忆（ID 不单独入表达面）。
+        self._persona_readend = persona_readend
+        self._dialogue_readend = dialogue_readend
+        self._recall_readend = recall_readend
+        # 权威结算协调器（PLAN-proactive-authoritative-settlement §二，
+        # keyword-only 尾参）：注入时 initialize 只订阅已验证结果并从
+        # 权威成功记录重建日计数——原始回执的成功事实唯一入口在协调
+        # 器。None（纯离线测试/显式兼容模式）保留旧原始回执订阅面
+        # （生产 main 新模式必须注入，装配错误 fail-loud）。
+        self._settlement_coordinator = settlement_coordinator
+        self._settled_expressions: set = set()
         self._ctx: PluginContext | None = None
         self._task: asyncio.Task | None = None
         self._terminated = False
@@ -276,7 +309,13 @@ class ExplorationPlugin(Plugin):
         self._ctx = ctx
         # P1 投递回执订阅（自然表达开态）；bus 无回执面（旧测试垫片）
         # 时静默跳过——fail-open。
+        # 权威结算模式（协调器注入）：订阅已验证结果；不订阅原始回执。
         if self._natural_expression_enabled:
+            if self._settlement_coordinator is not None:
+                self._settlement_coordinator.subscribe_result(
+                    EXPRESS_SOURCE_KIND, self._on_settlement_result)
+                self._rebuild_share_counts()
+                return
             subscribe = getattr(ctx.bus, "subscribe_receipt", None)
             if callable(subscribe):
                 subscribe(self._on_delivery_receipt)
@@ -876,8 +915,10 @@ class ExplorationPlugin(Plugin):
             # 台）；生成异常回退旧模板（只作回退，仍可发送）。
             natural_failed = False
             try:
+                _share_channel, _share_chat = self._share_target()
                 natural_result = await self._compose_expression(
-                    intent, finalized, decision, state_id=state_id)
+                    intent, finalized, decision, state_id=state_id,
+                    channel=_share_channel, chat_id=_share_chat)
             except Exception as e:
                 logger.warning(
                     "[exploration] 自然表达生成异常（回退旧模板）: %s",
@@ -929,7 +970,24 @@ class ExplorationPlugin(Plugin):
                     expression_id, source=EXPRESS_SOURCE_KIND,
                     state_id=state_ref, intent_id=intent_id, now=now,
                     metadata={"expression_path": expression_path,
-                              "fallback_reason": fallback_reason})
+                              "fallback_reason": fallback_reason,
+                              # 交付模式显式登记（§五旧模式分类）：自然
+                              # 表达开态恒为 final expression 直投——
+                              # share 事件权威路径
+                              "delivery_mode": "final_expression"})
+                # step3：分享上下文随 prepare 落账（seq/目标/投递时间
+                # 延迟到 delivered 回执由 AgentLoop 结算）
+                _t_channel, _t_chat = self._share_target()
+                self.ledger.record_share_context(
+                    expression_id, source=EXPRESS_SOURCE_KIND,
+                    channel=_t_channel, chat_id=_t_chat, content=content,
+                    source_ref=intent_id,
+                    title=str(intent.get("question") or ""),
+                    summary=str(finalized.get("observed") or ""),
+                    stance=str(finalized.get("belief_change")
+                               or finalized.get("initial_belief") or ""),
+                    doubt=str(finalized.get("remaining_uncertainty") or ""),
+                    state_id=state_ref, intent_id=intent_id, now=now)
                 if expression_path == PATH_TEMPLATE_FALLBACK:
                     log_expression(self._expression_log_path, dict(
                         content=content, state_id=state_ref,
@@ -957,6 +1015,12 @@ class ExplorationPlugin(Plugin):
                         "used_memory_ids") or [],
                     "expression_path": expression_path,
                     "expression_id": expression_id,
+                    # 来源字段（身份收口设计三）：经
+                    # AgentLoop._process_final_expression 与表达事件原
+                    # 子写入 share_sources（与事件同寿命）
+                    "share_source_ref": intent_id,
+                    "share_title": str(intent.get("question") or ""),
+                    "share_summary": str(finalized.get("observed") or ""),
                     "fallback_reason": fallback_reason,
                     # P1：新模式（natural 开态）走 final expression
                     # 直投；兼容模式（natural 关）不带此键——旧
@@ -1021,13 +1085,86 @@ class ExplorationPlugin(Plugin):
 
     # ── PLAN-subjectivity-state：自然表达与表达标记 ───────────────
 
+    def _persona_text(self) -> str:
+        """装配同源人格文本（step4，与 wake 同形）：读端缺省/异常 →
+        空串（纯纪律 system 降级，行为同旧）。"""
+
+        if self._persona_readend is None:
+            return ""
+        try:
+            return str(self._persona_readend() or "").strip()
+        except Exception as e:
+            logger.warning("[exploration] 表达人格读端失败（纯纪律降级）:"
+                           " %s", e)
+            return ""
+
+    def _dialogue_context(self, channel: str, chat_id: str) -> str:
+        """双方近期对话（step4 连续性材料）：读端缺省/异常 = 空串
+        （材料缺失不挡表达）。"""
+
+        if self._dialogue_readend is None:
+            return ""
+        try:
+            turns = self._dialogue_readend(
+                str(channel), str(chat_id)) or []
+            texts = []
+            for t in list(turns)[-6:]:
+                t = t or {}
+                who = "你" if str(t.get("role")) == "assistant" else "对方"
+                line = " ".join(str(t.get("text") or "").split())[:120]
+                if line:
+                    texts.append(f"{who}：{line}")
+            return "；".join(texts)
+        except Exception as e:
+            logger.warning("[exploration] 对话读端失败（空段降级）: %s", e)
+            return ""
+
+    def _recent_shares_material(self, channel: str, chat_id: str) -> str:
+        """最近已投递分享（step3 话题连续性材料）：账本缺省/读失败 =
+        空串。"""
+
+        if self._delivery_ledger is None:
+            return ""
+        try:
+            rows = self._delivery_ledger.recent_delivered_shares(
+                str(channel), str(chat_id), limit=2)
+        except Exception as e:
+            logger.warning("[exploration] 最近分享读端失败（空段降级）: %s",
+                           e)
+            return ""
+        items = []
+        for r in rows:
+            title = " ".join(str(r.get("title") or "").split())[:60]
+            text = " ".join(str(r.get("content") or "").split())[:80]
+            if title or text:
+                items.append(f"「{title}」你说过：「{text}」")
+        return "；".join(items)
+
+    def _recall_text_for(self, memory_ids: list) -> str:
+        """真实记忆文本读端（REVIEW P2）：按记忆 ID 取可验证文本；读
+        端缺省/异常/取不到 → 空串——表达面收到「没有真实想起任何相关
+        记忆」的硬纪律，绝不凭 ID 暗示共同经历。"""
+
+        if self._recall_readend is None:
+            return ""
+        try:
+            return str(self._recall_readend(
+                [str(m) for m in (memory_ids or [])]) or "").strip()
+        except Exception as e:
+            logger.warning("[exploration] 记忆文本读端失败（按无记忆处理）:"
+                           " %s", e)
+            return ""
+
     async def _compose_expression(self, intent: dict, finalized: dict,
                                   decision: dict, *,
-                                  state_id: str = "") -> dict | None:
-        """自然表达生成（默认路径）：自我状态材料（state 行在库时取
-        content/stance/unresolved_question，否则复盘字段代位）+ 至多
-        两条关键事实 + 动机/关联纪律 → 一条自然消息 → 机械质量检查
-        （失败返回 None——不发送不重写）。表达尝试留痕 jsonl。"""
+                                  state_id: str = "", channel: str = "",
+                                  chat_id: str = "") -> dict | None:
+        """自然表达生成（默认路径，step4 重构）：核心念头（自我状态
+        或复盘立场）+ 最少事件背景（探索问题/看到的证据——只有薄素材
+        时如实声明）+ 可选素材 + 双方近期对话 + 最近已投递分享 → 一条
+        口语消息（人格=装配同源 VEDA 读端 + 输出纪律，不再要求第一人
+        称/句数/转折骨架）→ 机械质量检查（失败返回 None——不发送不重
+        写）。表达尝试留痕 jsonl。"""
 
         state = None
         if state_id and self._self_state_store is not None:
@@ -1046,18 +1183,28 @@ class ExplorationPlugin(Plugin):
                 and not used_ids:
             # 机械校验已在决策面强制后台；双保险
             return None
+        # 真实记忆文本（REVIEW P2）：只有关联声明非 none 且取到可验证
+        # 文本才注入 recall 位——ID 单独存在不构成「读到了记忆」。
+        recall_for_prompt = ""
+        if relation != "none" and used_ids:
+            recall_for_prompt = self._recall_text_for(used_ids)
         prompt = build_natural_expression_prompt(
             content=content, stance=str(stance or ""),
             unresolved_question=str(unresolved or ""),
-            facts=[finalized.get("observed") or "",
-                   finalized.get("trust_assessment") or ""],
+            title=str(intent.get("question") or ""),
+            summary=str(finalized.get("observed") or ""),
+            facts=[finalized.get("trust_assessment") or ""],
             motivation=decision.get("motivation") or "self_reaction",
-            relation_strength=relation)
+            relation_strength=relation,
+            recall=recall_for_prompt,
+            user_context=self._dialogue_context(channel, chat_id),
+            recent_shares=self._recent_shares_material(channel, chat_id),
+            current_time=_iso_weekday(float(self._clock())))
         response = await self._ctx.provider.chat(
             messages=[{"role": "user", "content": prompt}],
             tools=[], model=self._ctx.model,
             max_tokens=self._ctx.max_tokens,
-            system=NATURAL_EXPRESSION_SYSTEM)
+            system=build_expression_system(self._persona_text()))
         draft = parse_expression_text(response.content or "")
         verdict = check_expression(
             draft, used_memory_ids=used_ids, relation_strength=relation)
@@ -1101,12 +1248,13 @@ class ExplorationPlugin(Plugin):
 
     async def _on_delivery_receipt(self, expression_id: str,
                                    status: str) -> None:
-        """统一投递回执结算（P1，自然表达开态）：**只有 delivered 才
-        结算**——mark_expressed + governance.mark_pushed +
-        affect.record_push + 探索日计数；generated 只推进账本生命周
-        期；generation/delivery 失败不结算也不计数。账本幂等（同一
-        expression_id 只结算一次）；本插件只结算 source=exploration
-        的行。全程 fail-open。"""
+        """统一投递回执结算（P1，自然表达开态，**显式兼容模式**——仅
+        离线测试/未注入协调器的旧构造；生产新模式由协调器产生已验证
+        结果，本方法不再订阅原始回执）：**只有 delivered 才结算**——
+        mark_expressed + governance.mark_pushed + affect.record_push +
+        探索日计数；generated 只推进账本生命周期；generation/delivery
+        失败不结算也不计数。账本幂等（同一 expression_id 只结算一次）；
+        本插件只结算 source=exploration 的行。全程 fail-open。"""
 
         if not self._natural_expression_enabled:
             return
@@ -1144,6 +1292,76 @@ class ExplorationPlugin(Plugin):
         except Exception as e:
             logger.warning(
                 "[exploration] 投递回执处理失败（fail-open）: %s", e)
+
+    # ── 已验证结算结果消费面（权威结算收口 §二/§四） ─────────────
+
+    def _on_settlement_result(self, result) -> None:
+        """权威结算结果处理器（协调器分发；本插件只处理 source=
+        exploration 的结果）：delivered 结果驱动 mark_expressed + 治理
+        记账 + 推送落账 + 日计数——每个存储动作各自按表达身份幂等（治
+        理/推送/日计数表达键去重，mark_expressed 状态机幂等），重复分
+        发/恢复重试零重复增量；时间锚=真实 delivered_at。失败结果零成
+        功副作用（失败镜像由协调器同步）。异常上抛给协调器（消费者失
+        败记录 + 完成进度不标记 → recover_unfinished 重试补完）。"""
+
+        if not self._natural_expression_enabled:
+            return
+        if getattr(result, "source_kind", "") != EXPRESS_SOURCE_KIND:
+            return  # 只处理本插件责任范围（§四：先校验 source 与类型）
+        if result.status != STATUS_DELIVERED:
+            return
+        expr = str(result.expression_id)
+        delivered_epoch = result.delivered_epoch
+        if delivered_epoch is None:
+            raise ValueError("权威成功结果缺少可信 delivered_at")
+        if result.state_id:
+            if self._self_state_store is None:
+                raise RuntimeError("权威状态应用未装配 self-state 存储")
+            self._self_state_store.apply_expression(
+                result.state_id, expression_id=expr,
+                delivered_epoch=delivered_epoch)
+        self._governance.mark_pushed(delivered_epoch, expression_id=expr)
+        if self._affect_store is not None:
+            # 故障不内吞：上抛协调器形成消费者失败记录（完成进度不标
+            # 记 → 恢复重试；record_push 表达键幂等，重试零重复增量）
+            self._affect_store.record_push(source="exploration",
+                                           now=delivered_epoch,
+                                           expression_id=expr)
+        # 日计数：表达身份唯一键累计（权威重建已计入的表达不重复计）
+        if expr not in self._settled_expressions:
+            self._settled_expressions.add(expr)
+            today = datetime.fromtimestamp(delivered_epoch).strftime(
+                "%Y-%m-%d")
+            self._share_counts[today] = self._share_counts.get(today, 0) + 1
+        logger.info("[exploration] 权威结算结果 delivered，表达已结算"
+                    "（expression=%s delivered_at=%s）",
+                    expr, result.delivered_at)
+
+    def _rebuild_share_counts(self) -> None:
+        """探索日计数从权威成功记录重建（§四「从已接受成功记录统计」
+        ——重启不丢当日成功账；读端故障降级为空）。"""
+
+        if self._settlement_coordinator is None:
+            return
+        try:
+            rows = self._settlement_coordinator.success_settlements(
+                EXPRESS_SOURCE_KIND)
+        except Exception as e:
+            logger.warning("[exploration] 日计数权威重建读端失败（按空"
+                           "重建）: %s", e)
+            return
+        for row in rows:
+            expr = str(row.get("expression_id") or "")
+            if not expr or expr in self._settled_expressions:
+                continue
+            delivered_at = row.get("delivered_at") or ""
+            try:
+                day = datetime.fromisoformat(delivered_at).strftime(
+                    "%Y-%m-%d")
+            except (TypeError, ValueError):
+                continue
+            self._share_counts[day] = self._share_counts.get(day, 0) + 1
+            self._settled_expressions.add(expr)
 
     def _same_focus_count(self, intent: dict) -> int:
         """同关注独立探索数（四条件①）：同归一化问题的意图总数

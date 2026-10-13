@@ -18,6 +18,7 @@ from agent.config import Config
 from agent.consolidation import ProfileStore
 from agent.eventmail import EventMailStore
 from agent.loop import AgentLoop
+from agent import loop as agent_loop_mod
 from agent.mcp.config import mcp_config_from_dict
 from agent.memory.config import memory_config_from_dict
 from agent.memory.embedder import (
@@ -40,6 +41,7 @@ from agent.prompting import (
     behavior_rules_block,
     long_term_memory_block,
     memory_block,
+    recent_shares_block,
     session_context_block,
 )
 from agent.provider import LLMProvider
@@ -143,6 +145,10 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
         prompts.add(meme_prompt_block(meme_catalog))         # priority 60：表情协议
     prompts.add(behavior_rules_block(config.system_prompt))  # priority 100：行为规范
     prompts.add(session_context_block())                     # priority 200：渠道与时间
+    # 最近已投递分享背景（PLAN-proactive-continuity-expression step3）：
+    # priority 55 插于 memory=50 与 behavior_rules=100 之间；ctx[
+    # 'recent_shares'] 由 AgentLoop 按当前目标预取（账本缺席=块渲染空）。
+    prompts.add(recent_shares_block())                       # priority 55：分享背景
 
     # 图记忆读写闭环：配置了 embedding_api_key 才装配——留空 = 停用
     # 记忆（对话/人格/档案/压缩不受影响），否则每轮召回都会报错拖垮回合
@@ -311,6 +317,7 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
         v2_pace_readend = None
         v2_self_state_store = None
         v2_delivery_ledger = None
+        settlement_coordinator = None
 
         # night29 装配（NOTES/proactive-assumptions 记载的共享作用域
         # 形态——PLAN-subjectivity-state 恢复并扩展）：AffectStore+
@@ -325,6 +332,13 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
         if v2_expression_enabled or affect_on or self_state_on \
                 or natural_on:
             from agent.affect import AffectStore, AdaptivePace
+            # ConcernStack 读端装配（PLAN-proactive-continuity-expression
+            # step1 修复）：v2_concern_readend 闭包引用 ConcernStack，此前
+            # 只导入 AffectStore/AdaptivePace——读端每次调用 NameError 被
+            # _concern_gate 的 fail-open 吞成「无候选」，五条线上分享
+            # concern_hit 全 false 的直接根因之一。与 affect 同作用域导入
+            # （函数局部名，闭包可见）。
+            from agent.concern import ConcernStack
 
             v2_affect_store = AffectStore(WORKSPACE / "data" / "affect.db")
 
@@ -375,6 +389,159 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
 
             v2_delivery_ledger = ExpressionDeliveryLedger(
                 WORKSPACE / "data" / "expression_delivery.db")
+            # step2/3：AgentLoop 注入投递账本（final expression 的分享
+            # 记录 seq/投递时间结算 + 最近分享背景读端；回执订阅已在
+            # loop 构造时完成，账本后到不影响）。与 loop.session_store
+            # 同款装配点后设先例。
+            loop._expression_ledger = v2_delivery_ledger
+            # 权威结算协调器（PLAN-proactive-authoritative-settlement
+            # §一/§二）：绑定事件库 + 表达账本 + bus——新 share 路径唯
+            # 一的原始回执终态消费者。装配后 loop 历史注入与 wake/
+            # exploration 副作用全部改为消费已验证结果；**没有协调器的
+            # 生产新模式是装配错误**（不能静默退回插件原始成功结算）。
+            from agent.expression_settlement import (
+                ExpressionSettlementCoordinator,
+            )
+
+            settlement_coordinator = ExpressionSettlementCoordinator(
+                store, v2_delivery_ledger, bus)
+            loop.set_settlement_coordinator(settlement_coordinator)
+            if loop._settlement_coordinator is None:
+                raise RuntimeError(
+                    "新模式（expression_v2/natural_expression）启动缺少"
+                    "权威结算协调器装配——拒绝启动（不静默退回插件原始"
+                    "成功结算）")
+            # 恢复由 AgentLoop 在所有插件 initialize/订阅完成后执行。
+            # 此处尚未注册 wake/exploration，不能提前消费恢复进度。
+        # recall_share 只读检索工具（step3：用户引用较早分享时按原
+        # 文/ID 查回；只有 delivered 行可见）。REVIEW P1：运行时提
+        # 供可信当前目标（模型不得经参数自选范围；无目标 fail-
+        # closed 拒绝查询）。PLAN step3 修订：范围来源是 ContextVar
+        # 回合上下文（并发 handle_message 各自隔离），实例属性仅作
+        # 兼容回退。账本缺席 = 不注册，模型工具面零暴露。
+            from agent.tools.share_recall import ShareRecallTool
+
+            def _share_scope_provider():
+                got = agent_loop_mod.current_turn_scope()
+                if got:
+                    return str(got[0] or ""), str(got[1] or "")
+                channel = getattr(loop, "current_channel", "") or ""
+                chat_id = getattr(loop, "current_chat_id", "") or ""
+                if channel and chat_id:
+                    return channel, chat_id
+                return None
+
+            tools.register(ShareRecallTool(
+                v2_delivery_ledger, target_provider=_share_scope_provider,
+                session_store=store))
+
+        # 表达连续性读端（REVIEW P2 修订；PLAN step3 目标隔离收口）：
+        # 对话读端=目标会话双方近期可见消息——过滤全部在 SQL 内完成
+        # （filter-first-then-limit：某目标的最近 limit 条是它自己的，
+        # 不是全渠道窗口过滤后的零头）：
+        # - assistant 行只取 delivered（失败/在途分享不冒充已说过）且
+        #   chat_id 精确匹配（归属在事件行上——正文缓存淘汰不影响隔
+        #   离；旧行 chat_id 为 NULL 只在目标为空串时可见）；
+        # - user 行排除 event_kind='programmatic_task'（内部任务书不
+        #   是对方的真实话）；旧数据（event_kind 为 NULL）迁移前按标
+        #   识子串针对性识别（长期不再依赖正文判断来源——新行一律带
+        #   event_kind）；
+        # - 每行带绝对时间戳（表达面获得可靠时间参照，压缩模型自行赋
+        #   时空间）。人格读端=VEDA live 文件现读（与 prompt 组装 veda
+        #   块同源，不复制副本；只读零写入红线）。
+        _TASK_BOOK_MARKERS = ("【主动分享任务】", "【定时播报任务")
+
+        def _stamp(created_at) -> str:
+            try:
+                dt = datetime.fromisoformat(str(created_at or ""))
+                return dt.strftime("%m-%d %H:%M")
+            except (TypeError, ValueError):
+                return ""
+
+        def _dialogue_readend(channel: str, chat_id: str, limit: int = 8):
+            target = str(chat_id or "")
+            marker_clause = " OR ".join(
+                "content LIKE ?" for _ in _TASK_BOOK_MARKERS)
+            marker_params = [f"%{m}%" for m in _TASK_BOOK_MARKERS]
+            cap = max(int(limit), 8)
+            try:
+                # 两侧各自过滤后取最近 cap 条（先过滤再限量），再按事
+                # 件 id 全局时序归并（id 单调，等毫秒创建也稳定有序）
+                sql = (
+                    "SELECT role, content, created_at FROM ("
+                    "  SELECT id, role, content, created_at FROM ("
+                    "    SELECT id, role, content, created_at FROM events"
+                    "    WHERE channel = ? AND role = 'user'"
+                    "      AND (event_kind IS NULL OR event_kind !="
+                    "           'programmatic_task')"
+                    "      AND NOT (event_kind IS NULL AND"
+                    f"           ({marker_clause}))"
+                    "      AND (CASE WHEN chat_id IS NULL THEN ''"
+                    "           ELSE chat_id END) = ?"
+                    "    ORDER BY id DESC LIMIT ?)"
+                    "  UNION ALL"
+                    "  SELECT id, role, content, created_at FROM ("
+                    "    SELECT id, role, content, created_at FROM events"
+                    "    WHERE channel = ? AND role = 'assistant'"
+                    "      AND delivery_status = 'delivered'"
+                    "      AND (CASE WHEN chat_id IS NULL THEN ''"
+                    "           ELSE chat_id END) = ?"
+                    "    ORDER BY id DESC LIMIT ?)"
+                    ") ORDER BY id"
+                )
+                params = ([str(channel or "")] + marker_params
+                          + [target, cap, str(channel or ""), target, cap])
+                rows = store._conn.execute(sql, params).fetchall()
+                out = []
+                for role, text, created_at in rows:
+                    if not text:
+                        continue
+                    stamp = _stamp(created_at)
+                    out.append({
+                        "role": str(role or ""),
+                        "text": f"[{stamp}] {text}" if stamp else str(text),
+                    })
+                return out[-int(limit):]
+            except Exception as e:
+                logger.warning(f"对话读端读取失败（空段降级）: {e}")
+                return []
+
+        _persona_readend = lambda: read_veda(WORKSPACE)  # noqa: E731
+
+        # exploration 真实记忆文本读端（REVIEW P2）：按 node id 取已
+        # 提交回合的双侧原文——记忆 ID 不能单独冒充「读到了记忆」；引
+        # 擎/表不可得时返回空串（表达面收到的是「没有真实想起任何相关
+        # 记忆」的硬纪律，而非凭 ID 暗示共同经历）。只读 SELECT。
+        def _exploration_recall_readend(memory_ids) -> str:
+            if memory is None:
+                return ""
+            ids = []
+            for m in (memory_ids or []):
+                try:
+                    ids.append(int(str(m).strip()))
+                except (TypeError, ValueError):
+                    continue
+            ids = ids[:5]
+            if not ids:
+                return ""
+            try:
+                placeholders = ",".join("?" * len(ids))
+                rows = memory.store._conn.execute(
+                    f"SELECT node_id, user_text, assistant_text"
+                    f" FROM turn_nodes WHERE node_id IN ({placeholders})",
+                    ids).fetchall()
+            except Exception as e:
+                logger.warning(f"探索记忆文本读端失败（按无记忆处理）: {e}")
+                return ""
+            parts = []
+            for node_id, user_text, assistant_text in rows:
+                user_text = " ".join(str(user_text or "").split())[:100]
+                assistant_text = " ".join(
+                    str(assistant_text or "").split())[:100]
+                if user_text or assistant_text:
+                    parts.append(f"(ID {node_id}) 对方说：{user_text}；"
+                                 f"你说过：{assistant_text}")
+            return "；".join(parts)
 
         if config.wake_enabled:
             keywords_provider = None
@@ -503,8 +670,11 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
                 expression_log_path=WORKSPACE / "data"
                 / "self_expression.jsonl",
                 delivery_ledger=v2_delivery_ledger,
+                persona_readend=_persona_readend,
+                dialogue_readend=_dialogue_readend,
                 self_state_stale_hours=config.self_state_stale_hours,
                 self_state_drop_hours=config.self_state_drop_hours,
+                settlement_coordinator=settlement_coordinator,
             ))
 
         # 探索闭环（night28-exploration-plugin）：exploration_enabled
@@ -560,6 +730,10 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
                 expression_log_path=WORKSPACE / "data"
                 / "self_expression.jsonl",
                 delivery_ledger=v2_delivery_ledger,
+                persona_readend=_persona_readend,
+                dialogue_readend=_dialogue_readend,
+                recall_readend=_exploration_recall_readend,
+                settlement_coordinator=settlement_coordinator,
             ))
 
     # 技能目录（night23-skills-loader）：skills.enabled 显式开启才装配
