@@ -118,6 +118,11 @@ class Config:
     # 不限制（语义照旧）；条目为精确域名，或以点开头（如 .example.com）
     # 时命中其子域。非白名单域名直接错误串不触网
     web_fetch_allow_domains: list = field(default_factory=list)
+    # DeepSeek Search API（night34-web-search）：联网搜索工具开关，默认
+    # 关（enable_shell_tool 先例：显式开启才装配）。web_search_api_key
+    # 留空 = 复用主 api_key（Search 与 chat 同账号同 key 语义）
+    web_search_enabled: bool = False
+    web_search_api_key: str = ""
     # 真 delta 渲染（opt9-web-delta）：唯一默认开的开关——delta 帧只在
     # provider 流式时产生，非流式路径天然无 delta 帧（零回归）
     web_stream_delta: bool = True
@@ -374,6 +379,8 @@ class Config:
             web_host=data.get("web_host", "127.0.0.1"),
             web_port=data.get("web_port", 8000),
             web_fetch_allow_domains=list(data.get("web_fetch_allow_domains", [])),
+            web_search_enabled=data.get("web_search_enabled", False),
+            web_search_api_key=_resolve(data.get("web_search_api_key", "")),
             web_stream_delta=data.get("web_stream_delta", True),
             delivery_sharded=data.get("delivery_sharded", False),
             delivery_delta_bytes=data.get("delivery_delta_bytes", 4096),
@@ -463,6 +470,7 @@ def _resolve(value: str) -> str:
 
 _BOOL_KEYS = (
     "enable_shell_tool", "enable_push_tool", "web_stream_delta",
+    "web_search_enabled",
     "delivery_sharded", "telegram_live_edit", "telegram_markdown",
     "telegram_delivery", "qq_images", "qq_delivery",
     "qqbot_stream_preview", "qqbot_delivery", "qqbot_plain_text",
@@ -503,7 +511,8 @@ _LIST_KEYS = (
 )
 _STR_KEYS = (
     "system_prompt", "base_url", "embedding_model", "embedding_base_url",
-    "embedding_api_key", "db_path", "web_host", "telegram_bot_token",
+    "embedding_api_key", "web_search_api_key", "db_path", "web_host",
+    "telegram_bot_token",
     "telegram_bot_username", "fallback_model", "fallback_base_url",
     "qq_ws_url", "qq_access_token", "qq_bot_uin", "alarm_channel",
     "alarm_chat_id", "plugins_dir", "schedule_db_path",

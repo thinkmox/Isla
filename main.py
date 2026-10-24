@@ -54,6 +54,7 @@ from agent.tools.message_push import PushTool
 from agent.tools.registry import ToolRegistry
 from agent.tools.shell import ShellTool
 from agent.tools.web_fetch import WebFetchTool
+from agent.tools.web_search import WebSearchTool
 from channels.cli import CLIChannel
 
 logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
@@ -107,6 +108,9 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
         ))
     # web_fetch 域名白名单（night11 r11-webfetch-hardening）：空=不限制
     tools.register(WebFetchTool(allow_domains=config.web_fetch_allow_domains))
+    if config.web_search_enabled:
+        tools.register(WebSearchTool(
+            api_key=config.web_search_api_key or config.api_key))
     # 主动推送（opt9-push-tool）：默认关——显式开启后模型可经
     # function calling 推送指定渠道/会话
     if config.enable_push_tool:
@@ -776,6 +780,11 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
             tool_factories={
                 "web_fetch": lambda task_dir: WebFetchTool(
                     allow_domains=config.web_fetch_allow_domains),
+                **(
+                    {"web_search": lambda task_dir: WebSearchTool(
+                        api_key=config.web_search_api_key or config.api_key)}
+                    if config.web_search_enabled else {}
+                ),
                 "shell": lambda task_dir: ShellTool(
                     safety_enabled=config.shell_safety_enabled,
                     restore_enabled=config.shell_restore_enabled,
