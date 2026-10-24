@@ -74,7 +74,7 @@ def test_no_baseline_no_marker():
 def test_gap_threshold_boundary():
     loop, _ = _make_loop(history_gap_marker_minutes=30)
     key = "cli:c"
-    now = time.time()
+    now = _midday()  # 正午基准：now-Δ 与 now 恒同日（跨午夜跑不翻转锚）
     loop._last_user_append[key] = now - 30 * 60  # 恰好等于阈值 → ≥ 触发
     assert loop._time_anchor_prefix(key, "cli", now=now) == \
         "[距上条消息 30 分]\n"
@@ -87,6 +87,18 @@ def _midday() -> float:
     now-Δ 与 now 落在不同日期导致期望锚翻转——基准取正午保证同日）。"""
     return datetime.now().replace(hour=12, minute=0, second=0,
                                   microsecond=0).timestamp()
+
+
+def _freeze_noon(monkeypatch) -> float:
+    """全循环路径的时钟冻结：agent.loop 的 time.time 冻到当日正午。
+
+    handle_message 路径无法注入 now（loop 内部 time.time() 取时），
+    冻钟后 now 与基准 noon-Δ 恒同日——跨午夜跑套件不再把间隔标记
+    翻转成日期锚（2026-10-25 00:0x 实测 4 例红）。monkeypatch 结束
+    自动还原，不影响其他用例。"""
+    noon = _midday()
+    monkeypatch.setattr("agent.loop.time.time", lambda: noon)
+    return noon
 
 
 def test_gap_format_hours_and_minutes():
@@ -137,12 +149,13 @@ def test_first_message_ever_has_no_marker():
     assert _last_user_texts(store)[-1] == "你好"
 
 
-def test_gap_marker_enters_history_and_store():
+def test_gap_marker_enters_history_and_store(monkeypatch):
+    noon = _freeze_noon(monkeypatch)
     store = SessionStore(":memory:")
     loop, provider = _make_loop(store)
     _send(loop, _user_msg("第一条"))
     # 人为把基准拨回 2 小时前（真实场景：距上条消息 2 小时）
-    loop._last_user_append["cli:c"] = time.time() - 2 * 3600
+    loop._last_user_append["cli:c"] = noon - 2 * 3600
     _send(loop, _user_msg("在吗"))
     user_contents = [m["content"] for m in provider.calls[-1]
                      if m["role"] == "user"]
@@ -164,35 +177,37 @@ def test_cross_day_anchor_in_real_flow():
     assert user_contents[-1] == f"[今天 {today}]\n早上好"
 
 
-def test_programmatic_injection_gets_anchor():
+def test_programmatic_injection_gets_anchor(monkeypatch):
     """wake 补分享连发（5 分钟间隔 <30min）不触发，跨夜恢复触发。"""
+    noon = _freeze_noon(monkeypatch)
     store = SessionStore(":memory:")
     loop, provider = _make_loop(store)
     _send(loop, _user_msg("夜 02:31 分享一", metadata={"programmatic": True}))
     # 5 分钟后的连发：间隔 <30min → 无标记
-    loop._last_user_append["cli:c"] = time.time() - 5 * 60
+    loop._last_user_append["cli:c"] = noon - 5 * 60
     _send(loop, _user_msg("夜 02:36 分享二", metadata={"programmatic": True}))
     user_contents = [m["content"] for m in provider.calls[-1]
                      if m["role"] == "user"]
     assert user_contents[-1] == "夜 02:36 分享二"
     # 跨夜恢复：基准拨回昨晚 → 日期锚
-    loop._last_user_append["cli:c"] = (
-        datetime.now() - timedelta(days=1)).timestamp()
+    loop._last_user_append["cli:c"] = noon - 24 * 3600
     _send(loop, _user_msg("早 08:01 分享", metadata={"programmatic": True}))
     user_contents = [m["content"] for m in provider.calls[-1]
                      if m["role"] == "user"]
     assert user_contents[-1].startswith(f"[今天 {datetime.now():%Y-%m-%d}]\n")
 
 
-def test_restart_baseline_recovered_from_store(tmp_path):
+def test_restart_baseline_recovered_from_store(tmp_path, monkeypatch):
     """重启回放基准恢复：内存无基准时从 events created_at 恢复。"""
+    noon = _freeze_noon(monkeypatch)
+
     async def flow():
         store = SessionStore(tmp_path / "isla.db")
         loop1, _ = _make_loop(store)
         await loop1.handle_message(_user_msg("两小时前的话"))
         loop1.bus.stop()
         # 把该事件 created_at 改成 2 小时前（模拟两小时前落库）
-        old_iso = (datetime.now() - timedelta(hours=2)).isoformat(
+        old_iso = datetime.fromtimestamp(noon - 2 * 3600).isoformat(
             timespec="milliseconds")
         store._conn.execute(
             "UPDATE events SET created_at = ? WHERE role = 'user'",
@@ -267,9 +282,10 @@ def test_disabled_flag_byte_identical():
     assert _last_user_texts(store)[-1] == "第二条"
 
 
-def test_multimodal_list_content_keeps_marker_in_text_part(tmp_path):
+def test_multimodal_list_content_keeps_marker_in_text_part(tmp_path, monkeypatch):
     """多模态 content=list 不破坏：标记落在 text part，结构照旧。"""
     import mimetypes
+    noon = _freeze_noon(monkeypatch)
     image = tmp_path / "pic.png"
     image.write_bytes(b"\x89PNG fake")
     mime, _ = mimetypes.guess_type(str(image))
@@ -277,7 +293,7 @@ def test_multimodal_list_content_keeps_marker_in_text_part(tmp_path):
     store = SessionStore(":memory:")
     loop, provider = _make_loop(store, vision_enabled=True)
     _send(loop, _user_msg("第一条"))
-    loop._last_user_append["cli:c"] = time.time() - 2 * 3600
+    loop._last_user_append["cli:c"] = noon - 2 * 3600
     _send(loop, _user_msg("看这张图", media=[str(image)]))
     content = [m["content"] for m in provider.calls[-1]
                if m["role"] == "user"][-1]
