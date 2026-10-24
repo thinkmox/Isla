@@ -29,6 +29,8 @@ class FakeApi:
         self.deletes: list[tuple] = []
         self.fail_stream_times = 0       # 前 N 次 stream 调用抛 500
         self.fail_final_only = False     # 仅 is_final=True 时抛 400
+        self.fail_final_times = 0        # 前 N 次 is_final=True 调用抛 500
+        self.fail_delete = False         # delete_message 抛 400
 
     async def send_c2c_message(self, openid, content, msg_seq, msg_id=None):
         self.sent.append({"openid": openid, "content": content,
@@ -51,10 +53,15 @@ class FakeApi:
             raise QQBotApiError(status_code=500, description="server busy")
         if self.fail_final_only and is_final:
             raise QQBotApiError(status_code=400, description="bad request")
+        if self.fail_final_times > 0 and is_final:
+            self.fail_final_times -= 1
+            raise QQBotApiError(status_code=500, description="transient")
         return {"id": f"S{len(self.streams)}"}
 
     async def delete_message(self, openid, message_id):
         self.deletes.append((openid, message_id))
+        if self.fail_delete:
+            raise QQBotApiError(status_code=400, description="bad request")
         return {}
 
 
@@ -199,14 +206,131 @@ def test_preview_non_retryable_failure_disables_immediately(monkeypatch):
 
 
 def test_preview_final_failure_deletes_preview_and_falls_back():
-    """终帧失败：撤回已发预览（delete）+ 回退普通发送一次。"""
+    """终帧两连败（首发+重试）：撤回已发预览（delete）+ 回退普通发送。"""
     chunks = ["A" * 130, "B" * 5]
     reply = "".join(chunks)
     api = FakeApi()
     api.fail_final_only = True
     _run_turn(FakeStreamingProvider(chunks), api, stream_preview=True)
-    # 首帧成功、终帧失败 → 撤回 S1 + 普通发送全文
+    # 首帧成功、终帧失败+重试失败 → 撤回 S1 + 普通发送全文
+    assert len(api.streams) == 3
+    assert api.streams[0]["is_final"] is False
+    assert api.streams[1]["is_final"] is True   # 终帧首发失败
+    assert api.streams[2]["is_final"] is True   # 终帧重试仍失败
+    assert api.deletes == [("OPENID1", "S1")]
+    assert len(api.sent) == 1
+    assert api.sent[0]["content"] == reply
+
+
+# ── night35-stream-final-race：index 竞态与终帧重试 ──────────────
+
+class SlowPreviewApi(FakeApi):
+    """非 final 帧人为延迟，复现在途预览帧与终帧的并发窗口。"""
+
+    def __init__(self, delay: float = 0.2) -> None:
+        super().__init__()
+        self.delay = delay
+
+    async def send_stream_message(self, openid, content, msg_seq, msg_id,
+                                  index, is_final, stream_msg_id=None):
+        if not is_final:
+            await asyncio.sleep(self.delay)
+        return await super().send_stream_message(
+            openid, content, msg_seq, msg_id, index, is_final,
+            stream_msg_id=stream_msg_id,
+        )
+
+
+def _delta(text: str):
+    return SimpleNamespace(channel="qqbot", kind="content", text=text)
+
+
+def test_final_frame_waits_for_inflight_preview_index_monotonic():
+    """回归（night35）：在途预览帧未返回时终帧不得并发取同一 index。
+
+    2026-10-24 实测：预览帧 POST 真机 RTT 2-3s 在途，生成结束终帧并发
+    发出——同 index → 404「请求参数index需要递增」→ 回退普通发送（用户
+    看到半截预览卡住+第二条完整消息）。帧级互斥后终帧等待在途帧：
+    index 严格递增、零回退、零撤回。"""
+
+    async def flow():
+        api = SlowPreviewApi()
+        bus = MessageBus()
+        channel = QQBotChannel(bus=bus, api=api, stream_preview=True)
+        channel._reply_chat_id = "c2c:U1"
+        channel._last_c2c_msg_id["U1"] = "MSG1"
+        full = "A" * 130 + "B" * 10
+        t1 = asyncio.create_task(channel._on_delta(_delta("A" * 130)))
+        await asyncio.sleep(0.05)  # 预览帧进入在途 POST
+        t2 = asyncio.create_task(channel._send_now(OutboundMessage(
+            channel="qqbot", text=full)))
+        await asyncio.gather(t1, t2)
+        return api
+
+    api = asyncio.run(flow())
     assert len(api.streams) == 2
+    preview, final = api.streams
+    assert preview["is_final"] is False and preview["index"] == 0
+    assert final["is_final"] is True and final["index"] == 1
+    assert final["stream_msg_id"] == "S1"
+    assert api.sent == [] and api.deletes == []  # 未回退未撤回
+
+
+def test_final_failure_retry_once_succeeds_in_place(monkeypatch):
+    """终帧首发失败（瞬态 500）重试一次成功：同一条流式消息原位收尾
+    ——无撤回、无第二条完整消息；重试复用未推进的 index。"""
+    monkeypatch.setattr(qqbot_module, "_FINAL_RETRY_BACKOFF_S", 0.0)
+    chunks = ["A" * 130, "B" * 5]
+    reply = "".join(chunks)
+    api = FakeApi()
+    api.fail_final_times = 1
+    _run_turn(FakeStreamingProvider(chunks), api, stream_preview=True)
+    assert len(api.streams) == 3
+    first, failed, retry = api.streams
+    assert failed["is_final"] is True and failed["index"] == 1
+    assert retry["is_final"] is True and retry["index"] == 1  # 未推进复用
+    assert retry["content"] == reply
+    assert retry["stream_msg_id"] == "S1"
+    assert api.deletes == [] and api.sent == []
+
+
+def test_delete_failure_still_falls_back_to_plain():
+    """撤回失败（平台拒绝未终帧流式消息实测 400）：告警不阻塞，完整
+    消息照常送达。"""
+    chunks = ["A" * 130, "B" * 5]
+    reply = "".join(chunks)
+    api = FakeApi()
+    api.fail_final_only = True
+    api.fail_delete = True
+    _run_turn(FakeStreamingProvider(chunks), api, stream_preview=True)
+    assert api.deletes == [("OPENID1", "S1")]  # 撤回尝试了但失败
+    assert len(api.sent) == 1
+    assert api.sent[0]["content"] == reply
+
+
+def test_disabled_midturn_with_sent_preview_revokes_before_plain(monkeypatch):
+    """预览中途熔断（已发出过帧）：终帧路径跳过但撤回半截预览后再
+    普通发送（旧行为直接放弃预览不撤回，半截气泡残留）。"""
+    monkeypatch.setattr(qqbot_module, "_LIVE_STREAM_MIN_INTERVAL_S", 0.0)
+    chunks = ["A" * 130, "B" * 130, "C" * 130]
+    reply = "".join(chunks)
+    api = FakeApi()
+    original = api.send_stream_message
+
+    async def stream(*args, **kwargs):
+        # 仅让第二次预览帧失败（400 不可重试 → 立即熔断）：
+        # 首帧放行（成功建立 stream_msg_id=S1），后续预览帧全拒
+        is_final = args[5] if len(args) > 5 else kwargs.get("is_final")
+        if not is_final and len(api.streams) >= 1:
+            raise QQBotApiError(status_code=400, description="bad")
+        return await original(*args, **kwargs)
+
+    api.send_stream_message = stream
+    _run_turn(FakeStreamingProvider(chunks), api, stream_preview=True,
+              shrink_interval=True)
+    # 帧一成功（S1）、帧二 400 熔断（失败帧不记录，streams==1）
+    # → 终帧跳过、撤回 S1 + 普通发送
+    assert len(api.streams) == 1
     assert api.deletes == [("OPENID1", "S1")]
     assert len(api.sent) == 1
     assert api.sent[0]["content"] == reply

@@ -17,7 +17,7 @@ import asyncio
 import json
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
 from agent.dispatch.dispatcher import ChannelDispatcher
@@ -37,6 +37,10 @@ INTENTS = 1 << 25  # 官方 GROUP_AND_C2C_EVENT
 _LIVE_STREAM_MIN_CHARS = 120
 _LIVE_STREAM_MIN_INTERVAL_S = 1.5
 _LIVE_MAX_FAILURES = 3
+# 终帧失败重试退避（night35-stream-final-race）：index 竞态已由帧级互
+# 斥消除，重试只兜残余瞬态（5xx/token 抖动）；终帧成功=同一条流式消
+# 息原位收尾，避免「半截预览卡住+第二条完整消息」
+_FINAL_RETRY_BACKOFF_S = 1.0
 
 Connect = Callable[[str], Awaitable[Any]]  # async (url) -> ws
 
@@ -56,6 +60,11 @@ class _LiveStreamState:
     next_at: float = 0.0
     failures: int = 0
     disabled: bool = False
+    # night35-stream-final-race：帧级互斥——官方 index 需严格递增，在途
+    # 帧 POST（真机 RTT 2-3s）返回前 state.index 未推进，此时终帧/下一
+    # 帧并发取同一 index → 404「请求参数index需要递增」→ 回退普通发送
+    #（用户看到半截预览卡住+第二条完整消息）。帧级锁后 index 单线程推进
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 class QQBotChannel:
@@ -231,28 +240,33 @@ class QQBotChannel:
         msg_seq 每帧递增（2026-09-21 修 40054005 消息被去重）：官方
         去重键为 msg_id+msg_seq 组合，长回合整流复用同一 seq 时终帧
         会被判重；官方口径"每次请求使用不同的 msgseq 值"，流式串接
-        由 stream_msg_id 承担、msg_seq 只做去重。"""
-        try:
-            result = await self.api.send_stream_message(
-                state.openid, text, self._next_msg_seq(), state.msg_id,
-                state.index, is_final, stream_msg_id=state.stream_msg_id or None,
-            )
-        except Exception as e:
-            state.failures += 1
-            if not self._live_retryable(e) or state.failures >= _LIVE_MAX_FAILURES:
-                state.disabled = True
-                logger.warning(
-                    "[qqbot] stream preview 失败（failures=%d，本轮回退普通发送）: %s",
-                    state.failures, e,
+        由 stream_msg_id 承担、msg_seq 只做去重。
+
+        night35-stream-final-race：全程持有帧级锁——在途帧返回前其余
+        帧（含终帧）阻塞等待，index 严格递增不并发；锁内推进 index。"""
+        msg_seq = self._next_msg_seq()
+        async with state.lock:
+            try:
+                result = await self.api.send_stream_message(
+                    state.openid, text, msg_seq, state.msg_id,
+                    state.index, is_final, stream_msg_id=state.stream_msg_id or None,
                 )
-            else:
-                logger.debug("[qqbot] stream preview 帧失败（可重试）: %s", e)
-            return False
-        new_id = str(result.get("id") or "")
-        if new_id:
-            state.stream_msg_id = new_id
-        state.index += 1
-        return True
+            except Exception as e:
+                state.failures += 1
+                if not self._live_retryable(e) or state.failures >= _LIVE_MAX_FAILURES:
+                    state.disabled = True
+                    logger.warning(
+                        "[qqbot] stream preview 失败（failures=%d，本轮回退普通发送）: %s",
+                        state.failures, e,
+                    )
+                else:
+                    logger.debug("[qqbot] stream preview 帧失败（可重试）: %s", e)
+                return False
+            new_id = str(result.get("id") or "")
+            if new_id:
+                state.stream_msg_id = new_id
+            state.index += 1
+            return True
 
     async def _on_delta(self, delta) -> None:
         """bus delta 订阅回调：累积 buffer，节流后发 preview 帧。
@@ -324,28 +338,35 @@ class QQBotChannel:
         )
 
     async def _send_now(self, msg: OutboundMessage) -> None:
-        """既有发送逻辑：preview 活跃时发终帧；终帧失败撤回预览后回退
-        普通发送一次；其余普通发送。"""
+        """既有发送逻辑：preview 活跃时发终帧；终帧失败短退避重试一次
+        （night35-stream-final-race）；重试仍失败或预览已中途熔断时撤回
+        半截预览（尽力而为）后回退普通发送一次。"""
         state = self._live
-        if (
-            self._stream_preview
-            and state is not None
-            and not state.completed
-            and not state.disabled
-        ):
+        if self._stream_preview and state is not None and not state.completed:
             state.completed = True
-            if await self._send_live_frame(
-                state, self._out_text(msg.text), is_final=True,
-            ):
-                return
-            # 终帧失败：撤回已发的预览（尽力而为），回退普通发送一次
+            if not state.disabled:
+                text = self._out_text(msg.text)
+                if await self._send_live_frame(state, text, is_final=True):
+                    return
+                # 终帧失败重试一次：index 竞态已由帧级互斥消除，重试兜
+                # 残余瞬态——成功则同一条流式消息原位收尾，不产生第二条
+                # 完整消息；首次失败未推进 index，重试同 index 合法
+                await asyncio.sleep(_FINAL_RETRY_BACKOFF_S)
+                if await self._send_live_frame(state, text, is_final=True):
+                    return
+            # 走不到终帧（重试仍失败，或预览中途已熔断）：撤回已发的半
+            # 截预览（尽力而为）再普通发送。撤回可能被平台拒绝——未终
+            # 帧的流式消息实测 400——失败仅告警不阻塞回退，完整消息必须
+            # 送达
             if state.stream_msg_id:
                 try:
                     await self.api.delete_message(
                         state.openid, state.stream_msg_id,
                     )
                 except Exception as e:
-                    logger.debug("[qqbot] 预览撤回失败，忽略: %s", e)
+                    logger.warning(
+                        "[qqbot] 预览撤回失败（半截预览残留，随后普通发送完整消息）: %s", e,
+                    )
         await self._send_plain(msg)
 
     def _valid_push_target(self, chat_id: str) -> bool:
