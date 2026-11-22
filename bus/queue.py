@@ -36,6 +36,11 @@ class MessageBus:
             str, list[Callable[[DeltaMessage], Awaitable[None]]]
         ] = {}
         self._running = False
+        self._outbound_guards = []
+
+    def subscribe_outbound_guard(self, callback) -> None:
+        """Final transport admission; a false result suppresses the send."""
+        self._outbound_guards.append(callback)
 
     async def publish_inbound(self, msg: InboundMessage) -> None:
         """channel → agent"""
@@ -89,6 +94,20 @@ class MessageBus:
                 # generated）
                 expr_id = (getattr(msg, "metadata", None) or {}).get(
                     "expression_id")
+                allowed = True
+                for guard in self._outbound_guards:
+                    try:
+                        if not guard(msg):
+                            allowed = False
+                            break
+                    except Exception:
+                        logger.exception("outbound admission failed")
+                        allowed = False
+                        break
+                if not allowed:
+                    if expr_id:
+                        await self.emit_delivery_receipt(expr_id, STATUS_DELIVERY_FAILED)
+                    continue
                 if expr_id:
                     await self.emit_delivery_receipt(expr_id, STATUS_GENERATED)
                 subscribers = self._subscribers.get(msg.channel, [])

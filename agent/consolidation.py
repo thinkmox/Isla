@@ -11,12 +11,15 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
 from agent.persona import atomic_write_text
+
+logger = logging.getLogger(__name__)
 
 # 标题常量参考（SELF 首行 Isla → Isla）
 MEMORY_HEADINGS = (
@@ -126,6 +129,38 @@ def validate_preserved_bullets(before: str, after: str, document: str) -> None:
     removed = sorted(old_facts - new_facts)
     if removed:
         raise ValueError(f"{document} 不得隐式删除既有事实: {removed}")
+
+
+def retain_missing_memory_bullets(before: str, after: str) -> str:
+    """在原节补回被模型遗漏的事实；只修复条目遗漏，不修复非法标题。
+
+    清洗欠账后调用。旧事实没有新证据可撤销时原文保留；新增事实和
+    SELF 兴趣更新继续通过既有格式、增幅、保留校验。直接 apply_draft
+    调用仍严格拒绝删除，只有整理插件明确启用这个确定性合并策略。
+    """
+    validate_memory(after)
+    if not after:
+        raise ValueError("MEMORY.md 整理稿为空")
+    sections = _split_sections(after)
+    present = {line.strip() for line in after.splitlines()
+               if line.lstrip().startswith("- ")}
+    retained = 0
+    for heading, section in _split_sections(before).items():
+        for line in section.splitlines():
+            fact = line.strip()
+            if not fact.startswith("- ") or fact in present:
+                continue
+            if heading not in sections:
+                if heading != MEMORY_OPTIONAL_HEADING:
+                    raise ValueError(f"MEMORY.md 旧事实所属标题缺失: {heading}")
+                sections[heading] = heading
+            sections[heading] = sections[heading].rstrip() + "\n" + fact
+            present.add(fact)
+            retained += 1
+    if retained:
+        logger.warning("consolidation 显式保留被遗漏旧事实: document=MEMORY.md count=%s", retained)
+        return "\n\n".join(sections.values()) + "\n"
+    return after
 
 
 # 长期档案欠账条目识别（night32-ledger）：长期档案不承载待办/待整改/
@@ -271,6 +306,7 @@ class ProfileStore:
 
     def apply_draft(
         self, memory_text: str, self_text: str, evolved: bool = False,
+        *, retain_missing_memory: bool = False,
     ) -> ApplyResult:
         """校验整理稿并原子落盘；既有内容各留一份时间戳备份。
 
@@ -284,6 +320,9 @@ class ProfileStore:
         preserved-bullets 不把欠账行删除误判为隐式删事实。
         """
         memory = _strip_ledger_lines(memory_text.strip())
+        if retain_missing_memory:
+            memory = retain_missing_memory_bullets(
+                _strip_ledger_lines(self.read_memory()), memory)
         if memory:
             memory += "\n"
         self_profile = self_text.strip() + "\n"
@@ -346,6 +385,10 @@ def build_consolidation_prompt(
             "「我表现出兴趣/好奇/审美反应的话题与观点倾向」，条目格式为"
             "『- 关键词：一句描述』（全角冒号，关键词 1~12 字不含冒号），"
             "最多 8 条；无新证据时保持该节原文。\n"
+            f"- SELF 写入增幅护栏：现有 {bullet_count(current_self)} 条；"
+            f"本次全文最多 {bullet_count(current_self) + GROWTH_MAX_NEW if bullet_count(current_self) else GROWTH_INITIAL_MAX} 条 '- ' 条目。"
+            "旧条目逐字保留，禁止拆成多条；新增兴趣也计入总数。"
+            "只选择最重要且有对话证据的新增事实，不必记录全部细节。\n"
         )
     return f"""你维护两个长期 Markdown 档案。根据最近对话轮次中出现的事实，更新这两份档案并返回完整新稿。
 
@@ -358,7 +401,7 @@ def build_consolidation_prompt(
 {memory_schema}
 - SELF.md 标题结构：
 {self_schema}
-- 保留原有全部事实类条目（可改写措辞但不得消失），只新增输入中出现的事实。
+- 保留原有全部事实类条目（逐字保留），只新增输入中出现的事实。MEMORY 旧条目遗漏时程序会按原节补回并记录保留日志；不得靠省略条目撤销事实。
 - 所有涉时间条目必须写绝对日期（YYYY-MM-DD），禁止今天/昨天/最近等相对词。
 - 长期档案不承载待办/待整改/未确认/等确认类欠账条目——欠账不是用户长期记忆；助手操作上下文只记已完成事实（带日期）；原档案中的欠账类条目一律删除，不新增。
 {interest_rule}{EXTERNAL_SOURCE_DISCIPLINE_LINE}- 不使用代码块围栏。

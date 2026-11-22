@@ -119,14 +119,21 @@ class MemoryPlugin(Plugin):
         self.breaker = MemoryBreaker()
 
     async def before_turn(self, turn: TurnHandle) -> None:
-        if not self.breaker.allow_recall():
+        if not self.breaker.allow():
             logger.debug("记忆熔断冷却期内（embedding 或慢调用），本轮跳过召回")
             return
         try:
-            hits = self._engine.recall(turn.msg.content)
+            if self.breaker.slow_cooling():
+                recall_direct = getattr(self._engine, "recall_direct", None)
+                if recall_direct is None:
+                    return
+                hits = recall_direct(turn.msg.content)
+            else:
+                hits = self._engine.recall(turn.msg.content)
             turn.ctx["memory_block"] = self._engine.context_block(hits)
             self.breaker.record_success()
-            self._settle_slow_call(hits)
+            if not self.breaker.slow_cooling():
+                self._settle_slow_call(hits)
             # hits 暂存本回合 scratch，供 after_turn 构造 commit evidence
             turn.scratch[_SCRATCH_HITS_KEY] = hits
         except Exception as e:
@@ -162,6 +169,9 @@ class MemoryPlugin(Plugin):
 
     async def after_turn(self, turn: TurnHandle) -> None:
         hits = turn.scratch.pop(_SCRATCH_HITS_KEY, None)  # 消费后即清
+        metadata = getattr(turn.msg, "metadata", None) or {}
+        if metadata.get("programmatic") or metadata.get("skip_post_memory"):
+            return
         cited_nodes = self._record_cited(turn)
         if not self.breaker.allow():
             logger.debug("记忆熔断冷却期内，本轮跳过 commit")
@@ -173,7 +183,7 @@ class MemoryPlugin(Plugin):
                 user_text=turn.msg.content,
                 assistant_text=turn.reply,
                 evidence=(
-                    {hit.node_id: hit.seed for hit in hits if hit.direct}
+                    self._normalized_evidence(hits)
                     if hits
                     else None
                 ),
@@ -195,6 +205,12 @@ class MemoryPlugin(Plugin):
         # 原版 learn → reinforce 次序，last_updated 盖当前事件戳）；
         # 纯本地边运算不依赖 embedding，熔断开门时照常执行
         self._reinforce_cited(turn, cited_nodes)
+
+    @staticmethod
+    def _normalized_evidence(hits) -> dict[int, float]:
+        values = {h.node_id: h.seed for h in hits if h.direct and h.seed > 0.0}
+        scale = max(1.0, max(values.values(), default=0.0))
+        return {node: value / scale for node, value in values.items()}
 
     def _reinforce_cited(self, turn: TurnHandle, cited_nodes: list[int]) -> None:
         """把解析出的已知引用节点交给引擎强化（night20-citation-loop）。

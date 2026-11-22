@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import sys
 from datetime import datetime
@@ -130,10 +131,16 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
     read_veda(WORKSPACE)
 
     # system prompt 组装块：按 priority 升序拼接
+    if config.autonomy_update_enabled and not (
+        config.autonomy_profile_enabled and config.autonomy_review_enabled
+    ):
+        raise ValueError("autonomy updates require profile ownership and review enabled")
+    render_persona = lambda ctx: read_veda(WORKSPACE)
     prompts = PromptAssembler()
     prompts.add(PromptBlock(
-        "veda", 10, lambda ctx: read_veda(WORKSPACE),
+        "veda", 10, lambda ctx: render_persona(ctx),
     ))                                                       # priority 10：人格（最高）
+    prompts.add(PromptBlock("user_context_notice", 31, lambda ctx: ctx.get("user_context_notice", "")))
     prompts.add(long_term_memory_block())                    # priority 30：MEMORY/SELF 长期档案
     prompts.add(memory_block())                              # priority 50：图记忆
     # meme 表情包（night25-meme-kernel）：meme_enabled 显式开启才装配
@@ -199,6 +206,54 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
         WORKSPACE / "memory" / "SELF.md",
         WORKSPACE / "memory" / "backups" / "consolidation",
     )
+    if config.autonomy_profile_enabled:
+        from agent.autonomy import AutonomyStore
+        from agent.autonomy_profile import VersionedProfileStore
+        profile_store = VersionedProfileStore(
+            profile_store, AutonomyStore(WORKSPACE / "data" / "autonomy.db"),
+            WORKSPACE / "memory" / "ROLE_CONTRACT.md")
+        def render_persona(ctx):
+            if "autonomy_persona" not in ctx:
+                user=ctx.get("_trusted_user_identity")
+                if user is None and ctx.get("_trusted_target") and hasattr(profile_store,"user_context"):
+                    user=profile_store.user_context.resolve_target(ctx.get("channel"),ctx["_trusted_target"])
+                text, report = profile_store.persona_context(datetime.now().astimezone(),user=user)
+                ctx["autonomy_persona"] = text
+                ctx["autonomy_budget_report"] = report
+            return ctx["autonomy_persona"]
+
+    if config.user_context_mode not in {'off', 'shadow', 'active'}:
+        raise ValueError('invalid user_context_mode')
+    user_context_runtime_mode = config.user_context_mode
+    if config.autonomy_profile_enabled:
+        from agent.user_context import UserContext
+        profile_store.user_context = UserContext(profile_store.authority)
+        if config.user_context_mode == 'off':
+            with profile_store.authority.connect() as db:
+                if db.execute('SELECT 1 FROM user_context_activation LIMIT 1').fetchone():
+                    user_context_runtime_mode = 'compat'
+    if config.user_context_mode != 'off':
+        if not config.autonomy_profile_enabled:
+            raise ValueError('user context requires versioned profile')
+        from agent.user_context import UserContext
+        profile_store.user_context = UserContext(profile_store.authority)
+        profile_store.user_context_mode = config.user_context_mode
+        if config.user_context_mode == "active":
+            profile_store.user_context.assert_legacy_migrated()
+
+    if user_context_runtime_mode == 'compat':
+        profile_store.user_context_mode = 'compat'
+
+    attention_states = None
+    if config.autonomy_attention_enabled:
+        if not config.autonomy_profile_enabled:
+            raise ValueError("autonomy attention requires profile ownership")
+        from agent.self_state import SelfStateStore
+        from agent.autonomy_attention import configure_attention_bounds
+        attention_states = SelfStateStore(WORKSPACE / config.exploration_db_path)
+        configure_attention_bounds(attention_states)
+        profile_store.attention_store = attention_states
+
     loop = loop_cls(
         bus=bus,
         provider=provider,
@@ -256,9 +311,14 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
     # 漂移测量 canary（night26-drift-canary）：独立于演化开关、只测不
     # 改；log 路径 SELF 同目录（gitignore 的 memory/ 下）；VEDA 读端
     # 经闭包注入（read_veda 每测现读，与 prompt 组装块同源语义）。
+    if config.autonomy_communication_enabled:
+        from agent.autonomy import AutonomyStore
+        from agent.autonomy_boundary import AutonomyBoundaryPlugin
+        loop.register_plugin(AutonomyBoundaryPlugin(AutonomyStore(WORKSPACE / 'data' / 'autonomy.db')))
     from agent.plugins.builtin.consolidation_plugin import ConsolidationPlugin
     for _plugin in loop._plugins.plugins:
         if isinstance(_plugin, ConsolidationPlugin):
+            _plugin.consolidation_max_tokens = config.consolidation_max_tokens
             _plugin.persona_evolution_enabled = config.persona_evolution_enabled
             _plugin.persona_drift_watch_enabled = config.persona_drift_watch_enabled
             _plugin.drift_log_path = (
@@ -266,8 +326,38 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
             _plugin.veda_text_provider = lambda: read_veda(WORKSPACE)
 
     # 装配会话事件存储（append-only，路径可由 config.db_path 覆盖）
+    if config.autonomy_review_enabled:
+        from agent.autonomy import AutonomyStore
+        from agent.plugins.builtin.autonomy_plugin import AutonomyReviewPlugin
+        loop.register_plugin(AutonomyReviewPlugin(
+            AutonomyStore(WORKSPACE / "data" / "autonomy.db"),
+            files=[WORKSPACE / "memory" / "VEDA.md",
+                   WORKSPACE / "memory" / "SELF.md"],
+            profile_store=profile_store if config.autonomy_profile_enabled else None,
+            updates_enabled=config.autonomy_update_enabled))
+
+    attention_selector = None
+    if attention_states is not None:
+        from agent.plugins.builtin.autonomy_attention_plugin import AutonomyAttentionPlugin
+        attention_selector = AutonomyAttentionPlugin(profile_store, attention_states, updates_enabled=config.autonomy_update_enabled)
+        loop.register_plugin(attention_selector)
+
+    if user_context_runtime_mode != 'off':
+        from agent.plugins.builtin.user_context_plugin import UserContextPlugin
+        loop.register_plugin(UserContextPlugin(profile_store.user_context, profile_store, user_context_runtime_mode))
+        from agent.tools.user_background import UserBackgroundTool
+        if user_context_runtime_mode in {"active","compat"}:
+            tools.register(UserBackgroundTool(profile_store.user_context))
+
     store = SessionStore(config.db_path)
     loop.session_store = store
+    from agent.tools.history_recall import HistoryRecallTool
+
+    def _history_scope_provider():
+        # No instance fallback: a tool outside the active turn has no authority.
+        return agent_loop_mod.current_turn_scope()
+
+    tools.register(HistoryRecallTool(store, _history_scope_provider))
 
     # 主动推送调度（night13）：schedule_targets 非空才装配——空 = 不
     # 注册（调度工具面不对模型可见，与 enable_push_tool 同款保守语义，
@@ -319,7 +409,7 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
         v2_recall_readend = None
         v2_affect_store = None
         v2_pace_readend = None
-        v2_self_state_store = None
+        v2_self_state_store = attention_states
         v2_delivery_ledger = None
         settlement_coordinator = None
 
@@ -381,7 +471,7 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
         if self_state_on or natural_on:
             from agent.self_state import SelfStateStore
 
-            v2_self_state_store = SelfStateStore(
+            v2_self_state_store = attention_states or SelfStateStore(
                 WORKSPACE / config.exploration_db_path)
 
         # P1（PLAN-subjectivity-audit-fix）：表达投递结算账本——v2 或
@@ -510,7 +600,30 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
                 logger.warning(f"对话读端读取失败（空段降级）: {e}")
                 return []
 
-        _persona_readend = lambda: read_veda(WORKSPACE)  # noqa: E731
+        _persona_readend = lambda: render_persona({})  # noqa: E731
+        def _recipient_persona_readend(channel, chat_id):
+            if user_context_runtime_mode in {'active','compat'}:
+                user=profile_store.user_context.resolve_target(channel,chat_id)
+                attention=''
+                if profile_store.attention_store is not None:
+                    from agent.autonomy_attention import attention_context_with_report
+                    attention,_=attention_context_with_report(profile_store.attention_store)
+                return profile_store.user_context.assemble(user,profile_store.read_contract(),profile_store.read_self(),attention)[0]
+            return _persona_readend()
+        async def _recipient_persona_async_readend(channel, chat_id, topic, attention_override=None):
+            if user_context_runtime_mode not in {'active','compat'}:
+                return _persona_readend()
+            user=profile_store.user_context.resolve_target(channel,chat_id)
+            attention=''
+            if profile_store.attention_store is not None:
+                from agent.autonomy_attention import attention_context_with_report
+                attention,_=attention_context_with_report(profile_store.attention_store)
+            if attention_override is not None:attention=attention_override
+            text,report=await profile_store.user_context.assemble_for_message(user,profile_store.read_contract(),profile_store.read_self(),attention,topic,provider=provider,model=config.model)
+            with profile_store.authority.connect() as db:
+                db.execute("INSERT INTO audit(action,payload) VALUES('recipient_user_context_budget',?)",(json.dumps(dict(channel=channel,target=str(chat_id),**report),ensure_ascii=False),))
+            return text
+
 
         # exploration 真实记忆文本读端（REVIEW P2）：按 node id 取已
         # 提交回合的双侧原文——记忆 ID 不能单独冒充「读到了记忆」；引
@@ -710,10 +823,15 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
             def _self_reader() -> str:
                 return profile_store.read_self() or ""
 
+            from agent.interest_search import InterestSearch
             loop.register_plugin(ExplorationPlugin(
                 store=ExplorationStore(WORKSPACE /
                                        config.exploration_db_path),
-                service=FeedsService(feeds_cfg, FeedStore(eventmail)),
+                service=FeedsService(feeds_cfg, FeedStore(eventmail,revisions_enabled=config.autonomy_profile_enabled)),
+                interest_search=(InterestSearch(
+                    WebSearchTool(api_key=config.web_search_api_key or config.api_key),
+                    WebFetchTool(allow_domains=config.web_fetch_allow_domains))
+                    if config.web_search_enabled and config.autonomy_lookup_enabled else None),
                 governance=governance,
                 memory_reader=_memory_reader,
                 self_reader=_self_reader,
@@ -805,6 +923,71 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
     # 四件之后、目录内按文件名排序）
     if config.plugins_dir:
         loop.load_external_plugins(config.plugins_dir)
+
+    if config.autonomy_lookup_enabled:
+        from agent.autonomy import AutonomyStore
+        for plugin in loop._plugins.plugins:
+            if plugin.name == "exploration":
+                plugin.autonomy_store = AutonomyStore(WORKSPACE / "data" / "autonomy.db")
+
+    if config.autonomy_communication_enabled:
+        if not (config.expression_v2_enabled and config.natural_expression_enabled and config.schedule_targets):
+            raise ValueError("unified communication requires v2 natural expression, targets and authoritative settlement")
+        from agent.autonomy import AutonomyStore
+        from agent.autonomy_delivery import AutonomyDeliveryGate
+        communication_gate = AutonomyDeliveryGate(
+            AutonomyStore(WORKSPACE / "data" / "autonomy.db"),
+            send_enabled=config.autonomy_send_enabled)
+        producers = {p.name:p for p in loop._plugins.plugins if p.name in {'wake','exploration'}}
+        def communication_ready(msg, now, transport=False):
+            meta = getattr(msg,'metadata',{}) or {}
+            origin = getattr(msg,'sender',None) or meta.get('source_kind')
+            if origin not in producers:
+                with communication_gate.store.connect() as db:
+                    row=db.execute('SELECT origin FROM communication_expressions WHERE expression_id=?',(meta.get('expression_id'),)).fetchone()
+                origin=row[0] if row else None
+            producer=producers.get(origin)
+            if producer is None:return False
+            epoch=now.timestamp()
+            if f'{msg.channel}:{msg.chat_id}' not in governance.targets:return False
+            if producer._in_quiet_window(epoch) or governance.cooldown_active(epoch) or governance.daily_cap_active(epoch):return False
+            affect=getattr(producer,'_affect_store',None)
+            if affect is not None and affect.is_suppressed('negative_signal',now=epoch):return False
+            day=datetime.fromtimestamp(epoch).strftime('%Y-%m-%d')
+            counts=getattr(producer,'_push_counts',{}) if origin=='wake' else producer._share_counts
+            cap=producer._daily_cap
+            pace=getattr(producer,'_pace_readend',None)
+            if pace is not None:cap=pace.effective_cap(cap,source=origin,now=epoch)
+            if 0<cap<=counts.get(day,0):return False
+            if not transport and v2_delivery_ledger.in_flight(today=day)>0:return False
+            recent=store._conn.execute("SELECT created_at FROM events WHERE role='user' AND chat_id=? AND channel=? AND (event_kind IS NULL OR event_kind!='programmatic_task') ORDER BY id DESC LIMIT 1",(msg.chat_id,msg.channel)).fetchone()
+            if recent and epoch-datetime.fromisoformat(recent[0]).timestamp()<120:return False
+            return True
+        communication_gate.ready=communication_ready
+        settlement_coordinator.subscribe_result("autonomy_communication", communication_gate.settle)
+        bus.subscribe_outbound_guard(communication_gate.allow_outbound)
+        from agent.plugins.builtin.autonomy_communication_plugin import AutonomyCommunicationPlugin
+        loop.register_plugin(AutonomyCommunicationPlugin(communication_gate,v2_delivery_ledger))
+        for plugin in loop._plugins.plugins:
+            if plugin.name in {"wake", "exploration"}:
+                plugin.autonomy_delivery_gate = communication_gate
+
+    if attention_selector is not None:
+        for plugin in loop._plugins.plugins:
+            if plugin.name in {'wake','exploration'}:
+                plugin.autonomy_attention_selector = attention_selector
+
+    for plugin in loop._plugins.plugins:
+        if plugin.name=='wake':
+            plugin.autonomy_profile_managed=config.autonomy_profile_enabled
+            plugin.autonomy_interest_required=bool(config.autonomy_profile_enabled
+                and config.web_search_enabled and config.autonomy_lookup_enabled)
+        if plugin.name=='exploration':
+            plugin.autonomy_persona_managed=config.autonomy_profile_enabled
+            plugin.autonomy_lookup_permitted=not config.autonomy_profile_enabled or config.autonomy_lookup_enabled
+        if hasattr(plugin, "_persona_readend") and user_context_runtime_mode != "off":
+            plugin._recipient_persona_readend = _recipient_persona_readend
+            plugin._recipient_persona_async_readend = _recipient_persona_async_readend
 
     return loop, bus
 

@@ -83,6 +83,23 @@ class LLMProvider:
         self._temperature = temperature
         self._frequency_penalty = frequency_penalty
 
+    async def review_proactive_expression(self, *, content: str, material: str,
+                                          model: str, system: str) -> LLMResponse:
+        return await self.chat(
+            messages=[{"role": "user", "content": json.dumps(
+                {"generation_material": material, "candidate": content}, ensure_ascii=False)}],
+            tools=[], model=model, max_tokens=8192, system=system)
+
+    async def review_recipient_context(self, *, content: str, model: str, system: str) -> LLMResponse:
+        # Deliberately no source, internal reaction, recall or earlier sent-message text.
+        return await self.chat(messages=[{"role":"user","content":json.dumps({"candidate":content},ensure_ascii=False)}],
+                               tools=[],model=model,max_tokens=4096,system=system)
+
+    async def review_persona(self, **kwargs) -> LLMResponse:
+        """The daily review reservation authorizes one API attempt, without retries."""
+        kwargs['max_attempts']=1
+        return await self.chat(**kwargs)
+
     async def chat(
         self,
         messages: list[dict],
@@ -95,6 +112,7 @@ class LLMProvider:
         on_thinking=None,
         thinking_enabled=False,
         sleep=asyncio.sleep,
+        max_attempts=_RETRY_MAX_ATTEMPTS,
     ) -> LLMResponse:
         # system prompt：优先用调用方按组装块渲染的文本，否则退回构造时的固定提示
         sys_text = self._system if system is None else system
@@ -128,15 +146,18 @@ class LLMProvider:
         # 消费中，整段重来会产生重复消费面）。退避 sleep 经 keyword-only
         # 参数注入，缺省 asyncio.sleep；离线测试注入记录器不真睡。
         attempt = 0
+        request_client=self._client
+        if int(max_attempts)==1 and callable(getattr(request_client,'with_options',None)):
+            request_client=request_client.with_options(max_retries=0)
         while True:
             try:
-                stream = await self._client.chat.completions.create(
+                stream = await request_client.chat.completions.create(
                     **kwargs, stream=True,
                 )
                 break
             except _RETRYABLE_EXCEPTIONS as e:
                 attempt += 1
-                if attempt >= _RETRY_MAX_ATTEMPTS:
+                if attempt >= max(1,int(max_attempts)):
                     raise  # 重试耗尽：上抛最后一次异常
                 await sleep(_RETRY_BASE_BACKOFF_S * 2 ** (attempt - 1))
 

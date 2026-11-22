@@ -33,9 +33,11 @@ from __future__ import annotations
 from typing import Any, Callable, Optional
 
 from agent.tools.base import Tool
+from agent.share_context import (CONTEXT_FIELDS, render_share_background,
+                                 SHARE_FOLLOWUP_DISCIPLINE)
 
 # 结果截断（单条原文展示上限——检索是回忆线索不是全文导出）
-_TEXT_TRUNC = 200
+_TEXT_TRUNC = 320
 _LIMIT_MAX = 10
 # 候选并集单源上限（核验后按真实投递时间排序、再截 limit）
 _CANDIDATE_CAP = 50
@@ -51,7 +53,8 @@ class ShareRecallTool(Tool):
     name = "recall_share"
     description = (
         "查回你之前在本会话主动发送给对方的分享记录（只有真实投递成"
-        "功的）。用户引用较早的分享、或你需要确认某段话是不是你发送"
+        "功的），包括来源片段、当时反应与分享缘由。用户追问背景、为什么这么说、"
+        "引用较早的分享、或你需要确认某段话是不是你发送"
         "的时使用：query 按关键词模糊匹配标题/原文/要点；expression_id "
         "按记录 ID 精确查询。两者都不给时返回错误。只能查当前会话的"
         "记录。"
@@ -126,7 +129,7 @@ class ShareRecallTool(Tool):
                 src = None
             if src:
                 for key in ("title", "summary", "source_ref",
-                            "source_kind"):
+                            "source_kind", *CONTEXT_FIELDS, "used_memory_ids"):
                     if not row.get(key) and src.get(key):
                         row[key] = src.get(key)
         if self._ledger is not None and expr_id:
@@ -135,10 +138,24 @@ class ShareRecallTool(Tool):
             except Exception:
                 cached = None
             if cached:
-                for key in ("title", "summary", "source_ref"):
+                for key in ("title", "summary", "source_ref", "stance", "doubt"):
                     if not row.get(key) and cached.get(key):
                         row[key] = cached.get(key)
         return row
+
+    def recent(self, channel: str, chat_id: str, limit: int = 3) -> list:
+        """Use delivered events as authority even when the bounded cache is gone."""
+        if self._store is None:
+            return (self._ledger.recent_delivered_shares(channel, chat_id, limit=limit)
+                    if self._ledger is not None else [])
+        rows = []
+        for event in self._store.load_share_events(channel, chat_id, limit=limit):
+            if self._verify_event(event, channel, chat_id):
+                rows.append(self._enrich({
+                    "expression_id": event.expression_id, "seq": event.seq,
+                    "channel": channel, "chat_id": chat_id,
+                    "content": event.text, "delivered_at": event.delivered_at}))
+        return rows
 
     def _find_by_expression(self, channel: str, chat_id: str,
                             expr_id: str) -> Optional[dict]:
@@ -286,6 +303,8 @@ class ShareRecallTool(Tool):
                 f" | 投递时间 {r.get('delivered_at')}"
                 f" | seq={r.get('seq')}"
                 + (f" | 主题「{title}」" if title else "")
-                + f"\n  原文：{content}")
+                + f"\n  原文：{content}"
+                + "\n" + render_share_background(r))
         lines.append(f"共 {len(rows)} 条（均为本会话已投递记录）。")
+        lines.append(SHARE_FOLLOWUP_DISCIPLINE)
         return "\n".join(lines)

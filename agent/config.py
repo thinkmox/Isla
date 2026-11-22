@@ -111,6 +111,7 @@ class Config:
     compaction_summary_max_tokens: int = 8192
     # Markdown 整理：每 K 个完成回合触发一次（0 或负数 = 不触发）
     consolidation_every_turns: int = 10
+    consolidation_max_tokens: int = 8192
     # Web 渠道（E4）：仅监听本机回环地址，本机单用户
     web_host: str = "127.0.0.1"
     web_port: int = 8000
@@ -232,6 +233,14 @@ class Config:
     # 不改，独立于演化开关；本步先声明，接线归 night26-drift-canary）。
     # VEDA 红线：两键无论开关均不触碰 prompts/VEDA.md 与 memory/VEDA.md，
     # 演化只发生在 memory/SELF.md。
+    autonomy_communication_enabled: bool = False
+    autonomy_send_enabled: bool = False
+    autonomy_attention_enabled: bool = False
+    autonomy_update_enabled: bool = False
+    user_context_mode: str = "off"
+    autonomy_profile_enabled: bool = False
+    autonomy_lookup_enabled: bool = False
+    autonomy_review_enabled: bool = False
     persona_evolution_enabled: bool = False
     persona_drift_watch_enabled: bool = False
     # 探索闭环（night28-exploration-kernel）：默认关——探索属高权能力，
@@ -376,6 +385,7 @@ class Config:
             compaction_keep_recent_tokens=data.get("compaction_keep_recent_tokens", 20000),
             compaction_summary_max_tokens=data.get("compaction_summary_max_tokens", 8192),
             consolidation_every_turns=data.get("consolidation_every_turns", 10),
+            consolidation_max_tokens=data.get("consolidation_max_tokens", 8192),
             web_host=data.get("web_host", "127.0.0.1"),
             web_port=data.get("web_port", 8000),
             web_fetch_allow_domains=list(data.get("web_fetch_allow_domains", [])),
@@ -424,6 +434,14 @@ class Config:
             context_pressure_ratio=data.get("context_pressure_ratio", 0.8),
             meme_enabled=data.get("meme_enabled", False),
             memes_dir=data.get("memes_dir", ""),
+            autonomy_communication_enabled=data.get("autonomy_communication_enabled", False),
+            autonomy_send_enabled=data.get("autonomy_send_enabled", False),
+            autonomy_attention_enabled=data.get("autonomy_attention_enabled", False),
+            autonomy_update_enabled=data.get("autonomy_update_enabled", False),
+            user_context_mode=data.get("user_context_mode", "off"),
+            autonomy_profile_enabled=data.get("autonomy_profile_enabled", False),
+            autonomy_lookup_enabled=data.get("autonomy_lookup_enabled", False),
+            autonomy_review_enabled=data.get("autonomy_review_enabled", False),
             persona_evolution_enabled=data.get("persona_evolution_enabled", False),
             persona_drift_watch_enabled=data.get("persona_drift_watch_enabled", False),
             exploration_enabled=data.get("exploration_enabled", False),
@@ -479,7 +497,7 @@ _BOOL_KEYS = (
     "thinking_enabled", "show_thinking", "vision_enabled",
     "shell_safety_enabled", "shell_restore_enabled", "commands_enabled",
     "subagent_enabled", "context_pressure_enabled", "meme_enabled",
-    "persona_evolution_enabled", "persona_drift_watch_enabled",
+    "autonomy_communication_enabled", "autonomy_send_enabled", "autonomy_attention_enabled", "autonomy_update_enabled", "autonomy_profile_enabled", "autonomy_lookup_enabled", "autonomy_review_enabled", "persona_evolution_enabled", "persona_drift_watch_enabled",
     "exploration_enabled", "exploration_independent_interest_enabled",
     "expression_v2_enabled", "affect_enabled", "pace_shadow",
     "self_state_enabled", "natural_expression_enabled",
@@ -495,7 +513,7 @@ _INT_KEYS = (
     "max_tokens", "max_iterations", "embedding_dimensions",
     "telegram_poll_timeout", "web_port", "context_window_tokens",
     "compaction_keep_recent_tokens", "compaction_summary_max_tokens",
-    "consolidation_every_turns", "delivery_delta_bytes",
+    "consolidation_every_turns", "consolidation_max_tokens", "delivery_delta_bytes",
     "schedule_cooldown_seconds", "schedule_daily_cap", "wake_daily_cap",
     "subagent_max_active", "context_pressure_window_tokens",
     "wake_serendipity_every", "exploration_daily_cap",
@@ -527,6 +545,20 @@ def _validate(data: dict) -> None:
     消息逐条含 config.<键名> 与期望类型与实际类型名。api_key 等凭据键
     不做类型校验之外的范围检查（本表未列）。"""
     errors: list[str] = []
+    if data.get('user_context_mode', 'off') not in ('off','shadow','active'):
+        errors.append('user_context_mode must be off, shadow or active')
+    if data.get('user_context_mode', 'off') != 'off' and not data.get('autonomy_profile_enabled'):
+        errors.append('user context requires autonomy_profile_enabled')
+    if data.get('autonomy_update_enabled') and not (data.get('autonomy_profile_enabled') and data.get('autonomy_review_enabled')):
+        errors.append('autonomy_update_enabled requires autonomy_profile_enabled and autonomy_review_enabled')
+    if data.get('autonomy_attention_enabled') and not data.get('autonomy_profile_enabled'):
+        errors.append('autonomy_attention_enabled requires autonomy_profile_enabled')
+    if data.get('autonomy_send_enabled') and not data.get('autonomy_communication_enabled'):
+        errors.append('autonomy_send_enabled requires autonomy_communication_enabled')
+    if data.get('autonomy_communication_enabled') and not (data.get('expression_v2_enabled') and data.get('natural_expression_enabled') and data.get('schedule_targets')):
+        errors.append('autonomy_communication_enabled requires expression_v2_enabled, natural_expression_enabled and schedule_targets')
+    if data.get('autonomy_profile_enabled') and (data.get('wake_enabled') or data.get('exploration_enabled')) and not data.get('autonomy_communication_enabled'):
+        errors.append('managed proactive sources require autonomy_communication_enabled; autonomy_send_enabled may remain false')
 
     for key in _BOOL_KEYS:
         if key in data and not isinstance(data[key], bool):

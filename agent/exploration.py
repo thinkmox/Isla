@@ -15,8 +15,8 @@
 - 意图幂等：同 origin + 归一化 question 在活跃窗口内（默认 72h）
   且既有意图仍活跃（未 completed/abandoned）→ 返回原意图不重复建
   （宁缺毋滥：重复提案/重复搜索不产生重复意图）。
-- 失败恢复：全部状态落盘——重启后 searching/reviewing 原样保留可
-  继续（恢复=状态不丢，**不是**自动重置）。
+- 失败恢复：状态和证据落盘；超时 searching 按已有证据恢复复盘或重试，
+  超龄任务保留历史并终止，近期观察提案逐个进入执行队列。
 - 时钟经参数注入（now → ISO 串落盘），测试不真 sleep；损坏库文件
   首个 execute 即抛 sqlite3.DatabaseError（fail-loud，eventmail 同
   款）。
@@ -386,6 +386,44 @@ class ExplorationStore:
         if new_status == "abandoned":
             self.retire_candidates_for_intent(intent_id, now=now)
         return self.get_intent(intent_id)
+
+    def recover_intents(self, *, now: float, search_timeout: float = 1800,
+                        max_age_days: float = 7) -> list:
+        """Recover interrupted reads; retire stale work without deleting its history.
+
+        Search is read-only. A timed-out search with saved evidence resumes review;
+        otherwise it can be retried. Only recent proposals are eligible to run.
+        """
+        changes=[]
+        now_dt=_parse_iso(_iso(now))
+        for intent in self.list_intents(active_only=True):
+            created=_parse_iso(intent['created_at'])
+            touched=_parse_iso(intent.get('last_reviewed_at') or intent['created_at'])
+            if created is None or touched is None:
+                continue
+            status=intent['status']
+            target=None
+            reason=''
+            if status!='deferred' and (now_dt-created).total_seconds()>max_age_days*86400:
+                target='abandoned';reason='stale intent expired'
+            elif status=='searching' and (now_dt-touched).total_seconds()>=search_timeout:
+                target='reviewing' if self.list_evidence(intent['intent_id']) else 'approved'
+                reason='interrupted search recovered'
+            if target:
+                self.set_intent_status(intent['intent_id'],target,now=now)
+                changes.append(dict(intent_id=intent['intent_id'],previous=status,status=target,reason=reason))
+        active=self.list_intents(active_only=True)
+        if not any(i['status'] in {'approved','searching','reviewing'} for i in active):
+            proposed=[i for i in active if i['status']=='proposed']
+            if proposed:
+                chosen=max(proposed,key=lambda i:(i['created_at'],i['intent_id']))
+                self.set_intent_status(chosen['intent_id'],'approved',now=now)
+                changes.append(dict(intent_id=chosen['intent_id'],previous='proposed',status='approved',reason='resume recent proposal'))
+        if changes:
+            self._conn.execute('CREATE TABLE IF NOT EXISTS exploration_recoveries (id INTEGER PRIMARY KEY, happened_at TEXT NOT NULL, payload TEXT NOT NULL)')
+            self._conn.execute('INSERT INTO exploration_recoveries(happened_at,payload) VALUES(?,?)',(_iso(now),json.dumps(changes)))
+            self._conn.commit()
+        return changes
 
     def claim_next_intent(self, *, now: float | None = None) -> dict | None:
         """认领下一条 approved 意图进入 searching（唤醒循环专用——

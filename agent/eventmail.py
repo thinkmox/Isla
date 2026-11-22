@@ -107,14 +107,14 @@ class EventMailStore:
                   payload, observed_at: str | None = None,
                   not_before: str | None = None,
                   expires_at: str | None = None,
-                  created_at: str) -> str:
+                  created_at: str, revision: str = '1') -> str:
         """插入一封不可变信封（不做 UPDATE——唯一写路径是 INSERT）。"""
         mail_id = f"mail_{uuid.uuid4().hex[:12]}"
         self._conn.execute(
             "INSERT INTO mail_envelopes (mail_id, kind, source_id, event_id,"
             " revision, payload_json, observed_at, not_before, expires_at,"
-            " created_at) VALUES (?, ?, ?, ?, '1', ?, ?, ?, ?, ?)",
-            (mail_id, kind, source_id, event_id, json.dumps(
+            " created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (mail_id, kind, source_id, event_id, str(revision), json.dumps(
                 payload, ensure_ascii=False), observed_at, not_before,
              expires_at, created_at),
         )
@@ -138,7 +138,7 @@ class EventMailStore:
     # ── Content（事实入箱，供摘要出口消费） ──────────────────────
 
     def submit_content(self, source_id: str, batch_id: str, items: list[dict],
-                       now: float | None = None) -> dict:
+                       now: float | None = None, *, revisioned: bool = False) -> dict:
         """幂等内容提交：同 (source_id, batch_id) 重复提交且指纹一致 →
         返回原回执（dedup）；指纹不一致 → identity conflict（ValueError）。
         每条 item 一封 content 信封 + content_pending 行。"""
@@ -167,7 +167,8 @@ class EventMailStore:
             event_id = str(item.get("url") or f"{batch_id}#{i}")
             mail_id = self._envelope(
                 kind="content", source_id=source_id, event_id=event_id,
-                payload=item, observed_at=now_iso, created_at=now_iso)
+                payload=item, observed_at=now_iso, created_at=now_iso,
+                revision=str(item.get('_material_revision') or '1') if revisioned else '1')
             self._transition(mail_id, "submitted",
                              {"batch_id": batch_id}, now_iso)
             self._conn.execute(

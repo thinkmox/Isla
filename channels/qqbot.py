@@ -157,6 +157,7 @@ class QQBotChannel:
             logger.warning("[qqbot] 拒绝未授权私聊用户  user_openid=%s", user_openid)
             return False
         content = str(data.get("content") or "").strip()
+        command = content
         # 附件入站（night15-vision-qqbot）：解析 image/* 附件 URL 收集进
         # media（下载在组消息层做，渠道不自己下）；防御式——缺失/坏元素
         # 逐条忽略，绝不影响文本消息路径。纯图消息（正文空白 + 有图）
@@ -164,13 +165,17 @@ class QQBotChannel:
         media = self._collect_image_attachments(data)
         if not content and media:
             content = "[图片]"
+        quote, quoted_media, reference = self._collect_reference(data)
+        if quote:
+            content = f"{quote}\n\n{content}".rstrip()
+        media = list(dict.fromkeys(media + quoted_media))
         if not content:
             logger.info("[qqbot] 忽略私聊消息（空文本）  user_openid=%s", user_openid)
             return False
         message_id = str(data.get("id") or "")
         # /stop：不投递 inbound、不置 response_ready——请求中断并沿本
         # 渠道直接发回执；interrupt 为 None 时按普通消息处理（现状回归）
-        if content == "/stop" and self._interrupt is not None:
+        if command == "/stop" and self._interrupt is not None:
             result = self._interrupt.request(f"{CHANNEL}:{user_openid}")
             await self.api.send_c2c_message(
                 user_openid, result, self._next_msg_seq(), msg_id=message_id or None,
@@ -195,10 +200,65 @@ class QQBotChannel:
         await self.bus.publish_inbound(InboundMessage(
             channel=CHANNEL, sender=user_openid,
             chat_id=f"c2c:{user_openid}", content=content, media=media,
+            metadata={"qqbot_reference": reference} if reference else {},
         ))
         # 回复发送完成后才处理下一条事件（一问一答串行，照 E6/E7）
         await self._response_ready.wait()
         return True
+
+    @staticmethod
+    def _collect_reference(data: dict) -> tuple[str, list[str], dict]:
+        """Read embedded quote elements; never treat a reference index as text.
+
+        Bound recursive payloads and label quoted text separately from the user's
+        current message. Some gateway events supply only an index, without a body.
+        """
+        scene = data.get("message_scene")
+        ext = scene.get("ext") if isinstance(scene, dict) else None
+        reference: dict = {}
+        if isinstance(ext, list):
+            for entry in ext:
+                if isinstance(entry, str) and entry.startswith("ref_msg_idx="):
+                    reference["ref_msg_idx"] = entry.split("=", 1)[1]
+        old_reference = data.get("message_reference")
+        if isinstance(old_reference, dict) and old_reference.get("message_id"):
+            reference["message_id"] = str(old_reference["message_id"])
+        blocks: list[str] = []
+        media: list[str] = []
+        remaining = 32
+
+        def visit(elements, depth=0, in_quote=False):
+            nonlocal remaining
+            if not isinstance(elements, list) or depth >= 4:
+                return
+            for element in elements:
+                if remaining <= 0:
+                    return
+                remaining -= 1
+                if not isinstance(element, dict):
+                    continue
+                quoted = in_quote or str(element.get("message_type")) == "103"
+                if quoted:
+                    reference["present"] = True
+                    text = element.get("content")
+                    text = text.strip()[:8000] if isinstance(text, str) else ""
+                    images = QQBotChannel._collect_image_attachments(element)
+                    media.extend(images)
+                    author = element.get("author")
+                    name = author.get("username") if isinstance(author, dict) else None
+                    if text or images:
+                        label = f"引用消息（{str(name)[:100]}）" if name else "引用消息"
+                        body = text or "[图片]"
+                        blocks.append(f"[{label}]\n" + "\n".join(
+                            f"> {line}" for line in body.splitlines()))
+                visit(element.get("msg_elements"), depth + 1, quoted)
+
+        visit(data.get("msg_elements"))
+        if str(data.get("message_type")) == "103":
+            reference["present"] = True
+        if reference and not blocks:
+            blocks.append("[引用消息：平台未提供被引用的原文]")
+        return "\n\n".join(blocks), media, reference
 
     @staticmethod
     def _collect_image_attachments(data: dict) -> list[str]:

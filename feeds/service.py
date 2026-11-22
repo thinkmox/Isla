@@ -342,7 +342,7 @@ class FeedsService:
 
     # ── 按意图搜索入口（night28-exploration-plugin）──────────────
 
-    def execute_intent_search(self, query: str, limit: int = 5) -> dict:
+    def execute_intent_search(self, query: str, limit: int = 5, *, autonomy_store=None) -> dict:
         """按已批准意图执行搜索：查询词由探索代理经 LLM 从意图生成
         （intent_id/query/reason 萺探索面），本入口只执行——zhihu+xhs
         按 enabled 配置，熔断语义复用（search/xhs_search 同键，与定时
@@ -365,6 +365,11 @@ class FeedsService:
                 errors.append(
                     f"{mode}: circuit_open {self._circuit.reason(mode)}")
                 return
+            if autonomy_store is not None:
+                from datetime import datetime, timezone
+                if not autonomy_store.reserve_lookup(datetime.fromtimestamp(now, timezone.utc)):
+                    errors.append(f"{mode}: autonomy_daily_search_budget")
+                    return
             try:
                 got = list(fn())[:limit]
                 self._circuit.record_success(mode)
@@ -385,19 +390,30 @@ class FeedsService:
             if dict(search_cfg.get("zhihu") or {}).get("enabled", True):
                 enabled_any = True
                 _run("search", lambda: feeds.zhihu.search_entries(
-                    text, now=now))
+                    text, now=now, **({"limit": 2} if autonomy_store is not None else {})))
             if dict(search_cfg.get("xhs") or {}).get("enabled", False):
                 enabled_any = True
 
                 def _xhs():
                     import feeds.xhs
                     return feeds.xhs.search_entries(
-                        text, self._profile_dir("xhs"))
+                        text, self._profile_dir("xhs"),
+                        **({"limit": 2} if autonomy_store is not None else {}))
 
                 _run("xhs_search", _xhs)
         if not enabled_any:
             return {"ok": False, "entries": [],
                     "errors": ["search 未启用（feeds 配置）"]}
+        if autonomy_store is not None:
+            from datetime import datetime, timezone
+            for entry in entries:
+                from feeds.normalize import experience_body
+                material = str(entry.get("url") or entry.get("id") or "")
+                if material:
+                    autonomy_store.record(
+                        source="lookup", trace=f"lookup:{text}:{material}",
+                        material=material, body=experience_body(entry),
+                        happened=datetime.fromtimestamp(now, timezone.utc),eligible=False)
         return {"ok": bool(entries), "entries": entries, "errors": errors}
 
     # ── 常驻调度循环 ─────────────────────────────────────────────
@@ -456,7 +472,7 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s %(levelname)s %(name)s %(message)s")
     config, loaded_from = load_config()
     logger.info("feeds 配置加载自 %s", loaded_from)
-    service = FeedsService(config, FeedStore(EventMailStore()))
+    service = FeedsService(config, FeedStore(EventMailStore(),revisions_enabled=bool(config.get('material_revisions_enabled',False))))
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())

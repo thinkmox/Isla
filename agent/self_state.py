@@ -209,6 +209,15 @@ class SelfStateStore:
             "SELECT * FROM self_states WHERE state_id = ?",
             (state_id,)).fetchone()
 
+    def _write(self, sql, params):
+        try:
+            return self._conn.execute(sql, params)
+        except sqlite3.Error:
+            # RAISE(ABORT) leaves a write transaction open. Release it before
+            # callers handle a bounded-admission failure and continue on another connection.
+            self._conn.rollback()
+            raise
+
     @staticmethod
     def _validate_content(content: str) -> str:
         content = str(content or "").strip()
@@ -265,7 +274,7 @@ class SelfStateStore:
                     now_iso=now_iso)
         state_id = f"state_{uuid.uuid4().hex[:12]}"
         meta = dict(metadata or {})
-        self._conn.execute(
+        self._write(
             "INSERT INTO self_states (state_id, content, origin,"
             " source_ref, stance, unresolved_question, relation_strength,"
             " related_memory_ids, energy, confidence, status,"
@@ -374,7 +383,7 @@ class SelfStateStore:
             updates["metadata_json"] = json.dumps(
                 meta, ensure_ascii=False) if meta else None
         sets = ", ".join(f"{k} = ?" for k in updates)
-        self._conn.execute(
+        self._write(
             f"UPDATE self_states SET {sets} WHERE state_id = ?",
             tuple(updates.values()) + (state_id,))
         self._conn.commit()
@@ -468,6 +477,7 @@ class SelfStateStore:
     # ── 状态迁移与更新 ───────────────────────────────────────────
 
     def update_state(self, state_id: str, *, status: str | None = None,
+                     content: str | None = None,
                      stance: str | None = None,
                      unresolved_question: str | None = None,
                      energy: float | None = None,
@@ -482,6 +492,8 @@ class SelfStateStore:
         if row is None:
             raise ValueError(f"状态不存在: {state_id}")
         updates: dict = {}
+        if content is not None:
+            updates["content"] = self._validate_content(content)
         if status is not None:
             if status not in STATUSES:
                 raise ValueError(
@@ -513,7 +525,7 @@ class SelfStateStore:
             return self.get_state(state_id)  # 零字段幂等
         updates["last_updated_at"] = _iso(now)
         sets = ", ".join(f"{k} = ?" for k in updates)
-        self._conn.execute(
+        self._write(
             f"UPDATE self_states SET {sets} WHERE state_id = ?",
             tuple(updates.values()) + (state_id,))
         self._conn.commit()
@@ -654,6 +666,7 @@ class SelfStateStore:
 
     def record_response(self, state_id: str, *, responded: bool,
                         negative: bool = False,
+                        adjust_attention: bool = True,
                         observed_at: float | None = None,
                         now: float | None = None) -> dict:
         """用户回应记录（state reinforcement / 衰减 / 硬抑制）：
@@ -674,6 +687,14 @@ class SelfStateStore:
         meta["response_recorded_at"] = now_iso
         if observed_at is not None:
             meta["response_observed_at"] = _iso(observed_at)
+        if not adjust_attention:
+            # Relationship outcomes are observations, not interest rewards.
+            # Do not refresh last_updated_at either: a reply is not new topic evidence.
+            meta['response_status'] = 'negative' if negative else ('responded' if responded else 'unresponded')
+            self._conn.execute('UPDATE self_states SET metadata_json=? WHERE state_id=?',
+                               (json.dumps(meta,ensure_ascii=False),state_id))
+            self._conn.commit()
+            return self.get_state(state_id)
         if negative:
             meta["response_status"] = "negative"
             meta["rejected_at"] = now_iso
@@ -794,7 +815,7 @@ def record_pending_responses(store: SelfStateStore,
                              user_events_readend, *,
                              now: float, window_hours: float = 24.0,
                              epsilon: float = 60.0,
-                             affect_store=None) -> int:
+                             affect_store=None, adjust_attention=True) -> int:
     """表达后回应记录编排（wake/exploration 周期起点消费，幂等）：
     取 expressed 未判定状态 → 读端拉用户事件（闭包注入，会话库只读）
     → 逐状态归因 → record_response（responded/negative 经负信号词表
@@ -857,12 +878,14 @@ def record_pending_responses(store: SelfStateStore,
             store.record_response(
                 state["state_id"], responded=True,
                 negative=hits_negative_signal(verdict["reply_text"]),
+                adjust_attention=adjust_attention,
                 observed_at=verdict.get("reply_ts"), now=now)
             count += 1
         elif float(now) >= anchor_ts + float(window_hours) * 3600.0:
             # 窗口结束仍无回复才结算 unresponded；窗口内沉默=pending
             # 零写入（迟到回复仍可被后续周期归因）
             store.record_response(state["state_id"], responded=False,
+                                  adjust_attention=adjust_attention,
                                   now=now)
             count += 1
     return count

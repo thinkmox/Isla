@@ -59,12 +59,10 @@ class MemoryConfig:
     NOTES/benchmark-assumptions §3.4）；翻档硬门 = 全套既有测试零改
     动通过（v1 golden 门走显式 EVAL_LIMIT=8 不受影响）。
 
-    event_card_enabled / event_card_max_members 为 night22 追加（事件
-    卡聚窗注入，非原版动力学）：False 关（context_block 渲染与
-    night20 逐位一致）；True 开（命中 hit 的 own hub 全体成员聚成一
-    张事件卡注入——只聚合注入层，recall 返回的 turn 级 hits 与排序
-    语义不动）。cap = event_card_max_members（≥1）。默认值使全套既有
-    测试零改动通过。
+    event_card_enabled / event_card_max_members 控制关联背景补充，
+    不改变直接证据保障。2026-11-02 起先注入命中原文，再按查询与成员
+    权重补充背景，全局去重；cap（≥1）限制每组可补充的成员。
+    关闭时仍保留新的预算与原文交付规则，不恢复历史整段截断行为。
 
     recall 安全五键为 recall-freeze-remediation 追加（读路径预算面，
     非原版动力学；见 PLAN-recall-freeze-remediation.md）：
@@ -244,6 +242,7 @@ class RecallHit:
     score: float
     seed: float = 0.0
     direct: bool = False
+    protected: bool = False
 
 
 @dataclass

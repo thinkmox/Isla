@@ -63,6 +63,7 @@ from datetime import datetime
 from pathlib import Path
 
 from agent.outbound import OutboundMessage
+from agent.share_context import share_context_snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -224,6 +225,11 @@ class SessionStore:
         self._conn.execute(_SEQ_SCHEMA)
         self._conn.execute(_IDENTITY_SCHEMA)
         self._conn.execute(_SHARE_SOURCES_SCHEMA)
+        source_cols = {r[1] for r in self._conn.execute(
+            "PRAGMA table_info(share_sources)")}
+        if "context_json" not in source_cols:
+            self._conn.execute(
+                "ALTER TABLE share_sources ADD COLUMN context_json TEXT NOT NULL DEFAULT '{}'")
         self._conn.execute(_SETTLEMENT_SCHEMA)
         for stmt in _INDEXES:
             self._conn.execute(stmt)
@@ -380,12 +386,14 @@ class SessionStore:
                 self._conn.execute(
                     "INSERT OR IGNORE INTO share_sources"
                     " (expression_id, event_id, source_kind, source_ref,"
-                    "  title, summary) VALUES (?, ?, ?, ?, ?, ?)",
+                    "  title, summary, context_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
                     (str(expression_id), event_id,
                      str(share_source.get("source_kind") or ""),
                      str(share_source.get("source_ref") or ""),
                      str(share_source.get("title") or ""),
-                     summary[:_SOURCE_SUMMARY_MAX]),
+                     summary[:_SOURCE_SUMMARY_MAX],
+                     json.dumps(share_context_snapshot(share_source.get("context")),
+                                ensure_ascii=False)),
                 )
             self._conn.commit()
         except Exception:
@@ -398,6 +406,45 @@ class SessionStore:
     _EVENT_COLS = ("id, seq, channel, role, content, delivery_status,"
                    " created_at, chat_id, event_kind, expression_id,"
                    " delivered_at")
+
+    def recall_history(self, channel: str, chat_id: str, *, query: str = "",
+                       event_id: int | None = None, limit: int = 5,
+                       offset: int = 0) -> list[dict]:
+        """Scope-first ordinary conversation search and lossless paged reads."""
+        if not channel or not chat_id:
+            return []
+        from agent.memory.sparse import tokenize
+        sql = ("SELECT id, role, content, created_at FROM events "
+               "WHERE channel=? AND chat_id=? "
+               "AND ((role='user' AND (event_kind IS NULL OR event_kind='user')) "
+               "OR (role='assistant' AND delivery_status='delivered'))")
+        params: list = [channel, chat_id]
+        if event_id is not None:
+            sql += " AND id=?"
+            params.append(event_id)
+        elif not query.strip():
+            return []
+        rows = self._conn.execute(sql, params).fetchall()
+        terms = set(tokenize(query)) if query else set()
+        ranked = []
+        for eid, role, content, created in rows:
+            content = content or ""
+            if role == 'user' and any(marker in content for marker in
+                    ('【定时播报任务】', '定时时间到了', '【后台探索任务】')):
+                continue
+            lowered = content.lower()
+            score = sum(term in lowered for term in terms)
+            if event_id is None and not score and query.lower() not in lowered:
+                continue
+            start = max(0, int(offset)) if event_id is not None else 0
+            size = 6000 if event_id is not None else 600
+            page = content[start:start+size]
+            ranked.append((score, eid, {"event_id": eid, "role": role,
+                "created_at": created, "content": page, "offset": start,
+                "next_offset": start+len(page) if start+len(page)<len(content) else None,
+                "total_chars": len(content)}))
+        ranked.sort(key=lambda item: (-item[0], -item[1]))
+        return [item[2] for item in ranked[:max(1, min(limit, 10))]]
 
     def load_history(self, channel: str, limit: int = 100,
                      since_seq: int | None = None,
@@ -494,14 +541,16 @@ class SessionStore:
         份——已删事件不能因来源残留复活）。"""
         row = self._conn.execute(
             "SELECT expression_id, event_id, source_kind, source_ref,"
-            " title, summary FROM share_sources WHERE expression_id = ?",
+            " title, summary, context_json FROM share_sources WHERE expression_id = ?",
             (str(expression_id or ""),),
         ).fetchone()
         if row is None:
             return None
-        return {"expression_id": row[0], "event_id": row[1],
+        result = {"expression_id": row[0], "event_id": row[1],
                 "source_kind": row[2], "source_ref": row[3],
                 "title": row[4], "summary": row[5]}
+        result.update(share_context_snapshot(json.loads(row[6] or "{}")))
+        return result
 
     def find_share_ids_by_body(self, channel: str, chat_id: str,
                                needle: str, limit: int = 50) -> list[str]:

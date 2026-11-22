@@ -17,6 +17,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Callable
+from agent.share_context import render_share_background, SHARE_FOLLOWUP_DISCIPLINE
 
 
 @dataclass
@@ -144,7 +145,7 @@ def long_term_memory_block(priority: int = 30) -> PromptBlock:
 
 # 最近分享背景块的截断（字符；有界注入——不搬运全库）
 _SHARE_TITLE_MAX = 60
-_SHARE_TEXT_MAX = 100
+_SHARE_TEXT_MAX = 320
 
 
 def recent_shares_block(priority: int = 55) -> PromptBlock:
@@ -168,8 +169,12 @@ def recent_shares_block(priority: int = 55) -> PromptBlock:
             if text:
                 head += f"，原文：「{text[:_SHARE_TEXT_MAX]}」"
             lines.append(head)
+            background = render_share_background(row or {})
+            if background:
+                lines.append(background)
         if not lines:
             return ""
         return ("你最近主动分享给对方的记录（供理解追问与指代；"
-                "对话历史里这些是你的原话）：\n" + "\n".join(lines))
+                "对话历史里这些是你的原话）：\n" + "\n".join(lines)
+                + "\n" + SHARE_FOLLOWUP_DISCIPLINE)
     return PromptBlock("recent_shares", priority, render)

@@ -24,6 +24,7 @@ subjective-exploration §2）：
   两态（active=积极分享/passive=全后台记录，构造期 fail-loud）。
 """
 from __future__ import annotations
+from agent.autonomy_delivery import CommunicationDeferred
 
 import asyncio
 import logging
@@ -74,6 +75,7 @@ from agent.self_expression import (
     build_expression_prompt as build_natural_expression_prompt,
     build_expression_system,
     check_expression,
+    review_expression,
     compose_expression,
     log_expression,
     parse_expression_text,
@@ -229,6 +231,7 @@ class ExplorationPlugin(Plugin):
                  dialogue_readend: Optional[Callable] = None,
                  recall_readend: Optional[Callable[[list], str]] = None,
                  settlement_coordinator=None,
+                 interest_search=None,
                  ) -> None:
         if share_mode not in ("active", "passive"):
             raise ValueError(
@@ -238,9 +241,15 @@ class ExplorationPlugin(Plugin):
         self._governance = (
             governance if governance is not None else ProactiveGovernance(
                 clock=clock))
+        self.autonomy_store = None
+        self.autonomy_delivery_gate = None
+        self.autonomy_attention_selector = None
+        self.autonomy_persona_managed = False
+        self.autonomy_lookup_permitted = True
         self._store = store
         self._store_path = "data/exploration.db"  # 惰性缺省路径
         self._service = service
+        self._interest_search = interest_search
         self._clock = clock
         self._loop_interval_s = float(loop_interval_s)
         # 装配闭包读端（main 注入；fail-open 读失败为空段）
@@ -557,10 +566,18 @@ class ExplorationPlugin(Plugin):
             logger.info("[exploration] 唤醒循环停止")
             raise
 
+    def _recover_intents(self, now):
+        changes=self.store.recover_intents(now=now)
+        for change in changes:
+            logger.info('[exploration] intent recovery %s: %s -> %s (%s)',
+                        change['intent_id'],change['previous'],change['status'],change['reason'])
+
     async def wake_cycle(self, now: float) -> str:
         """单次唤醒周期（公开方法：测试直调 + 循环体）。只对 approved
         意图执行查询生成→搜索→证据落库→searching→reviewing。night29
         pace：每个出口落统一决策日志（gates 全闸位可推演）。"""
+        if not self.autonomy_lookup_permitted:
+            return 'autonomous_lookup_disabled'
         gates = self._base_gates()
         if self._terminated:
             return "terminated"
@@ -570,6 +587,7 @@ class ExplorationPlugin(Plugin):
             gates["quiet"] = True
             self._pace_log(gates, "quiet", now)
             return CYCLE_QUIET
+        self._recover_intents(now)
         # 搜索节流（owner 控频）：距上次探索搜索不足最小间隔 → 本轮
         # 不搜索（意图保持 approved 原样，零认领零查询生成零请求）
         if (self._search_min_interval_s > 0
@@ -579,6 +597,7 @@ class ExplorationPlugin(Plugin):
             self._pace_log(gates, "throttled", now)
             return CYCLE_SEARCH_THROTTLED
         store = self.store
+        self._admit_current_curiosity(now)
         intent = store.claim_next_intent(now=now)  # approved → searching
         if intent is None:
             self._pace_log(gates, "no_due", now)
@@ -593,7 +612,15 @@ class ExplorationPlugin(Plugin):
             return CYCLE_QUERY_UNAVAILABLE
         try:
             self._last_search_at = float(now)  # 尝试即计频（风险面=请求）
-            result = self._execute_search(query_plan["query"])
+            if self._interest_search is not None and self.autonomy_store is not None:
+                result = await self._interest_search.run(
+                    intent=intent, initial_query=query_plan['query'],
+                    provider=self._ctx.provider, model=self._ctx.model,
+                    authority=self.autonomy_store, history=self.query_history, now=now,
+                    self_text=self._self_reader() if self._self_reader else '',
+                    prior_evidence=store.list_evidence(intent['intent_id']))
+            else:
+                result = self._execute_search(query_plan["query"])
         except Exception as e:
             logger.warning("[exploration] 搜索异常（意图回队列）: %s", e)
             store.set_intent_status(intent["intent_id"], "approved",
@@ -624,6 +651,14 @@ class ExplorationPlugin(Plugin):
             return CYCLE_SEARCH_FAILED
         recorded = 0
         for entry in (result.get("entries") or [])[:MAX_EVIDENCE_PER_CYCLE]:
+            if self.autonomy_attention_selector is not None:
+                material = str(entry.get('url') or entry.get('id') or '')
+                if material:
+                    from feeds.normalize import experience_body
+                    await self.autonomy_attention_selector.observe_external(
+                        source='lookup', material=material, body=experience_body(entry),
+                        trace='lookup:'+intent['intent_id'],
+                        now=datetime.fromtimestamp(now).astimezone())
             try:
                 store.record_evidence(
                     intent["intent_id"],
@@ -709,6 +744,14 @@ class ExplorationPlugin(Plugin):
             intent["intent_id"], finalized["next_action"],
             finalized["result_kind"], finalized["gates"] or "无")
         refreshed = store.get_intent(intent["intent_id"])
+        linked_state = (intent.get('proposal') or {}).get('attention_state_id')
+        if linked_state and self._self_state_store is not None:
+            from agent.autonomy import clip
+            self._self_state_store.update_state(linked_state, metadata_merge=dict(
+                research_progress=dict(
+                    intent_id=intent['intent_id'],
+                    discovered=clip(finalized.get('observed', ''), 160),
+                    remaining=clip(finalized.get('remaining_uncertainty', ''), 160))), now=now)
         # PLAN 阶段 2/4：复盘 admission（未完成的念头创建/更新自我状
         # 态——同一状态更新而非无限重复；纯事实只进世界知识不建状态）
         # + 人格候选证据链沉淀（四条件达标候选才落，带 supporting_
@@ -735,6 +778,11 @@ class ExplorationPlugin(Plugin):
         intent_id；真实关联记忆 ID 随行。全程 fail-open。"""
 
         if self._self_state_store is None:
+            return ""
+        if self.autonomy_persona_managed:
+            # External evidence already goes through the bounded attention selector.
+            # The full reflection remains in exploration_reflections; legacy admission
+            # must not create a second, unranked writer into the same eight slots.
             return ""
         try:
             if finalized.get("next_action") not in (
@@ -777,6 +825,8 @@ class ExplorationPlugin(Plugin):
         成稳定人格候选，候选升级须两状态两窗口无反例非情绪高峰
         （reinforce_persona_candidate 判定）；第一版零 VEDA 写入。"""
 
+        if self.autonomy_persona_managed:
+            return  # Managed SELF has one bounded pending pool; legacy rows are historical only.
         candidate = finalized.get("persona_candidate") or {}
         if not candidate or self._self_state_store is None:
             return
@@ -805,6 +855,8 @@ class ExplorationPlugin(Plugin):
         independent+no→low_interest_random（纯随机兴趣——分享强制
         后台）。"""
         proposal = proposal or {}
+        if proposal.get('attention_state_id') and proposal.get('attraction'):
+            return 'self_current_interest'
         track = proposal.get("track") or ""
         worth = (proposal.get("worth_telling") or "no") == "yes"
         if track == "relationship":
@@ -966,6 +1018,20 @@ class ExplorationPlugin(Plugin):
                 # P1：入队记账（queued）——结算归 delivered 回执（生
                 # 成/投递失败不结算不计数）；P2：表达路径随账本
                 # metadata 落账 + 回退显式留痕（jsonl）
+                if self.autonomy_delivery_gate is not None:
+                    try:
+                        self.autonomy_delivery_gate.admit(InboundMessage(
+                            channel=channel, sender="exploration", chat_id=chat_id, content=content,
+                            metadata=dict(expression_id=expression_id, final_expression=True,
+                                          programmatic=True,source_kind='exploration',state_id=state_ref,
+                                          intent_id=intent_id,expression_path=expression_path,
+                                          motivation=decision['motivation'],relation_strength=decision['relation_strength'],
+                                          share_title=str(intent.get('question') or ''),
+                                          share_source_ref=intent_id, share_summary=str(finalized.get("observed") or ""),
+                                          share_reason=decision["reason"] or gate_note)))
+                    except CommunicationDeferred:
+                        return
+
                 self.ledger.prepare(
                     expression_id, source=EXPRESS_SOURCE_KIND,
                     state_id=state_ref, intent_id=intent_id, now=now,
@@ -999,7 +1065,7 @@ class ExplorationPlugin(Plugin):
                         expression_id=expression_id, fallback=True,
                         fallback_reason=fallback_reason, ok=True,
                         violations=[]))
-            await self._ctx.bus.publish_inbound(InboundMessage(
+            await self._publish_communication(InboundMessage(
                 channel=channel, sender="exploration", chat_id=chat_id,
                 content=content,
                 metadata={
@@ -1021,6 +1087,17 @@ class ExplorationPlugin(Plugin):
                     "share_source_ref": intent_id,
                     "share_title": str(intent.get("question") or ""),
                     "share_summary": str(finalized.get("observed") or ""),
+                    "share_context": {
+                        "noticed_why": str(intent.get("why_now") or ""),
+                        "share_reason": decision["reason"] or gate_note,
+                        "stance": str(finalized.get("belief_change")
+                                      or finalized.get("initial_belief") or ""),
+                        "doubt": str(finalized.get("remaining_uncertainty") or ""),
+                        "motivation": decision["motivation"],
+                        "relation_strength": decision["relation_strength"],
+                        "used_memory_ids": (natural_result or {}).get("used_memory_ids") or [],
+                        "recall": (natural_result or {}).get("recall") or "",
+                    },
                     "fallback_reason": fallback_reason,
                     # P1：新模式（natural 开态）走 final expression
                     # 直投；兼容模式（natural 关）不带此键——旧
@@ -1085,10 +1162,19 @@ class ExplorationPlugin(Plugin):
 
     # ── PLAN-subjectivity-state：自然表达与表达标记 ───────────────
 
-    def _persona_text(self) -> str:
+    async def _persona_for_recipient(self, channel, chat_id, topic, attention_override=None):
+        reader=getattr(self,'_recipient_persona_async_readend',None)
+        if reader is not None:
+            return await reader(channel,chat_id,topic,attention_override)
+        return self._persona_text(channel,chat_id)
+
+    def _persona_text(self, channel=None, chat_id=None) -> str:
         """装配同源人格文本（step4，与 wake 同形）：读端缺省/异常 →
         空串（纯纪律 system 降级，行为同旧）。"""
 
+        recipient_reader=getattr(self,'_recipient_persona_readend',None)
+        if recipient_reader is not None and channel is not None:
+            return str(recipient_reader(channel,chat_id) or '').strip()
         if self._persona_readend is None:
             return ""
         try:
@@ -1174,6 +1260,11 @@ class ExplorationPlugin(Plugin):
         stance = (state or {}).get("stance") \
             or finalized.get("belief_change") \
             or finalized.get("initial_belief") or ""
+        if self.autonomy_persona_managed:
+            # Research judgments remain in reflection. The speaker receives a
+            # conversational focus, not an obligation to publish an appraisal.
+            content=decision.get('opening_angle') or content
+            stance=''
         unresolved = (state or {}).get("unresolved_question") \
             or finalized.get("remaining_uncertainty") or ""
         used_ids = list((state or {}).get("related_memory_ids")
@@ -1188,12 +1279,16 @@ class ExplorationPlugin(Plugin):
         recall_for_prompt = ""
         if relation != "none" and used_ids:
             recall_for_prompt = self._recall_text_for(used_ids)
+        if self.autonomy_persona_managed and not recall_for_prompt:
+            used_ids=[]
+            relation='none'
+            if decision.get('motivation')=='memory_callback':return None
         prompt = build_natural_expression_prompt(
             content=content, stance=str(stance or ""),
-            unresolved_question=str(unresolved or ""),
+            unresolved_question=str(unresolved or "") if decision.get('motivation') in {'curiosity','unfinished_thought'} else "",
             title=str(intent.get("question") or ""),
             summary=str(finalized.get("observed") or ""),
-            facts=[finalized.get("trust_assessment") or ""],
+            facts=[],  # Trust assessment is audit metadata, not an observed fact.
             motivation=decision.get("motivation") or "self_reaction",
             relation_strength=relation,
             recall=recall_for_prompt,
@@ -1204,10 +1299,17 @@ class ExplorationPlugin(Plugin):
             messages=[{"role": "user", "content": prompt}],
             tools=[], model=self._ctx.model,
             max_tokens=self._ctx.max_tokens,
-            system=build_expression_system(self._persona_text()))
+            system=build_expression_system(await self._persona_for_recipient(channel, chat_id, prompt)))
         draft = parse_expression_text(response.content or "")
         verdict = check_expression(
             draft, used_memory_ids=used_ids, relation_strength=relation)
+        if verdict["ok"]:
+            review_material=prompt
+            if self.autonomy_persona_managed:
+                import json
+                review_material=json.dumps(dict(question=intent.get('question',''),observed=finalized.get('observed',''),verified_memory=recall_for_prompt,dialogue=self._dialogue_context(channel,chat_id),current_time=_iso_weekday(float(self._clock()))),ensure_ascii=False)
+            verdict = await review_expression(
+                self._ctx.provider, content=draft, material=review_material, model=self._ctx.model)
         result = compose_expression(
             content=draft, state_id=state_id,
             motivation=decision.get("motivation") or "self_reaction",
@@ -1225,6 +1327,7 @@ class ExplorationPlugin(Plugin):
             logger.info("[exploration] 自然表达质量拒绝（不发送不重写）"
                         ": %s", verdict["violations"])
             return None
+        result["recall"] = recall_for_prompt
         return result
 
     def _mark_state_expressed(self, state_id: str, *, now: float = 0.0):
@@ -1383,7 +1486,10 @@ class ExplorationPlugin(Plugin):
         response = await self._ctx.provider.chat(
             messages=[{"role": "user", "content": prompt}],
             tools=[], model=self._ctx.model,
-            max_tokens=self._ctx.max_tokens, system=QUERY_SYSTEM)
+            max_tokens=self._ctx.max_tokens, system=(
+                '依据探索问题生成开放网页搜索词，允许查原始资料，不限内容平台。'
+                '只输出<exploration_query>块，其中query和reason各一行。'
+                if self._interest_search is not None else QUERY_SYSTEM))
         plan = parse_exploration_query(response.content or "")
         if plan is None:
             return None
@@ -1393,14 +1499,60 @@ class ExplorationPlugin(Plugin):
             logger.info("[exploration] 查询词近期已搜，跳过本轮: %r",
                         plan["query"])
             return None
-        history.record([plan["query"]])  # 与 feeds 定时抓取同账本
+        if self._interest_search is None:
+            history.record([plan["query"]])  # Open research records actual attempts.
         return plan
+
+    def _admit_current_curiosity(self, now):
+        """Let an actual self focus initiate research without a new user turn.
+
+        A state is linked once, including when its intent later becomes deferred;
+        an explicit pause must never be reopened by this admission path.
+        """
+        if (self._interest_search is None or not self._independent_enabled
+                or self._self_state_store is None or self.autonomy_store is None):
+            return
+        from agent.autonomy_attention import current_attention
+        states = current_attention(self._self_state_store)
+        for state in states:
+            meta = state.get('metadata', {})
+            focus = meta.get('focus') or {}
+            if (focus.get('subject') != 'self' or not focus.get('attraction')
+                    or not focus.get('question') or not focus.get('stop_condition')
+                    or meta.get('curiosity_intent_id')):
+                continue
+            in_flight = any(i['status'] in {'approved','searching','reviewing'}
+                            for i in self.store.list_intents(active_only=True))
+            proposal = dict(track='independent', question=focus['question'],
+                            why_now=focus['attraction'], initial_belief=state.get('stance',''),
+                            stop_condition=focus['stop_condition'], worth_telling='no',
+                            attraction=focus['attraction'],
+                            attention_state_id=state['state_id'])
+            created = self.store.create_intent(
+                track='independent', origin='self_reflection', question=focus['question'],
+                why_now=focus['attraction'], proposal=proposal, now=now)
+            self._self_state_store.update_state(state['state_id'],
+                metadata_merge=dict(curiosity_intent_id=created['intent_id']), now=now)
+            if not created['dedup']:
+                apply_intent_action(self.store, created['intent_id'],
+                                    'observe' if in_flight else 'search', now=now)
+            break
 
     def _execute_search(self, query: str) -> dict:
         """经 feeds.service 按 intent 搜索入口执行（熔断语义复用）；
         结果只落探索证据表，不进 eventmail 候选池（兼容模式供池语义
         零改）。"""
+        if not self.autonomy_lookup_permitted:
+            return {'ok':False,'entries':[],'errors':['autonomous lookup disabled']}
         if self._service is None:
             return {"ok": False, "entries": [],
                     "errors": ["feeds service 未装配"]}
+        if self.autonomy_store is not None:
+            return self._service.execute_intent_search(query, limit=2, autonomy_store=self.autonomy_store)
         return self._service.execute_intent_search(query)
+
+    async def _publish_communication(self, msg):
+        if self.autonomy_delivery_gate is not None:
+            await self.autonomy_delivery_gate.publish(self._ctx.bus, msg)
+        else:
+            await self._ctx.bus.publish_inbound(msg)

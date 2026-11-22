@@ -125,6 +125,13 @@ def _query_type(text: str) -> str:
     return "long"
 
 
+def _conversation_turn(turn: Turn) -> bool:
+    """Exclude legacy task instructions without deleting their graph history."""
+    prefixes = ("【定时播报任务】", "【后台探索任务】", "定时时间到了")
+    return not any(line.strip().startswith(prefixes)
+                   for line in turn.user_text.splitlines()[:3])
+
+
 def _unit(vector: tuple[float, ...]) -> tuple[float, ...] | None:
     """L2 归一；零向量返回 None（Isla 防御，对应原版 has_dense 检查）。"""
 
@@ -1438,6 +1445,7 @@ class MemoryEngine:
         limit: int | None = None,
         *,
         source: str = "conversation",
+        direct_only: bool = False,
     ) -> list[RecallHit]:
         """召回：种子（dense+词项融合）→ top-K 截断 → residual_push
         扩散（预算熔断）→ 单通道取 limit 条。
@@ -1479,7 +1487,8 @@ class MemoryEngine:
         started = time.monotonic()
         try:
             with self._read_frame():
-                hits = self._recall_inner(query_text, limit, source=source)
+                hits = self._recall_inner(query_text, limit, source=source,
+                                          direct_only=direct_only)
         except Exception as exc:
             elapsed_ms = (time.monotonic() - started) * 1000.0
             self.last_recall = RecallDiagnostics(
@@ -1495,6 +1504,10 @@ class MemoryEngine:
             raise
         return hits
 
+    def recall_direct(self, query_text: str) -> list[RecallHit]:
+        """Cheap recovery path during graph cooldown; still obey the recall switch."""
+        return self.recall(query_text, direct_only=True)
+
     def _peak_effective_weight(self, node_id: int) -> float:
         """节点最强键有效权重（T1 排序信号）：全部邻接边
         effective_weight（weight×retention）峰值，无边记 0。只读。"""
@@ -1507,7 +1520,8 @@ class MemoryEngine:
         return peak
 
     def _recall_inner(
-        self, query_text: str, limit: int, *, source: str = "conversation"
+        self, query_text: str, limit: int, *, source: str = "conversation",
+        direct_only: bool = False,
     ) -> list[RecallHit]:
         started = time.monotonic()
         text = query_text.strip()
@@ -1522,9 +1536,19 @@ class MemoryEngine:
         query = self.embedder.embed(text)
         seeds = self._recall_seeds(text, query)
         seed_count_before = self._last_seed_count_before
-        reserve = self._residual_push(seeds)
-        outcome = self.last_diffusion
-        turns = {turn.node_id: turn for turn in self.store.load_turns()}
+        # Preserve direct evidence independently of graph accessibility/forgetting.
+        dense = self._dense_seeds(query)
+        dense_order = sorted(dense, key=lambda n: (-dense[n], n))[:5]
+        fused_order = sorted(seeds, key=lambda n: (-seeds[n], n))[:5]
+        ranks = {}
+        for order in (dense_order, fused_order):
+            for rank, node in enumerate(order, 1):
+                ranks[node] = ranks.get(node, 0.0) + 1.0 / (60 + rank)
+        protected = sorted(ranks, key=lambda n: (-ranks[n], n))[:limit]
+        reserve = {} if direct_only else self._residual_push(seeds)
+        outcome = None if direct_only else self.last_diffusion
+        turns = {turn.node_id: turn for turn in self.store.load_turns()
+                 if _conversation_turn(turn)}
         candidates: list[RecallHit] = []
         for node, mass in reserve.items():
             turn = turns.get(node)
@@ -1588,13 +1612,27 @@ class MemoryEngine:
             )
         direct_lane = [hit for hit in picked if hit.direct]
         graph_lane = [hit for hit in picked if not hit.direct]
-        hits = direct_lane + graph_lane
+        by_node = {hit.node_id: hit for hit in candidates}
+        direct_evidence = []
+        for node in protected:
+            turn = turns[node]
+            direct_evidence.append(replace(
+                by_node.get(node, RecallHit(
+                    node, turn.turn_id, turn.user_text, turn.assistant_text,
+                    turn.started_at, reserve.get(node, 0.0))),
+                seed=seeds.get(node, dense.get(node, 0.0)), direct=True,
+                protected=True))
+        protected_set = set(protected)
+        hits = direct_evidence + [h for h in direct_lane + graph_lane
+                                  if h.node_id not in protected_set][:max(0, limit-len(direct_evidence))]
+        self._last_query_seeds = dict(seeds)
         # 诊断留据（recall-freeze 阶段5.1）：截断/超预算升 INFO，正常
         # DEBUG（采样与级别可控——普通消息不产生过量日志）
         elapsed_ms = (time.monotonic() - started) * 1000.0
         over_budget = elapsed_ms > self.config.recall_budget_ms
         truncated = bool(outcome.truncated) if outcome else False
-        stop_reason = outcome.stop_reason if outcome else "no_seeds"
+        stop_reason = outcome.stop_reason if outcome else (
+            "direct_only" if direct_only else "no_seeds")
         self.last_recall = RecallDiagnostics(
             source=source, query_type=_query_type(text),
             seed_count_before=seed_count_before,
@@ -1624,6 +1662,8 @@ class MemoryEngine:
 
         seeds: dict[int, float] = {}
         for turn in self.store.load_turns():
+            if not _conversation_turn(turn):
+                continue
             scores = [
                 _dot(query, vector)
                 for vector in (turn.user_dense, turn.assistant_dense)
@@ -1682,7 +1722,7 @@ class MemoryEngine:
 
         if self.config.sparse_weight <= 0.0:
             return self._dense_seeds(query)
-        turns = self.store.load_turns()
+        turns = [turn for turn in self.store.load_turns() if _conversation_turn(turn)]
         documents = [
             sparse.turn_terms(turn.user_text, turn.assistant_text)
             for turn in turns
@@ -1937,45 +1977,96 @@ class MemoryEngine:
         now: datetime | None = None,
         inject_max_chars: int = INJECT_MAX_CHARS,
     ) -> str:
-        """渲染左右脑两段式记忆块；无召回渲染为空。
+        """Deliver protected originals first, then deduplicated context.
 
-        night22-event-cards：命中 hit 若有 own hub（hub.created_event ==
-        该 turn 节点，与 T2 reinforce_citations 同规则），该 hit 的行
-        升格为一张事件卡（own hub 全体成员按 node 升序聚合，cap=
-        event_card_max_members，命中成员必含）。聚合只发生在本注入
-        层：recall 返回的 turn 级 hits、lane 归属与排序语义不动；
-        event_card_enabled=False 时渲染与 night20 逐位一致。"""
+        Every rendered record has an intact citation anchor; oversized fields
+        are explicitly excerpted and can be recovered through recall_history.
+        event_card_enabled controls supplementary members only.
+        """
 
-        if not hits:
+        self.last_context = {"selected": [h.node_id for h in hits],
+                             "injected": [], "excerpted": [], "omitted": []}
+        if not hits or inject_max_chars <= 0:
             return ""
         now = now or datetime.now().astimezone()
-        # night32-time-memory：注入头升级为绝对+时刻（原 %m-%d 无年份
-        # 无时刻——生产实证虚构深夜时钟的放大面之一）
         parts = [f"# Memory now={now:%Y-%m-%d %H:%M}"]
-        direct = [hit for hit in hits if hit.direct]
-        graph = [hit for hit in hits if not hit.direct]
-        if direct:
-            parts.append(
-                self._format_lane("## 左脑记忆：精确回忆", direct, now)
-            )
-        if graph:
-            parts.append(
-                self._format_lane("## 右脑联想：潜意识第一反应", graph, now)
-            )
-        # 引用指令（night15-citation）：块尾追加一行，告知模型引用协议
-        # ——只追加不改写（既有两段式结构/条数/排序原样）
-        parts.append(
-            "（引用协议：回复中实际用到的记忆，请在句尾以 <mem:ID> 标注；"
-            "未用到不要标注。）"
-        )
-        text = "\n\n".join(parts)
-        if len(text) <= inject_max_chars:
-            return text
-        omitted = len(text) - inject_max_chars
-        return (
-            text[:inject_max_chars].rstrip()
-            + f"\n...[Memory 已截断 {omitted} 字]"
-        )
+        footer = "（引用协议：实际使用的记忆请标注 <mem:ID>；摘录不足时使用 recall_history 查原文。）"
+        seen = set()
+        unique = {}
+        for hit in hits:
+            unique.setdefault(hit.node_id, hit)
+        protected = [h for h in unique.values() if h.protected]
+        primary = protected + [h for h in unique.values() if not h.protected]
+        if len(parts[0]) + len(footer) + 4 > inject_max_chars:
+            self.last_context["omitted"] = list(unique)
+            return ""
+        available = max(0, inject_max_chars - len(parts[0]) - len(footer) - 4)
+        # Reserve a bounded, fair share for every protected match, independent
+        # of chronology and the length of unrelated primary records.
+        share = max(0, int(available * .85) // max(1, len(protected)))
+
+        def append_record(hit, cap, full_assistant):
+            if hit.node_id in seen:
+                return
+            suffix = f" t={_format_event_time(_parse_time(hit.started_at), now)} [mem:{hit.node_id}]"
+            user = hit.user_text
+            assistant = hit.assistant_text if full_assistant else _assistant_preview(hit.assistant_text)
+            def render():
+                return (f"- user={json.dumps(user, ensure_ascii=False)} "
+                        f"assistant={json.dumps(assistant, ensure_ascii=False)}" + suffix)
+            line = render()
+            excerpt = False
+            # Cut individual fields explicitly, never JSON syntax, anchors or
+            # the whole memory block. Full events remain available by tool.
+            while len(line) > cap and (user or assistant):
+                excerpt = True
+                excess = len(line) - cap
+                if len(assistant) > 80 or not user:
+                    assistant = assistant[:max(0, len(assistant)-max(excess, 1))]
+                else:
+                    user = user[:max(0, len(user)-max(excess, 1))]
+                line = render()
+            if excerpt:
+                line += " [原文摘录，需完整内容请检索历史]"
+            remaining = inject_max_chars - len("\n\n".join(parts)) - len(footer) - 4
+            if len(line) > remaining or not (user or assistant):
+                return
+            parts.append(line)
+            seen.add(hit.node_id)
+            self.last_context["injected"].append(hit.node_id)
+            if excerpt:
+                self.last_context["excerpted"].append(hit.node_id)
+
+        for hit in primary:
+            remaining = inject_max_chars - len("\n\n".join(parts)) - len(footer) - 4
+            cap = min(share, max(0, remaining-30)) if hit.protected else min(1800, max(0, remaining-30))
+            append_record(hit, cap, hit.protected)
+        if self.config.event_card_enabled:
+            turns = {t.node_id: t for t in self.store.load_turns()
+                     if _conversation_turn(t)}
+            seeds = getattr(self, "_last_query_seeds", {})
+            extras = {}
+            for hit in hits:
+                hub = self._own_hub_id(hit.node_id)
+                if hub is None:
+                    continue
+                weights = {self._edges[eid].source: self.effective_weight(self._edges[eid])
+                           for eid in self.hubs[hub].member_edge_ids if eid in self._edges}
+                for node in self._card_members(hit.node_id, [hit.node_id], hub):
+                    if node in seen or node not in turns:
+                        continue
+                    value = (seeds.get(node, 0.0), weights.get(node, 0.0))
+                    extras[node] = max(extras.get(node, (0.0, 0.0)), value)
+            for node in sorted(extras, key=lambda n: (-extras[n][0], -extras[n][1], n)):
+                t = turns[node]
+                append_record(RecallHit(node, t.turn_id, t.user_text, t.assistant_text,
+                                        t.started_at, 0.0), 1000, False)
+        parts.append(footer)
+        self.last_context["omitted"] = [h.node_id for h in hits if h.node_id not in seen]
+        logger.info("memory context selected=%s injected=%s excerpted=%s omitted=%s",
+                    self.last_context["selected"], self.last_context["injected"],
+                    self.last_context["excerpted"], self.last_context["omitted"])
+        return "\n\n".join(parts)
 
     def _own_hub_id(self, node_id: int) -> int | None:
         """turn 节点的 own hub（hub.created_event == 该节点；与
@@ -1992,10 +2083,10 @@ class MemoryEngine:
     def _card_members(
         self, primary_node: int, forced: list[int], hub_id: int
     ) -> list[int]:
-        """事件卡成员集：own hub 全体成员 + 命中成员（必含，防御性补
-        齐）。cap 截断规则（确定性）：命中成员全保留；其余按与主命中
-        的节点距离升序（node id 即因果时间序 → 时间近邻优先），同距
-        离按 node 升序；结果按 node 升序（时间序）渲染。"""
+        """Keep forced members, then query evidence and association weight.
+
+        Node IDs only break ties; numerical/time proximity is not relevance.
+        """
 
         members = list(self.hub_members(hub_id))
         for node in forced:
@@ -2004,9 +2095,12 @@ class MemoryEngine:
         cap = self.config.event_card_max_members
         if len(members) > cap:
             forced_set = set(forced)
+            seeds = getattr(self, "_last_query_seeds", {})
+            weights = {self._edges[eid].source: self.effective_weight(self._edges[eid])
+                       for eid in self.hubs[hub_id].member_edge_ids if eid in self._edges}
             others = sorted(
                 (n for n in members if n not in forced_set),
-                key=lambda n: (abs(n - primary_node), n),
+                key=lambda n: (-seeds.get(n, 0.0), -weights.get(n, 0.0), n),
             )
             members = forced + others[: max(0, cap - len(forced))]
         return sorted(members)

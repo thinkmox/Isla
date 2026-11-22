@@ -44,6 +44,7 @@ from agent.prompting import PromptAssembler
 from agent.provider import LLMProvider
 from agent.session_store import SessionStore
 from agent.tools.registry import ToolRegistry
+from agent.tools.share_recall import ShareRecallTool
 
 if TYPE_CHECKING:
     from agent.compaction import CompactionManager
@@ -515,11 +516,16 @@ class AgentLoop:
         # message 各持范围）；实例属性保留供诊断/兼容读。
         self.current_channel = msg.channel
         self.current_chat_id = str(msg.chat_id or "")
+        from agent.tools.user_background import active_user, background_budget
+        background_token = background_budget.set(0)
+        user_token = active_user.set(None if msg.metadata.get('programmatic') else msg.channel+':'+msg.sender)
         token = _turn_scope.set((msg.channel, str(msg.chat_id or "")))
         try:
             return await self._process_inner(msg, on_delta=on_delta)
         finally:
             _turn_scope.reset(token)
+            active_user.reset(user_token)
+            background_budget.reset(background_token)
 
     async def _process_inner(self, msg: InboundMessage,
                              on_delta=None) -> OutboundMessage:
@@ -608,15 +614,15 @@ class AgentLoop:
         # 压缩门位置）→ before_turn（recall/档案预取注入 ctx 位置）。注册表
         # 空时全部 no-op。
         self._ensure_plugins_initialized()
-        ctx: dict = {"channel": msg.channel}
+        ctx: dict = {"channel": msg.channel, "_trusted_user_identity": None if msg.metadata.get("programmatic") else msg.channel+":"+msg.sender, "_trusted_target": str(msg.chat_id or "")}
         # 最近已投递分享背景（step3）：普通用户回合按当前目标提供简短
         # 已投递分享记录（供「什么意思」「这不是你发的吗」类追问承接
         # ——指代理解与发送史确认）；账本缺席/读失败 = 键缺席（块渲染
         # 为空，零影响）。
-        if self._expression_ledger is not None:
+        if self._expression_ledger is not None or self.session_store is not None:
             try:
-                ctx["recent_shares"] = \
-                    self._expression_ledger.recent_delivered_shares(
+                ctx["recent_shares"] = ShareRecallTool(
+                    self._expression_ledger, session_store=self.session_store).recent(
                         msg.channel, str(msg.chat_id or ""), limit=3)
             except Exception as e:
                 logger.warning("最近分享读端失败（本回合无分享背景）: %s", e)
@@ -764,6 +770,7 @@ class AgentLoop:
                 "source_ref": str(meta.get("share_source_ref") or ""),
                 "title": str(meta.get("share_title") or ""),
                 "summary": str(meta.get("share_summary") or ""),
+                "context": meta.get("share_context") or {},
             }
         stored = self._log_event(
             msg.channel, "assistant", text, delivery_status="pending",

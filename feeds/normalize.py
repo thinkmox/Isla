@@ -19,8 +19,17 @@
 匹配扫 title+summary 全文，评论关键词天然参与打分）。
 """
 from __future__ import annotations
-
 from datetime import datetime
+
+
+def independent_preference_source(source_id):
+    """Only the public, non-personalized hotlist is currently verified independent.
+
+    Search and personalized/unknown feeds may inform current judgments, but their
+    repeated exposure must not qualify as independent preference evidence.
+    This is transport provenance, never a claim made by external content.
+    """
+    return source_id == 'feeds:zhihu_hot'
 
 # 模式枚举与 source 前缀（后续所有步骤的契约，一次定准）
 MODES = ("hotlist", "search", "feed")
@@ -126,3 +135,9 @@ def to_mail_item(entry: dict) -> dict:
     item = dict(entry)
     item["summary"] = entry_summary(entry)
     return item
+
+
+def experience_body(entry: dict) -> str:
+    """Stable material text shared by feed and lookup; ignore fetch/query/stat noise."""
+    summary=entry.get('summary') if 'summary' in entry else entry_summary(entry)
+    return '\n'.join(' '.join(str(part or '').split()) for part in (entry.get('title'),summary)).strip()
