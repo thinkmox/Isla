@@ -267,6 +267,7 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
         prompts=prompts,
         memory=memory,
         context_projection_enabled=config.context_projection_enabled,
+        memory_gate_enabled=config.memory_gate_enabled,
         context_dehydration_enabled=config.context_dehydration_enabled,
         conversation_isolation_enabled=config.conversation_isolation_enabled,
         dehydration_config=DehydrationConfig(

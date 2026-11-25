@@ -49,7 +49,7 @@ class CompactionPlugin(Plugin):
             if self._project_history is not None:
                 active_start = old_len - 1
                 options = {
-                    "projected_history": self._project_history(turn, active_start),
+                    "projected_history": self._project_history(turn, active_start, persist=False),
                     "estimate": estimate_rich_messages_tokens,
                     "active_start": active_start,
                 }

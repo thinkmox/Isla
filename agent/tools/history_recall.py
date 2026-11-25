@@ -7,8 +7,8 @@ from agent.tools.base import Tool
 class HistoryRecallTool(Tool):
     name = "recall_history"
     description = (
-        "查本会话普通聊天原文。用户询问之前的计划、说过的话或记忆摘录不足时，"
-        "先用简短关键词 query 查找，再用返回的 event_id 读取原文；"
+        "查本会话普通聊天原文。已知 event_id 时直接读取；标有完整原文的记录无需重复读取。"
+        "缺少 event_id 时用简短关键词 query 查找，再按返回的 event_id 读取原文；"
         "next_offset 非空时继续用该 offset 读取后页。"
         "不能把 mem 节点编号当成 event_id。无结果不代表用户没说过。"
     )

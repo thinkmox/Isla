@@ -1723,13 +1723,15 @@ class MemoryEngine:
         if self.config.sparse_weight <= 0.0:
             return self._dense_seeds(query)
         turns = [turn for turn in self.store.load_turns() if _conversation_turn(turn)]
+        from agent.memory_gate import strip_turn_anchors
+
         documents = [
-            sparse.turn_terms(turn.user_text, turn.assistant_text)
+            sparse.turn_terms(strip_turn_anchors(turn.user_text), turn.assistant_text)
             for turn in turns
         ]
         dense = sparse.tail_surprisal(_dense_scores(turns, query))
         lexical = sparse.tail_surprisal(
-            sparse.bm25_scores(documents, sparse.tokenize(query_text))
+            sparse.bm25_scores(documents, sparse.tokenize(strip_turn_anchors(query_text)))
         )
         weight = self.config.sparse_weight
         seeds: dict[int, float] = {}

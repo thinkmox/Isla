@@ -17,6 +17,7 @@
   "compaction_summary_max_tokens": 2048,
   "compaction_min_saving_tokens": 4000,
   "context_projection_enabled": true,
+  "memory_gate_enabled": true,
   "context_dehydration_enabled": true,
   "conversation_isolation_enabled": true,
   "dehydration_high_watermark_tokens": 14000,

@@ -385,6 +385,36 @@ def test_loop_projects_context_at_fixed_index_and_offloads_only_eligible_results
         "read_tool_artifact", {"artifact_id": preview["artifact_id"]})))
 
 
+@pytest.mark.parametrize("isolation_enabled", [False, True])
+@pytest.mark.parametrize("output_kind", [None, "assistant", "task_output"])
+def test_restore_history_isolates_legacy_programmatic_tasks(isolation_enabled, output_kind):
+    store = SessionStore(":memory:")
+    rows = [
+        ("user", None, "ordinary question"),
+        ("assistant", None, "ordinary answer"),
+        ("user", "programmatic_task", "legacy task"),
+        ("assistant", output_kind, "legacy output"),
+        ("user", "programmatic_task", "task before share"),
+        ("assistant", "share", "delivered share"),
+        ("assistant", "assistant", "answer after share"),
+    ]
+    events = [
+        store.append_event(OutboundMessage(
+            channel="cli", chat_id="chat", role=role, text=content, delivery_status="delivered",
+        ), event_kind=kind)
+        for role, kind, content in rows
+    ]
+    loop = AgentLoop(MessageBus(), RecordingProvider(), ToolRegistry(), "model",
+                     session_store=store, conversation_isolation_enabled=isolation_enabled)
+
+    history, seqs = loop._restore_history("cli", session_key="cli:chat")
+
+    expected = events[:2] + events[5:] if isolation_enabled else events
+    assert history == [message(event.role, event.text) for event in expected]
+    assert seqs == [event.seq for event in expected]
+    store.close()
+
+
 def test_loop_heavy_turns_use_real_event_locators_and_skip_llm_compaction():
     store = SessionStore(":memory:")
     manager = CompactionManager(CompactionStore(":memory:"))

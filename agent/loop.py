@@ -273,6 +273,7 @@ class AgentLoop:
         context_projection_enabled: bool = False,
         context_dehydration_enabled: bool = False,
         conversation_isolation_enabled: bool = False,
+        memory_gate_enabled: bool = False,
         dehydration_config: DehydrationConfig | None = None,
     ) -> None:
         self.bus = bus
@@ -324,7 +325,10 @@ class AgentLoop:
                 compaction, share_identity_of=self._share_expression_of_seq,
                 project_history=self._project_history if self._dehydrator is not None else None))
         if memory is not None:
-            self._memory_plugin = MemoryPlugin(memory)
+            self._memory_plugin = MemoryPlugin(
+                memory, gate_enabled=memory_gate_enabled,
+                session_store=lambda: self.session_store,
+            )
             self.register_plugin(self._memory_plugin)
         if consolidation is not None:
             self.register_plugin(ConsolidationPlugin(
@@ -1286,8 +1290,7 @@ class AgentLoop:
         归属映射）。assistant 事件只回放 delivery_status=delivered 的
         行——final expression 以 pending 落库、失败终态（delivery_
         failed/generation_failed）永不冒充「用户看到过的消息」。user
-        事件恒回放（含 programmatic 任务书——生成上下文的既有语义，
-        表达材料读端另行按 event_kind 排除）。"""
+        事件默认回放；启用会话隔离时跳过旧 programmatic 任务书与紧邻的任务回复。"""
         if self.session_store is None:
             return [], []
         chat_id = ""
@@ -1295,7 +1298,15 @@ class AgentLoop:
             chat_id = session_key[len(channel) + 1:]
         events = self.session_store.load_history(channel, chat_id=chat_id)
         kept = []
-        for e in events:
+        for i, e in enumerate(events):
+            if self._conversation_isolation_enabled:
+                if e.role == "user" and e.event_kind == "programmatic_task":
+                    continue
+                # Pair against the raw stream so an intervening share breaks adjacency.
+                if (e.role == "assistant" and e.event_kind in (None, "assistant", "task_output")
+                        and i > 0 and events[i - 1].role == "user"
+                        and events[i - 1].event_kind == "programmatic_task"):
+                    continue
             if e.role == "user":
                 kept.append(e)
                 continue
@@ -1440,7 +1451,8 @@ class AgentLoop:
         return self._fallback_provider_obj, self._fallback_model
 
     def _project_history(self, turn: TurnHandle, active_start: int, *,
-                         request_overhead: int = 0, input_limit: int | None = None) -> list[dict]:
+                         request_overhead: int = 0, input_limit: int | None = None,
+                         persist: bool = True) -> list[dict]:
         scope = turn.channel, str(turn.msg.chat_id or "")
         store = self.session_store
         resolve_event_ids = None
@@ -1450,7 +1462,7 @@ class AgentLoop:
             turn.history, session_key=turn.session_key, active_start=active_start,
             seqs=turn.seqs, resolve_event_ids=resolve_event_ids,
             request_overhead=request_overhead, input_limit=input_limit,
-            persist=not turn.isolated,
+            persist=persist and not turn.isolated,
         )
 
     def _tool_result_for_history(self, name: str, arguments: dict, result: str) -> str:

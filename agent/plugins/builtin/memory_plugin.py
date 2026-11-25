@@ -11,6 +11,7 @@ import logging
 import re
 import time
 
+from agent.memory_gate import MemoryGate
 from agent.plugins.base import Plugin, TurnHandle
 
 logger = logging.getLogger(__name__)
@@ -112,13 +113,19 @@ class MemoryPlugin(Plugin):
 
     name = "memory"
 
-    def __init__(self, engine) -> None:
+    def __init__(self, engine, *, gate_enabled: bool = False, session_store=None) -> None:
         self._engine = engine
+        self._gate = MemoryGate() if gate_enabled else None
+        self._session_store = session_store
         # 熔断器实例随插件持有（loop._memory_breaker 经兼容 property 转发，
         # 既有测试注入自定义熔断器的路径不变）
         self.breaker = MemoryBreaker()
 
     async def before_turn(self, turn: TurnHandle) -> None:
+        if self._gate is not None and self._gate.should_skip_recall(turn.msg.content, turn.history):
+            turn.ctx["memory_block"] = ""
+            turn.scratch[_SCRATCH_HITS_KEY] = []
+            return
         if not self.breaker.allow():
             logger.debug("记忆熔断冷却期内（embedding 或慢调用），本轮跳过召回")
             return
@@ -130,7 +137,27 @@ class MemoryPlugin(Plugin):
                 hits = recall_direct(turn.msg.content)
             else:
                 hits = self._engine.recall(turn.msg.content)
-            turn.ctx["memory_block"] = self._engine.context_block(hits)
+            # Injection is a view over recall. Learning always consumes the
+            # engine's original hits, including records omitted from the view.
+            if self._gate is not None:
+                turn.scratch[_SCRATCH_HITS_KEY] = hits
+            if self._gate is None:
+                turn.ctx["memory_block"] = self._engine.context_block(hits)
+            else:
+                store = self._session_store() if self._session_store is not None else None
+                load_turns = getattr(getattr(self._engine, "store", None), "load_turns", None)
+
+                def corpus():
+                    if load_turns is not None:
+                        for record in load_turns():
+                            yield f"{record.user_text}\n{record.assistant_text}"
+
+                turn.ctx["memory_block"] = self._gate.select_and_render(
+                    turn.msg.content, hits, turn.history, store=store,
+                    channel=turn.channel, chat_id=str(getattr(turn.msg, "chat_id", "") or ""),
+                    before_seq=turn.seqs[-1] if turn.seqs else None,
+                    corpus=corpus() if load_turns is not None else None,
+                )
             self.breaker.record_success()
             if not self.breaker.slow_cooling():
                 self._settle_slow_call(hits)
@@ -178,6 +205,7 @@ class MemoryPlugin(Plugin):
             self._reinforce_cited(turn, cited_nodes)
             return
         try:
+            empty_hits = {} if self._gate is not None and hits is not None else None
             self._engine.commit_turn(
                 channel=turn.channel,
                 user_text=turn.msg.content,
@@ -185,7 +213,7 @@ class MemoryPlugin(Plugin):
                 evidence=(
                     self._normalized_evidence(hits)
                     if hits
-                    else None
+                    else empty_hits
                 ),
                 # night19-query-diffusion：pre-turn 召回的扩散回稳分布
                 # 进写路径（注入窗口内 hit.score 即 reserve 质量；召回
@@ -193,7 +221,7 @@ class MemoryPlugin(Plugin):
                 reserve=(
                     {hit.node_id: hit.score for hit in hits if hit.score > 0.0}
                     if hits
-                    else None
+                    else empty_hits
                 ),
             )
             self.breaker.record_success()

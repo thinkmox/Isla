@@ -408,42 +408,77 @@ class SessionStore:
                    " created_at, chat_id, event_kind, expression_id,"
                    " delivered_at")
 
+    _RECALL_SCOPE = (
+        " FROM events WHERE channel=? AND chat_id=?"
+        " AND ((role='user' AND (event_kind IS NULL OR event_kind='user'))"
+        " OR (role='assistant' AND delivery_status='delivered'))"
+    )
+
+    def recall_history_source_rows(self, channel: str, chat_id: str, *,
+                                   before_seq: int | None = None) -> list[dict]:
+        """Return chronological originals eligible for scoped history reads."""
+        if not channel or not chat_id:
+            return []
+        sql = "SELECT id, seq, role, content, created_at, event_kind" + self._RECALL_SCOPE
+        params = [channel, chat_id]
+        if before_seq is not None:
+            sql += " AND seq<?"
+            params.append(before_seq)
+        return [
+            {"event_id": eid, "seq": seq, "role": role, "content": content,
+             "created_at": created, "event_kind": kind}
+            for eid, seq, role, content, created, kind in self._conn.execute(sql + " ORDER BY seq, id", params)
+            if content and self._recallable_text(role, content)
+        ]
+
+    @staticmethod
+    def _recallable_text(role: str, content: str) -> bool:
+        return role != "user" or not any(marker in content for marker in
+                                       ("【定时播报任务】", "定时时间到了", "【后台探索任务】"))
+
     def recall_history(self, channel: str, chat_id: str, *, query: str = "",
                        event_id: int | None = None, limit: int = 5,
-                       offset: int = 0) -> list[dict]:
+                       offset: int = 0, before_seq: int | None = None) -> list[dict]:
         """Scope-first ordinary conversation search and lossless paged reads."""
         if not channel or not chat_id:
             return []
-        from agent.memory.sparse import tokenize
-        sql = ("SELECT id, role, content, created_at FROM events "
-               "WHERE channel=? AND chat_id=? "
-               "AND ((role='user' AND (event_kind IS NULL OR event_kind='user')) "
-               "OR (role='assistant' AND delivery_status='delivered'))")
+        from agent.history_terms import history_query_terms, term_positions
+
+        sql = "SELECT id, role, content, created_at" + self._RECALL_SCOPE
         params: list = [channel, chat_id]
+        if before_seq is not None:
+            sql += " AND seq<?"
+            params.append(before_seq)
         if event_id is not None:
             sql += " AND id=?"
             params.append(event_id)
         elif not query.strip():
             return []
         rows = self._conn.execute(sql, params).fetchall()
-        terms = set(tokenize(query)) if query else set()
+        terms = history_query_terms(query) if event_id is None else set()
         ranked = []
         for eid, role, content, created in rows:
             content = content or ""
-            if role == 'user' and any(marker in content for marker in
-                    ('【定时播报任务】', '定时时间到了', '【后台探索任务】')):
+            if not self._recallable_text(role, content):
                 continue
-            lowered = content.lower()
-            score = sum(term in lowered for term in terms)
-            if event_id is None and not score and query.lower() not in lowered:
-                continue
-            start = max(0, int(offset)) if event_id is not None else 0
-            size = 6000 if event_id is not None else 600
+            positions = term_positions(content, terms)
+            if event_id is None:
+                if not terms:
+                    positions = term_positions(content, [query.strip()])
+                if not positions:
+                    continue
+                size = 600
+                start = max(0, min(min(positions) - 120, len(content) - size))
+            else:
+                start, size = max(0, int(offset)), 6000
             page = content[start:start+size]
-            ranked.append((score, eid, {"event_id": eid, "role": role,
+            item = {"event_id": eid, "role": role,
                 "created_at": created, "content": page, "offset": start,
                 "next_offset": start+len(page) if start+len(page)<len(content) else None,
-                "total_chars": len(content)}))
+                "total_chars": len(content)}
+            if event_id is None:
+                item["is_complete"] = len(page) == len(content)
+            ranked.append((len(positions), eid, item))
         ranked.sort(key=lambda item: (-item[0], -item[1]))
         return [item[2] for item in ranked[:max(1, min(limit, 10))]]
 

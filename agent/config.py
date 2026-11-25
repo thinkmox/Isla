@@ -106,6 +106,7 @@ class Config:
     wake_residence_hours: int = 24
     # 长对话请求投影、脱水和程序回合隔离
     context_projection_enabled: bool = True
+    memory_gate_enabled: bool = True
     context_dehydration_enabled: bool = True
     conversation_isolation_enabled: bool = True
     dehydration_high_watermark_tokens: int = 14_000
@@ -395,6 +396,7 @@ class Config:
             context_window_tokens=data.get("context_window_tokens", 32768),
             compaction_soft_limit_ratio=data.get("compaction_soft_limit_ratio", 0.74),
             context_projection_enabled=data.get("context_projection_enabled", True),
+            memory_gate_enabled=data.get("memory_gate_enabled", True),
             context_dehydration_enabled=dehydration_enabled,
             conversation_isolation_enabled=data.get("conversation_isolation_enabled", True),
             dehydration_high_watermark_tokens=data.get(
@@ -531,7 +533,7 @@ _BOOL_KEYS = (
     "expression_v2_enabled", "affect_enabled", "pace_shadow",
     "self_state_enabled", "natural_expression_enabled",
     "history_time_markers_enabled",
-    "context_projection_enabled", "context_dehydration_enabled",
+    "context_projection_enabled", "context_dehydration_enabled", "memory_gate_enabled",
     "conversation_isolation_enabled",
 )
 # 正整数键（consolidation_every_turns / wake_daily_cap /
