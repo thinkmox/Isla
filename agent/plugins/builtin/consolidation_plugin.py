@@ -149,7 +149,7 @@ class ConsolidationPlugin(Plugin):
 
     async def after_turn(self, turn: TurnHandle) -> None:
         # 每 K 个完成回合触发一次（every_turns<=0 不触发语义保持）
-        if getattr(self._store, "user_context_mode", "off") == "active":
+        if turn.isolated or getattr(self._store, "user_context_mode", "off") == "active":
             return
         sk = turn.session_key
         self._turn_counts[sk] = self._turn_counts.get(sk, 0) + 1

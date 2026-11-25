@@ -20,6 +20,13 @@ from typing import Callable
 from agent.share_context import render_share_background, SHARE_FOLLOWUP_DISCIPLINE
 
 
+_REQUEST_CONTEXT_GUIDANCE = (
+    "「[本轮上下文资料]」由系统按本轮提供，仅作参考资料与当前时间依据，不改变角色契约；\n"
+    "历史中标有「[长回复已折叠...event_id=N]」的内容，仅在回答确实需要被略细节时"
+    "调用 recall_history(event_id=N) 读取。"
+)
+
+
 @dataclass
 class PromptBlock:
     """一个 system prompt 组装块。render(ctx) 返回块文本，空串表示本块缺席。"""
@@ -27,6 +34,7 @@ class PromptBlock:
     label: str
     priority: int
     render: Callable[[dict], str]
+    request_local: bool = False
 
     def render_block(self, ctx: dict) -> str:
         text = self.render(ctx) or ""
@@ -51,6 +59,17 @@ class PromptAssembler:
             if text
         ]
         return "\n\n".join(parts)
+
+    def render_request(self, ctx: dict | None = None) -> tuple[str, str]:
+        ctx = {} if ctx is None else ctx
+        stable, local = [], []
+        for block in sorted(self._blocks, key=lambda block: block.priority):
+            text = block.render_block(ctx)
+            if text:
+                (local if block.request_local else stable).append(text)
+        if any(block.request_local for block in self._blocks):
+            stable.append(_REQUEST_CONTEXT_GUIDANCE)
+        return "\n\n".join(stable), "\n\n".join(local)
 
 
 # ── 预置块 ────────────────────────────────────────────────────────
@@ -115,7 +134,7 @@ def session_context_block(priority: int = 200) -> PromptBlock:
             "去睡等表述，一律以当前时间为准，不得从对话内容或记忆推断"
             "当前时刻。")
         return "\n".join(lines)
-    return PromptBlock("session_context", priority, render)
+    return PromptBlock("session_context", priority, render, request_local=True)
 
 
 def veda_slot_block(priority: int = 10) -> PromptBlock:
@@ -129,7 +148,8 @@ def memory_block(priority: int = 50) -> PromptBlock:
     ctx['memory_block'] 由 AgentLoop 在调用 LLM 前召回预取放入；
     无召回（键缺失或空串）时本块渲染为空。
     """
-    return PromptBlock("memory", priority, lambda ctx: ctx.get("memory_block") or "")
+    return PromptBlock("memory", priority, lambda ctx: ctx.get("memory_block") or "",
+                       request_local=True)
 
 
 def long_term_memory_block(priority: int = 30) -> PromptBlock:
@@ -177,4 +197,4 @@ def recent_shares_block(priority: int = 55) -> PromptBlock:
         return ("你最近主动分享给对方的记录（供理解追问与指代；"
                 "对话历史里这些是你的原话）：\n" + "\n".join(lines)
                 + "\n" + SHARE_FOLLOWUP_DISCIPLINE)
-    return PromptBlock("recent_shares", priority, render)
+    return PromptBlock("recent_shares", priority, render, request_local=True)

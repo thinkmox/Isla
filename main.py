@@ -15,6 +15,7 @@ from pathlib import Path
 from bus.events import InboundMessage
 from bus.queue import MessageBus
 from agent.compaction import CompactionConfig, CompactionManager, CompactionStore
+from agent.context_dehydration import DehydrationConfig
 from agent.config import Config
 from agent.consolidation import ProfileStore
 from agent.eventmail import EventMailStore
@@ -140,7 +141,9 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
     prompts.add(PromptBlock(
         "veda", 10, lambda ctx: render_persona(ctx),
     ))                                                       # priority 10：人格（最高）
-    prompts.add(PromptBlock("user_context_notice", 31, lambda ctx: ctx.get("user_context_notice", "")))
+    prompts.add(PromptBlock("user_context_notice", 31,
+                            lambda ctx: ctx.get("user_context_notice", ""),
+                            request_local=True))
     prompts.add(long_term_memory_block())                    # priority 30：MEMORY/SELF 长期档案
     prompts.add(memory_block())                              # priority 50：图记忆
     # meme 表情包（night25-meme-kernel）：meme_enabled 显式开启才装配
@@ -263,6 +266,17 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
         max_tokens=config.max_tokens,
         prompts=prompts,
         memory=memory,
+        context_projection_enabled=config.context_projection_enabled,
+        context_dehydration_enabled=config.context_dehydration_enabled,
+        conversation_isolation_enabled=config.conversation_isolation_enabled,
+        dehydration_config=DehydrationConfig(
+            high_watermark_tokens=config.dehydration_high_watermark_tokens,
+            low_target_tokens=config.dehydration_low_target_tokens,
+            hot_turns=config.dehydration_hot_turns,
+            hot_max_tokens=config.dehydration_hot_max_tokens,
+            single_msg_cap_tokens=config.dehydration_single_msg_cap_tokens,
+            tool_inline_max_tokens=config.tool_inline_max_tokens,
+        ),
         # compaction：水位参数来自 config 新键，checkpoint 默认 data/compaction.db
         compaction=CompactionManager(
             CompactionStore(),
@@ -271,6 +285,7 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
                 soft_limit_ratio=config.compaction_soft_limit_ratio,
                 keep_recent_tokens=config.compaction_keep_recent_tokens,
                 summary_max_tokens=config.compaction_summary_max_tokens,
+                min_saving_tokens=config.compaction_min_saving_tokens,
             ),
         ),
         consolidation=profile_store,

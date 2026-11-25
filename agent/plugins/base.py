@@ -34,19 +34,21 @@ class TurnHandle:
     """单回合插件交接柄：_process 在 user 消息追加与 seqs 对齐后构造。
 
     history/seqs 与 loop 内部平行字典同对象（transform_history 特权插件
-    就地改写，不换对象）；ctx 为本回合 prompt 注入 dict；reply 在
+    就地改写，不换对象）；isolated 回合使用本轮自己的平行列表。
+    ctx 为本回合 prompt 注入 dict；reply 在
     after_turn 阶段已填；scratch 为按插件 name 命名空间的每回合暂存区
     （分发时替换为当前插件自己的 dict，插件间互不可见，回合结束即弃）。
     """
 
     def __init__(self, *, msg, session_key: str, channel: str,
-                 history: list, seqs: list, ctx: dict) -> None:
+                 history: list, seqs: list, ctx: dict, isolated: bool = False) -> None:
         self.msg = msg
         self.session_key = session_key
         self.channel = channel
         self.history = history
         self.seqs = seqs
         self.ctx = ctx
+        self.isolated = isolated
         self.reply = None
         self._scratch_store: dict[str, dict] = {}
         self.scratch: dict = {}

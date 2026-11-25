@@ -38,7 +38,14 @@ from agent.plugins.builtin.memory_plugin import (
 )
 from agent.plugins.loader import PluginRegistry
 from agent.plugins.builtin.scheduler_plugin import _SOFT_DISABLED_TOOLS
-from agent.compaction import estimate_messages_tokens
+from agent.compaction import estimate_messages_tokens, estimate_tokens
+from agent.context_dehydration import (
+    DehydrationConfig,
+    HistoryDehydrator,
+    ReadToolArtifactTool,
+    ToolArtifactStore,
+    estimate_wire_tokens,
+)
 from agent.multimodal import build_user_content
 from agent.prompting import PromptAssembler
 from agent.provider import LLMProvider
@@ -263,6 +270,10 @@ class AgentLoop:
         history_gap_marker_minutes: int = 30,
         expression_ledger=None,
         settlement_coordinator=None,
+        context_projection_enabled: bool = False,
+        context_dehydration_enabled: bool = False,
+        conversation_isolation_enabled: bool = False,
+        dehydration_config: DehydrationConfig | None = None,
     ) -> None:
         self.bus = bus
         self.provider = provider
@@ -290,6 +301,14 @@ class AgentLoop:
         self._history: dict[str, list[dict]] = {}  # session_key → OpenAI messages
         # 与 _history 平行的事件 seq（None=非事件条目：摘要前置消息、工具消息）
         self._seqs: dict[str, list[int | None]] = {}
+        self._context_projection_enabled = context_projection_enabled
+        self._conversation_isolation_enabled = conversation_isolation_enabled
+        self._dehydrator = None
+        self._tool_artifacts = None
+        if context_dehydration_enabled:
+            self._dehydrator = HistoryDehydrator(dehydration_config)
+            self._tool_artifacts = ToolArtifactStore()
+            self.tools.register(ReadToolArtifactTool(self._tool_artifacts, current_turn_scope))
         # 插件注册表（night12 系统功能插件化）：内置四件由迁移步经 kwargs
         # 包装注册，外部插件经 register_plugin/load_external_plugins 注册
         # （不经构造器——本轮不新增构造器参数）。注册表空时全部分发点
@@ -302,7 +321,8 @@ class AgentLoop:
         self._idle_memory_breaker = MemoryBreaker()  # 无 memory 插件时兜底
         if compaction is not None:
             self.register_plugin(CompactionPlugin(
-                compaction, share_identity_of=self._share_expression_of_seq))
+                compaction, share_identity_of=self._share_expression_of_seq,
+                project_history=self._project_history if self._dehydrator is not None else None))
         if memory is not None:
             self._memory_plugin = MemoryPlugin(memory)
             self.register_plugin(self._memory_plugin)
@@ -512,13 +532,16 @@ class AgentLoop:
     # ── 私有方法 ──────────────────────────────────────────────────
 
     async def _process(self, msg: InboundMessage, on_delta=None) -> OutboundMessage:
+        if msg.metadata is None:
+            msg = replace(msg, metadata={})
         # 当前回合目标（§3.2）：ContextVar 每回合隔离（并发 handle_
         # message 各持范围）；实例属性保留供诊断/兼容读。
         self.current_channel = msg.channel
         self.current_chat_id = str(msg.chat_id or "")
         from agent.tools.user_background import active_user, background_budget
         background_token = background_budget.set(0)
-        user_token = active_user.set(None if msg.metadata.get('programmatic') else msg.channel+':'+msg.sender)
+        user_identity = None if msg.metadata.get("programmatic") else f"{msg.channel}:{msg.sender}"
+        user_token = active_user.set(user_identity)
         token = _turn_scope.set((msg.channel, str(msg.chat_id or "")))
         try:
             return await self._process_inner(msg, on_delta=on_delta)
@@ -547,14 +570,16 @@ class AgentLoop:
         # 剔除工具 schema，回复定向目标会话（user 事件行也以
         # programmatic_task 类别落库——本值在 user 追加点之前已算好）
         programmatic = bool((msg.metadata or {}).get("programmatic"))
+        isolated = self._conversation_isolation_enabled and programmatic
         history = self._history.get(msg.session_key)
         if history is None:
             # 新会话：从事件存储恢复历史，重启后会话仍在
             history, seqs = self._restore_history(
-                msg.channel, session_key=msg.session_key)
-            self._history[msg.session_key] = history
-            self._seqs[msg.session_key] = seqs
-            await self._lru_enforce(msg.session_key)
+                msg.channel, session_key=msg.session_key, remember_time=not isolated)
+            if not isolated:
+                self._history[msg.session_key] = history
+                self._seqs[msg.session_key] = seqs
+                await self._lru_enforce(msg.session_key)
             # 插件恢复钩子（night12）：checkpoint 前缀插入位置。与现行
             # _restore_history 语义一致：无事件存储时不重建、不分发。
             # checkpoint 按目标会话键精确匹配（§3.2：渠道级旧摘要不复
@@ -563,13 +588,18 @@ class AgentLoop:
                 await self._plugins.dispatch_on_restore(
                     msg.channel, history, seqs,
                     session_key=msg.session_key)
+        elif isolated:
+            history = list(history)
+            seqs = list(self._seqs.get(msg.session_key, ()))
         else:
             # 已跟踪会话：LRU 访问续期（移末尾）
             self._lru_touch(msg.session_key)
         # 分享对账（step2）：本回合 provider 输入组装前，把事件库中尚
         # 不在内存的已投递 assistant 事件（含刚成功发送的主动分享）按
         # seq 游标补入历史——回执与入站竞争、重启丢回执都由此兜底。
-        self._reconcile_delivered_shares(msg)
+        if not isolated:
+            self._reconcile_delivered_shares(msg)
+            seqs = self._seqs.setdefault(msg.session_key, [])
         # 多模态组装（night15-vision-kernel）：media 非空且开关开时
         # user content 以 build_user_content 结果（list）进 provider 消息；
         # 开关关或 media 空 → 现状路径逐字节（media 此前本就被忽略）。
@@ -582,11 +612,12 @@ class AgentLoop:
         # （纯图）不加锚不破「[图片]」占位契约。开关关 = 逐字节同旧
         # （基准仍记录，仅内部状态不可见）。
         now = time.time()
-        if self._history_time_markers_enabled and _nonempty_content(msg.content):
+        if not isolated and self._history_time_markers_enabled and _nonempty_content(msg.content):
             anchor = self._time_anchor_prefix(msg.session_key, msg.channel, now)
             if anchor:
                 msg = replace(msg, content=anchor + msg.content)
-        self._last_user_append[msg.session_key] = now
+        if not isolated:
+            self._last_user_append[msg.session_key] = now
         media = list(getattr(msg, "media", None) or [])
         user_event_text = msg.content
         if media and self._vision_enabled:
@@ -597,24 +628,31 @@ class AgentLoop:
                 user_event_text = "[图片]"
         else:
             user_content = msg.content
-        history.append({"role": "user", "content": user_content})
+        user_message = {"role": "user", "content": user_content}
+        history.append(user_message)
         # 事件类别（§3.1）：普通用户回合 vs 程序任务书（调度器/wake 注
         # 入的 programmatic 回合）——模型上下文读端按它分类，不再靠正
         # 文标题猜来源；chat_id 同行原子落库（真实目标，不是 sender 标
         # 识）。
-        stored_user = self._log_event(
-            msg.channel, "user", user_event_text,
-            chat_id=str(msg.chat_id or ""),
-            event_kind="programmatic_task" if programmatic else "user")
-        self._pad_seqs(msg.session_key, history)
+        stored_user = None
+        if not isolated:
+            stored_user = self._log_event(
+                msg.channel, "user", user_event_text,
+                chat_id=str(msg.chat_id or ""),
+                event_kind="programmatic_task" if programmatic else "user")
+        self._pad_seqs(seqs, history)
         if stored_user is not None:
-            self._seqs[msg.session_key][-1] = stored_user.seq
+            seqs[-1] = stored_user.seq
 
         # 插件回合分发点（night12）：transform_history（特权改写，compaction
         # 压缩门位置）→ before_turn（recall/档案预取注入 ctx 位置）。注册表
         # 空时全部 no-op。
         self._ensure_plugins_initialized()
-        ctx: dict = {"channel": msg.channel, "_trusted_user_identity": None if msg.metadata.get("programmatic") else msg.channel+":"+msg.sender, "_trusted_target": str(msg.chat_id or "")}
+        ctx: dict = {
+            "channel": msg.channel,
+            "_trusted_user_identity": None if programmatic else f"{msg.channel}:{msg.sender}",
+            "_trusted_target": str(msg.chat_id or ""),
+        }
         # 最近已投递分享背景（step3）：普通用户回合按当前目标提供简短
         # 已投递分享记录（供「什么意思」「这不是你发的吗」类追问承接
         # ——指代理解与发送史确认）；账本缺席/读失败 = 键缺席（块渲染
@@ -628,7 +666,7 @@ class AgentLoop:
                 logger.warning("最近分享读端失败（本回合无分享背景）: %s", e)
         turn = TurnHandle(
             msg=msg, session_key=msg.session_key, channel=msg.channel,
-            history=history, seqs=self._seqs.get(msg.session_key), ctx=ctx,
+            history=history, seqs=seqs, ctx=ctx, isolated=isolated,
         )
         await self._plugins.dispatch_transform_history(turn)
         await self._plugins.dispatch_before_turn(turn)
@@ -662,6 +700,7 @@ class AgentLoop:
         reply = await self._run_agent_loop(
             history, ctx=ctx, on_delta=on_delta, session_key=msg.session_key,
             programmatic=programmatic, on_thinking=think_sink,
+            turn=turn, active_message=user_message,
         )
         # P1 投递语义：programmatic 回合携带表达溯源键时透传出站（渠道
         # 分发按它产生统一回执）；provider 空回复/占位/中断截断/迭代耗
@@ -692,12 +731,21 @@ class AgentLoop:
                     outbound_media = [image]
                 logger.info("meme 装饰: tag=%s image=%s", meme_tag, image)
             reply = cleaned
-        self._pad_seqs(msg.session_key, history)
-        stored = self._log_event(
-            msg.channel, "assistant", reply, delivery_status="delivered",
-            chat_id=str(msg.chat_id or ""), event_kind="assistant")
+        self._pad_seqs(seqs, history)
+        stored = None
+        if not isolated:
+            stored = self._log_event(
+                msg.channel, "assistant", reply, delivery_status="delivered",
+                chat_id=str(msg.chat_id or ""), event_kind="assistant")
         if stored is not None:
-            self._seqs[msg.session_key][-1] = stored.seq
+            last = history[-1]
+            if last.get("role") == "assistant" and not last.get("tool_calls") and seqs[-1] is None:
+                seqs[-1] = stored.seq
+            else:
+                # Interrupts and iteration exhaustion can return a reply before
+                # the provider appends a final assistant message.
+                history.append({"role": "assistant", "content": reply})
+                seqs.append(stored.seq)
 
         # 插件回合收尾分发（night12）：turn.reply 已填（commit/计数触发
         # 位置）。注册表空时 no-op。
@@ -832,6 +880,7 @@ class AgentLoop:
         seqs = self._seqs.get(session_key)
         if history is None or seqs is None or seq in seqs:
             return False
+        self._pad_seqs(seqs, history)
         at = len(history)
         for i, known in enumerate(seqs):
             if known is not None and known > seq:
@@ -1187,6 +1236,9 @@ class AgentLoop:
         self._history.pop(msg.session_key, None)
         self._seqs.pop(msg.session_key, None)
         self._last_user_append.pop(msg.session_key, None)
+        self._clear_context_state(msg.session_key)
+        if self.compaction is not None:
+            self.compaction.on_evict(msg.session_key)
         logger.info("undo channel=%s deleted_seqs=%s（记忆未回滚）",
                     msg.channel, deleted)
         return commands_mod.undo_ok_text()
@@ -1207,10 +1259,17 @@ class AgentLoop:
             oldest = next(iter(self._history))
             for d in (self._history, self._seqs, self._last_user_append):
                 d.pop(oldest, None)
+            self._clear_context_state(oldest)
             await self._plugins.dispatch_on_session_evicted(oldest)
 
+    def _clear_context_state(self, session_key: str) -> None:
+        if self._dehydrator is not None:
+            self._dehydrator.on_evict(session_key)
+            channel, _, chat_id = session_key.partition(":")
+            self._tool_artifacts.clear_scope((channel, chat_id))
+
     def _restore_history(
-        self, channel: str, session_key: str | None = None,
+        self, channel: str, session_key: str | None = None, *, remember_time: bool = True,
     ) -> "tuple[list[dict], list[int | None]]":
         """恢复 (history, 平行 seqs)。checkpoint 恢复语义（已摘要事件
         截断 + 摘要前置消息前缀）经 on_restore 分发给特权插件处理
@@ -1247,7 +1306,7 @@ class AgentLoop:
             {"role": e.role, "content": e.text} for e in kept
         ]
         seqs: list[int | None] = [e.seq for e in kept]
-        if session_key is not None:
+        if session_key is not None and remember_time:
             for event in reversed(kept):
                 if event.role != "user" or not event.created_at:
                     continue
@@ -1293,11 +1352,10 @@ class AgentLoop:
             return f"[距上条消息 {hours} 小时 {minutes} 分]\n"
         return f"[距上条消息 {minutes} 分]\n"
 
-    def _pad_seqs(self, session_key: str, history: list[dict]) -> None:
+    @staticmethod
+    def _pad_seqs(seqs: list[int | None], history: list[dict]) -> None:
         """seqs 与 history 对齐：新增条目先记 None，事件 seq 由调用方回填。"""
-        seqs = self._seqs.setdefault(session_key, [])
-        while len(seqs) < len(history):
-            seqs.append(None)
+        seqs.extend([None] * (len(history) - len(seqs)))
 
     # _compaction_summarizer 已随迁 CompactionPlugin._summarizer（night12）。
 
@@ -1381,6 +1439,35 @@ class AgentLoop:
             )
         return self._fallback_provider_obj, self._fallback_model
 
+    def _project_history(self, turn: TurnHandle, active_start: int, *,
+                         request_overhead: int = 0, input_limit: int | None = None) -> list[dict]:
+        scope = turn.channel, str(turn.msg.chat_id or "")
+        store = self.session_store
+        resolve_event_ids = None
+        if store is not None and all(scope):
+            resolve_event_ids = lambda seqs: store.resolve_event_ids_by_seqs(*scope, seqs)
+        return self._dehydrator.project(
+            turn.history, session_key=turn.session_key, active_start=active_start,
+            seqs=turn.seqs, resolve_event_ids=resolve_event_ids,
+            request_overhead=request_overhead, input_limit=input_limit,
+            persist=not turn.isolated,
+        )
+
+    def _tool_result_for_history(self, name: str, arguments: dict, result: str) -> str:
+        if (self._tool_artifacts is None or not isinstance(result, str)
+                or name == ReadToolArtifactTool.name
+                or (name == "recall_history" and arguments.get("event_id") is not None)
+                or estimate_tokens(result) <= self._dehydrator.config.tool_inline_max_tokens):
+            return result
+        artifact_id = self._tool_artifacts.put(current_turn_scope(), result)
+        if artifact_id is None:
+            return result
+        return json.dumps({
+            "artifact_id": artifact_id, "total_chars": len(result),
+            "head": result[:900], "tail": result[-300:],
+            "note": f"完整输出请用 read_tool_artifact(artifact_id={artifact_id!r}, offset=0, limit=3000) 分页读取",
+        }, ensure_ascii=False)
+
     async def _run_agent_loop(
         self,
         history: list[dict],
@@ -1389,6 +1476,8 @@ class AgentLoop:
         session_key: str | None = None,
         programmatic: bool = False,
         on_thinking=None,
+        turn: TurnHandle | None = None,
+        active_message: dict | None = None,
     ) -> str:
         """迭代调用 LLM，直到无工具调用或达到上限。
 
@@ -1403,7 +1492,13 @@ class AgentLoop:
         """
         ctx = ctx or {}
         # system prompt 由组装块按 priority 渲染；未装配块时退回 provider 默认
-        system = self.prompts.render_system(ctx) if self.prompts is not None else None
+        system = None
+        local_text = ""
+        if self.prompts is not None:
+            if self._context_projection_enabled:
+                system, local_text = self.prompts.render_request(ctx)
+            else:
+                system = self.prompts.render_system(ctx)
         # 工具 schema：普通回合全量；programmatic 回合确定性剔除被剔名单
         tool_schemas = self.tools.get_schemas()
         if programmatic:
@@ -1411,6 +1506,35 @@ class AgentLoop:
                 s for s in tool_schemas
                 if s["function"]["name"] not in _SOFT_DISABLED_TOOLS
             ]
+        # Pin the request prefix once, including the local-context insertion.
+        # Tool continuations only extend the active suffix.
+        prefix = None
+        input_limit = None
+        if self._dehydrator is not None or self._context_projection_enabled:
+            if active_message is None:
+                active_message = next((m for m in reversed(history) if m.get("role") == "user"), None)
+            active_start = next(
+                (i for i, m in enumerate(history) if m is active_message), len(history))
+            local = ([{"role": "user", "content": "[本轮上下文资料]\n" + local_text}]
+                     if local_text else [])
+            projected = history
+            if self._dehydrator is not None and turn is not None:
+                window = (self.compaction.config.context_window_tokens if self.compaction is not None
+                          else self._pressure_window_tokens)
+                input_limit = window - self.max_tokens
+                projected = self._project_history(
+                    turn, active_start, request_overhead=estimate_wire_tokens(
+                        local, system=system, tools=tool_schemas),
+                    input_limit=input_limit,
+                )
+            prefix = projected[:active_start] + local
+
+        def request_messages() -> list[dict]:
+            if prefix is None:
+                # Isolated history shares message dictionaries with the source.
+                return [dict(m) for m in history] if turn is not None and turn.isolated else history
+            start = next((i for i, m in enumerate(history) if m is active_message), len(history))
+            return [dict(m) for m in (*prefix, *history[start:])]
         # 关键约束：仅当 provider 声明流式能力时才传 on_delta kwarg——
         # 非流式 provider（含既有全部 FakeProvider）不收到新参数，零改动
         chat_kwargs: dict = {}
@@ -1429,16 +1553,13 @@ class AgentLoop:
                 chat_kwargs["thinking_enabled"] = True
         accumulated = ""
         broke = False
-        # 上下文压力收尾门（night25-context-pressure）：每步工具执行后
-        # 估算上下文 tokens（复用 compaction 的 estimate_messages_tokens
-        # ——同源函数，不另造估算器），超阈值（window × ratio，等于不
-        # 触发）即置压力标志：下一轮为收尾请求——system 侧追加收尾指
-        # 令、不再提供工具 schema（收尾轮发起新工具调用在确定性上不可
-        # 能）；收尾轮结果照常走既有出站路径。与压缩门正交：compaction
-        # 在 turn 前（transform_history），pressure 在 turn 内步循环。
+        # 工具执行后按当前有效上下文估算压力。超阈值时，下一步追加
+        # 收尾指令并移除工具 schema。长对话压缩在 turn 前独立判断。
         under_pressure = False
         pressure_threshold = int(
             self._pressure_window_tokens * self._pressure_ratio)
+        if input_limit is not None:
+            pressure_threshold = min(pressure_threshold, input_limit)
         # 工具环路熔断（night15 loopguard）：回合内私有计数，键=
         # (tool_name, 规范化参数 json)；同键第 3 次调用不再执行，直接
         # 以 role=tool 错误串返回。跨回合不累计（局部变量，回合结束即
@@ -1457,7 +1578,7 @@ class AgentLoop:
                 )
                 eff_tools = []  # 收尾轮不再提供工具
             response = await self._chat_with_fallback(
-                history, eff_system, chat_kwargs, tools=eff_tools)
+                request_messages(), eff_system, chat_kwargs, tools=eff_tools)
             if (
                 not response.tool_calls
                 and not _nonempty_content(response.content)
@@ -1471,12 +1592,12 @@ class AgentLoop:
                     "role": "user", "content": _EMPTY_REPLY_REPAIR_PROMPT,
                 })
                 response = await self._chat_with_fallback(
-                    history, eff_system, chat_kwargs, tools=eff_tools)
+                    request_messages(), eff_system, chat_kwargs, tools=eff_tools)
 
             if response.tool_calls and not under_pressure:
                 # assistant 消息（含 tool_calls 字段）
                 accumulated += response.content or ""
-                history.append({
+                tool_exchange = [{
                     "role": "assistant",
                     "content": response.content,
                     "tool_calls": [
@@ -1490,33 +1611,33 @@ class AgentLoop:
                         }
                         for tc in response.tool_calls
                     ],
-                })
-                # 每个工具结果独立一条 role=tool 消息
-                for tc in response.tool_calls:
-                    logger.info(f"调用工具: {tc.name}  参数: {tc.arguments}")
-                    sig_key = (tc.name, json.dumps(tc.arguments, sort_keys=True))
-                    seen = tool_call_counts.get(sig_key, 0) + 1
-                    tool_call_counts[sig_key] = seen
-                    if seen >= 3:
-                        # 熔断：不执行，错误串照常占一次工具结果回合
-                        history.append({
-                            "role": "tool", "tool_call_id": tc.id,
-                            "content": (
-                                f"tool_loop_guard: 同参数重复调用已熔断"
-                                f"（{tc.name} 第 {seen} 次）"
-                            ),
-                        })
+                }]
+                # A share receipt can update history while a tool is running.
+                # Publish the call and its results together to keep them adjacent.
+                try:
+                    for tc in response.tool_calls:
+                        logger.info(f"调用工具: {tc.name}  参数: {tc.arguments}")
+                        sig_key = (tc.name, json.dumps(tc.arguments, sort_keys=True))
+                        seen = tool_call_counts.get(sig_key, 0) + 1
+                        tool_call_counts[sig_key] = seen
+                        if seen >= 3:
+                            result = f"tool_loop_guard: 同参数重复调用已熔断（{tc.name} 第 {seen} 次）"
+                        else:
+                            result = await self.tools.execute(tc.name, tc.arguments)
+                            result = self._tool_result_for_history(tc.name, tc.arguments, result)
+                        tool_exchange.append(
+                            {"role": "tool", "tool_call_id": tc.id, "content": result})
                         if self._interrupt_hit(session_key):
                             return accumulated + INTERRUPT_MARK
-                        continue
-                    result = await self.tools.execute(tc.name, tc.arguments)
-                    history.append({"role": "tool", "tool_call_id": tc.id, "content": result})
-                    if self._interrupt_hit(session_key):
-                        return accumulated + INTERRUPT_MARK
+                finally:
+                    history.extend(tool_exchange)
                 # 每步后压力估算（night25-context-pressure）：仅在本步
                 # 工具执行完毕后判定；开态才估算（关态路径零新增调用）
                 if self._pressure_enabled:
-                    pressure_tokens = estimate_messages_tokens(history)
+                    pressure_tokens = (
+                        estimate_wire_tokens(request_messages(), system=eff_system, tools=eff_tools)
+                        if self._dehydrator is not None else estimate_messages_tokens(history)
+                    )
                     if pressure_tokens > pressure_threshold:
                         under_pressure = True
                         logger.info(

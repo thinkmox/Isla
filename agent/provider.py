@@ -110,7 +110,7 @@ class LLMProvider:
         *,
         on_delta=None,
         on_thinking=None,
-        thinking_enabled=False,
+        thinking_enabled: bool | None = None,
         sleep=asyncio.sleep,
         max_attempts=_RETRY_MAX_ATTEMPTS,
     ) -> LLMResponse:
@@ -139,6 +139,8 @@ class LLMProvider:
             # 实测）；extra_body 是 SDK 官方的非标参数通道，服务端
             # JSON 语义不变
             extra_body["enable_thinking"] = True
+        elif thinking_enabled is False:
+            extra_body["thinking"] = {"type": "disabled"}
         kwargs["extra_body"] = extra_body
 
         # 请求建立阶段的瞬态重试（night11 r11-provider-retry）：重试边界

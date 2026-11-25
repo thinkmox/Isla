@@ -58,6 +58,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+from collections.abc import Iterable
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -481,6 +482,23 @@ class SessionStore:
         params.append(limit)
         rows = self._conn.execute(query, params).fetchall()
         return [self._row_to_msg(row) for row in reversed(rows)]
+
+    def resolve_event_ids_by_seqs(self, channel: str, chat_id: str,
+                                  seqs: Iterable[int]) -> dict[int, int]:
+        """Resolve event locators using the same target matching as load_history."""
+        target = str(chat_id or "")
+        target_sql = "chat_id = ?" if target else "(chat_id IS NULL OR chat_id = '')"
+        params = (channel, target) if target else (channel,)
+        requested = list(dict.fromkeys(seqs))
+        result = {}
+        for start in range(0, len(requested), 500):
+            batch = requested[start:start + 500]
+            placeholders = ", ".join("?" for _ in batch)
+            rows = self._conn.execute(
+                f"SELECT seq, id FROM events WHERE channel = ? AND {target_sql}"
+                f" AND seq IN ({placeholders})", (*params, *batch))
+            result.update(rows)
+        return result
 
     @staticmethod
     def _row_to_msg(row) -> OutboundMessage:

@@ -13,8 +13,11 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from dataclasses import dataclass, field, replace
+import time
+from collections import OrderedDict
+from dataclasses import dataclass, replace
 from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
 from typing import Callable
 
@@ -37,6 +40,7 @@ _SUMMARY_PROMPT = """压缩长对话历史为上下文摘要。
 
 摘要将替代被压缩的旧对话历史。只记录输入中已经出现的事实，不补充猜测；保留数值、名称、承诺，省略寒暄。
 保留事件的时间信息（绝对日期或 [今天]/[距上条消息] 标记原样保留）。
+- 严格区分用户本人事实与用户对助手的角色/语气设定（例如用户要求助手扮演某身份，属于交互设定，不得写入用户画像作为用户本人属性）。
 
 必须严格使用以下标题，不得增加或删减：
 ## 用户画像
@@ -55,6 +59,9 @@ class CompactionConfig:
     soft_limit_ratio: float = SOFT_LIMIT_RATIO
     keep_recent_tokens: int = KEEP_RECENT_TOKENS
     summary_max_tokens: int = SUMMARY_MAX_TOKENS
+    min_saving_tokens: int = 0
+    reject_truncated: bool = True
+    backoff_seconds: tuple[int, ...] = (120, 300, 900)
 
 
 @dataclass
@@ -117,10 +124,11 @@ def estimate_messages_tokens(messages: list[dict]) -> int:
     return total
 
 
-def should_compact(messages: list[dict], config: CompactionConfig) -> bool:
+def should_compact(messages: list[dict], config: CompactionConfig, *,
+                   estimate: Callable[[list[dict]], int] = estimate_messages_tokens) -> bool:
     """估算水位 >= soft_limit_ratio × context_window_tokens 时触发。"""
     threshold = config.soft_limit_ratio * config.context_window_tokens
-    return estimate_messages_tokens(messages) >= threshold
+    return estimate(messages) >= threshold
 
 
 _SCHEMA = """
@@ -291,9 +299,18 @@ class CompactionManager:
     provider 实现；离线测试注入 Fake。
     """
 
-    def __init__(self, store: CompactionStore, config: CompactionConfig | None = None) -> None:
+    def __init__(self, store: CompactionStore, config: CompactionConfig | None = None,
+                 *, clock: Callable[[], float] = time.monotonic) -> None:
         self.store = store
         self.config = config if config is not None else CompactionConfig()
+        self._clock = clock
+        self._failures: dict[tuple[str, str], OrderedDict[bytes, tuple[int, float]]] = {}
+        self._in_flight: set[tuple[tuple[str, str], bytes]] = set()
+
+    def on_evict(self, session_key: str) -> None:
+        for scope in list(self._failures):
+            if scope[1] == session_key:
+                self._failures.pop(scope)
 
     def latest(self, channel: str,
                session_key: str | None = None) -> CompactionCheckpoint | None:
@@ -307,13 +324,13 @@ class CompactionManager:
         """摘要前置消息（该消息不落事件存储，仅存在于内存 history）。"""
         return {"role": "user", "content": "[对话摘要]\n" + summary}
 
-    def _keep_count(self, history: list[dict]) -> int:
+    def _keep_count(self, history: list[dict],
+                    estimate: Callable[[list[dict]], int] = estimate_messages_tokens) -> int:
         """从尾向前累计估算 token，得出保留在 keep_recent_tokens 预算内的条数。"""
         kept_tokens = 0
         keep_count = 0
         for message in reversed(history):
-            kept_tokens += estimate_tokens(str(message.get("role", "")))
-            kept_tokens += estimate_tokens(str(message.get("content") or ""))
+            kept_tokens += estimate([message])
             keep_count += 1
             if kept_tokens >= self.config.keep_recent_tokens:
                 break
@@ -337,6 +354,10 @@ class CompactionManager:
         seqs: "list[int | None] | None" = None,
         session_key: str = "",
         share_identity_of: "Callable[[str, int], str | None] | None" = None,
+        *,
+        projected_history: list[dict] | None = None,
+        estimate: Callable[[list[dict]], int] = estimate_messages_tokens,
+        active_start: int | None = None,
     ) -> list[dict]:
         """水位超限时压缩 history 并落盘 checkpoint；未触发则原样返回。
 
@@ -359,28 +380,74 @@ class CompactionManager:
         合不推进，下回合以新状态重试）——绝不按调用前的 n 对调用后变
         化的列表盲目切片。
         """
-        if not should_compact(history, self.config):
+        effective = history if projected_history is None else projected_history
+        if not should_compact(effective, self.config, estimate=estimate):
             return history
-        keep_count = self._keep_count(history)
-        if keep_count >= len(history):
-            # 尾部预算已覆盖全部历史，无旧内容可压缩
+        n = len(history) - self._keep_count(effective, estimate)
+        if active_start is not None:
+            n = min(n, active_start)
+        if n <= 0:
             return history
-        n = len(history) - keep_count
-        to_summarize = history[:n]
+
+        prev = self.store.latest(channel, session_key=session_key or "")
+        bounds = [int(s) for s in (seqs or [])[:n] if s is not None]
+        if prev is not None and not any(seq > prev.source_from_seq for seq in bounds):
+            return history
+        max_bound_seq = max(bounds, default=source_from_seq)
+        source_from_seq = max(prev.source_from_seq if prev else 0, max_bound_seq)
+
+        to_summarize = []
+        for message in history[:n]:
+            content = message.get("content")
+            if projected_history is not None and isinstance(content, list):
+                text = "\n".join(
+                    str(part.get("text") or "") for part in content
+                    if isinstance(part, dict) and part.get("type") == "text")
+                message = dict(message, content=text)
+            to_summarize.append(message)
+        prompt = build_summary_prompt(to_summarize)
+        digest = sha256()
+        digest.update(prompt.encode("utf-8", errors="surrogatepass"))
+        digest.update(repr((seqs or [])[:n]).encode("ascii"))
+        fingerprint = digest.digest()
+        scope = (channel, session_key or "")
+        pending = (scope, fingerprint)
+        failures = self._failures.get(scope)
+        attempts, ready_at = failures.get(fingerprint, (0, 0.0)) if failures else (0, 0.0)
+        if pending in self._in_flight or (attempts and self._clock() < ready_at):
+            return history
+        if (self.config.min_saving_tokens > 0
+                and estimate(effective[:n]) < self.config.min_saving_tokens):
+            return history
+
         snapshot = list(history)
         snapshot_seqs = list(seqs) if seqs is not None else None
-        if seqs is not None and len(seqs) == len(history):
-            bounds = [s for s in seqs[:n] if s is not None]
-            if bounds:
-                source_from_seq = int(bounds[-1])
-        summary = str(await summarize(build_summary_prompt(to_summarize))).strip()
+        self._in_flight.add(pending)
+
+        def back_off() -> None:
+            schedule = self.config.backoff_seconds
+            if schedule:
+                failures = self._failures.setdefault(scope, OrderedDict())
+                delay = schedule[min(attempts, len(schedule) - 1)]
+                failures[fingerprint] = (attempts + 1, self._clock() + delay)
+                failures.move_to_end(fingerprint)
+                if len(failures) > 32:
+                    failures.popitem(last=False)
+
+        try:
+            summary = str(await summarize(prompt) or "").strip()
+        except Exception:
+            back_off()
+            raise
+        finally:
+            self._in_flight.discard(pending)
         if not summary:
-            # 摘要为空不落盘、不替换，保持原历史（下轮再试）
+            back_off()
             return history
-        if seqs is not None and (
-                len(history) != len(snapshot)
+        if (len(history) != len(snapshot)
                 or seqs != snapshot_seqs
-                or any(a is not b for a, b in zip(history, snapshot))):
+                or any(a is not b for a, b in zip(history, snapshot))
+                or self.store.latest(channel, session_key=session_key or "") != prev):
             # 摘要期间历史被并发修改（回执注入等）：本回合放弃压缩，
             # 原样返回完整历史（下回合重试）——摘要输入、覆盖集合与
             # 实际移除前缀的一致性优先于压缩及时性
@@ -390,23 +457,24 @@ class CompactionManager:
         # pending 分享不在此列，之后 delivered 仍可由对账补入）；
         # share 表达身份走精确集合（covered_expression_ids，设计二：
         # seq 集合不再作为分享回执准入的唯一依据）。
-        prev = self.store.latest(channel, session_key=session_key or "")
+        prefix = self.summary_prefix_message(summary)
+        saving = estimate(effective[:n]) - estimate([prefix])
+        if saving <= 0 or saving < self.config.min_saving_tokens:
+            back_off()
+            return history
         covered = set(prev.covered_seqs) if prev is not None else set()
         covered_exprs = (set(prev.covered_expression_ids)
                          if prev is not None else set())
-        if seqs is not None and len(seqs) == len(history):
-            covered.update(int(s) for s in seqs[:n] if s is not None)
-            if share_identity_of is not None:
-                for s in seqs[:n]:
-                    if s is None:
-                        continue
-                    try:
-                        expr = share_identity_of(channel, int(s))
-                    except Exception:
-                        expr = None
-                    if expr:
-                        covered_exprs.add(str(expr))
-        self.store.save(CompactionCheckpoint(
+        covered.update(bounds)
+        if share_identity_of is not None:
+            for seq in bounds:
+                try:
+                    expr = share_identity_of(channel, seq)
+                except Exception:
+                    expr = None
+                if expr:
+                    covered_exprs.add(str(expr))
+        checkpoint = CompactionCheckpoint(
             channel=channel,
             summary=summary,
             source_from_seq=source_from_seq,
@@ -416,6 +484,14 @@ class CompactionManager:
             session_key=str(session_key or ""),
             covered_seqs=tuple(sorted(covered)),
             covered_expression_ids=tuple(sorted(covered_exprs)),
-            coverage_version=1 if share_identity_of is not None else 0,
-        ))
-        return [self.summary_prefix_message(summary)] + history[n:]
+            coverage_version=1 if share_identity_of is not None else (
+                prev.coverage_version if prev is not None else 0),
+        )
+        try:
+            self.store.save(checkpoint)
+        except Exception:
+            back_off()
+            raise
+        if failures is not None:
+            failures.pop(fingerprint, None)
+        return [prefix] + history[n:]

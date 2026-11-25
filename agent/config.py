@@ -104,11 +104,22 @@ class Config:
     # 可能被分享）；0/负 = 不滞留（校验特例同 wake_daily_cap）；默认
     # 24 与原常数 CONTENT_MIN_RESIDENCE_HOURS 一致（零回归）
     wake_residence_hours: int = 24
-    # compaction（长对话压缩）：均有默认，数值参考
+    # 长对话请求投影、脱水和程序回合隔离
+    context_projection_enabled: bool = True
+    context_dehydration_enabled: bool = True
+    conversation_isolation_enabled: bool = True
+    dehydration_high_watermark_tokens: int = 14_000
+    dehydration_low_target_tokens: int = 6_000
+    dehydration_hot_turns: int = 4
+    dehydration_hot_max_tokens: int = 6_500
+    dehydration_single_msg_cap_tokens: int = 4_000
+    tool_inline_max_tokens: int = 3_500
+    # 长对话压缩。配置文件关闭脱水时，未指定的参数回退到旧默认值。
     context_window_tokens: int = 32768
     compaction_soft_limit_ratio: float = 0.74
-    compaction_keep_recent_tokens: int = 20000
-    compaction_summary_max_tokens: int = 8192
+    compaction_keep_recent_tokens: int = 10_000
+    compaction_summary_max_tokens: int = 2048
+    compaction_min_saving_tokens: int = 4000
     # Markdown 整理：每 K 个完成回合触发一次（0 或负数 = 不触发）
     consolidation_every_turns: int = 10
     consolidation_max_tokens: int = 8192
@@ -344,6 +355,7 @@ class Config:
         # base_url 优先级：显式配置 > 内置预设 > None（Anthropic 不需要）
         base_url = data.get("base_url") or _PRESETS.get(provider)
 
+        dehydration_enabled = data.get("context_dehydration_enabled", True)
         return cls(
             provider=provider,
             model=data["model"],
@@ -382,8 +394,25 @@ class Config:
             wake_residence_hours=data.get("wake_residence_hours", 24),
             context_window_tokens=data.get("context_window_tokens", 32768),
             compaction_soft_limit_ratio=data.get("compaction_soft_limit_ratio", 0.74),
-            compaction_keep_recent_tokens=data.get("compaction_keep_recent_tokens", 20000),
-            compaction_summary_max_tokens=data.get("compaction_summary_max_tokens", 8192),
+            context_projection_enabled=data.get("context_projection_enabled", True),
+            context_dehydration_enabled=dehydration_enabled,
+            conversation_isolation_enabled=data.get("conversation_isolation_enabled", True),
+            dehydration_high_watermark_tokens=data.get(
+                "dehydration_high_watermark_tokens", cls.dehydration_high_watermark_tokens),
+            dehydration_low_target_tokens=data.get(
+                "dehydration_low_target_tokens", cls.dehydration_low_target_tokens),
+            dehydration_hot_turns=data.get("dehydration_hot_turns", cls.dehydration_hot_turns),
+            dehydration_hot_max_tokens=data.get(
+                "dehydration_hot_max_tokens", cls.dehydration_hot_max_tokens),
+            dehydration_single_msg_cap_tokens=data.get(
+                "dehydration_single_msg_cap_tokens", cls.dehydration_single_msg_cap_tokens),
+            tool_inline_max_tokens=data.get("tool_inline_max_tokens", cls.tool_inline_max_tokens),
+            compaction_keep_recent_tokens=data.get(
+                "compaction_keep_recent_tokens", cls.compaction_keep_recent_tokens if dehydration_enabled else 20_000),
+            compaction_summary_max_tokens=data.get(
+                "compaction_summary_max_tokens", cls.compaction_summary_max_tokens if dehydration_enabled else 8192),
+            compaction_min_saving_tokens=data.get(
+                "compaction_min_saving_tokens", cls.compaction_min_saving_tokens if dehydration_enabled else 0),
             consolidation_every_turns=data.get("consolidation_every_turns", 10),
             consolidation_max_tokens=data.get("consolidation_max_tokens", 8192),
             web_host=data.get("web_host", "127.0.0.1"),
@@ -502,6 +531,8 @@ _BOOL_KEYS = (
     "expression_v2_enabled", "affect_enabled", "pace_shadow",
     "self_state_enabled", "natural_expression_enabled",
     "history_time_markers_enabled",
+    "context_projection_enabled", "context_dehydration_enabled",
+    "conversation_isolation_enabled",
 )
 # 正整数键（consolidation_every_turns / wake_daily_cap /
 # wake_serendipity_every / schedule_cooldown_seconds /
@@ -513,6 +544,9 @@ _INT_KEYS = (
     "max_tokens", "max_iterations", "embedding_dimensions",
     "telegram_poll_timeout", "web_port", "context_window_tokens",
     "compaction_keep_recent_tokens", "compaction_summary_max_tokens",
+    "compaction_min_saving_tokens", "dehydration_high_watermark_tokens",
+    "dehydration_low_target_tokens", "dehydration_hot_turns",
+    "dehydration_hot_max_tokens", "dehydration_single_msg_cap_tokens", "tool_inline_max_tokens",
     "consolidation_every_turns", "consolidation_max_tokens", "delivery_delta_bytes",
     "schedule_cooldown_seconds", "schedule_daily_cap", "wake_daily_cap",
     "subagent_max_active", "context_pressure_window_tokens",
@@ -572,6 +606,9 @@ def _validate(data: dict) -> None:
             if isinstance(v, bool) or not isinstance(v, int):
                 errors.append(
                     f"config.{key} 期望 int，实际 {type(v).__name__}")
+            elif key == "compaction_min_saving_tokens":
+                if v < 0:
+                    errors.append(f"config.{key} 期望非负整数，实际 {v!r}")
             elif (key not in ("consolidation_every_turns", "wake_daily_cap",
                               "wake_serendipity_every",
                               "schedule_cooldown_seconds",
