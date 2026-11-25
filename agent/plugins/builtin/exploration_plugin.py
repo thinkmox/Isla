@@ -3,7 +3,7 @@
 把 night27 的「定时器决定搜什么」倒转为「意图决定搜什么」（PLAN-
 subjective-exploration §2）：
 
-- before_turn：读 turn.history + 装配闭包（记忆读端/SELF 读端由
+- post_turn（同步模式用 before_turn）：读 turn.history + 装配闭包（记忆读端/SELF 读端由
   main 注入，未完成探索/上次反思读端读 ExplorationStore）→ 意图
   提案评估（独立 system 提示词 LLM 结构化任务）→ 解析通过才创建
   intent 并完成批准决策。无明确问题=零动作零日志噪音（宁缺毋滥）；
@@ -59,7 +59,8 @@ from agent.expression_delivery import (
     STATUS_GENERATION_FAILED,
     ExpressionDeliveryLedger,
 )
-from agent.plugins.base import Plugin, PluginContext, TurnHandle
+from agent.history_terms import strip_turn_anchors
+from agent.plugins.base import Plugin, PluginContext, TurnHandle, chat_structured
 from agent.plugins.builtin.wake_plugin import (
     EVALUATE_INTERVAL_MINUTES,
     WakePlugin,
@@ -203,7 +204,7 @@ def parse_exploration_query(text: str) -> dict | None:
 
 
 class ExplorationPlugin(Plugin):
-    """探索插件：before_turn 意图提案 + start 唤醒循环 + 分享治理面。"""
+    """探索插件：回合意图提案 + start 唤醒循环 + 分享治理面。"""
 
     name = "exploration"
 
@@ -232,6 +233,7 @@ class ExplorationPlugin(Plugin):
                  recall_readend: Optional[Callable[[list], str]] = None,
                  settlement_coordinator=None,
                  interest_search=None,
+                 defer_to_post_turn: bool = False,
                  ) -> None:
         if share_mode not in ("active", "passive"):
             raise ValueError(
@@ -250,6 +252,7 @@ class ExplorationPlugin(Plugin):
         self._store_path = "data/exploration.db"  # 惰性缺省路径
         self._service = service
         self._interest_search = interest_search
+        self.defer_to_post_turn = defer_to_post_turn
         self._clock = clock
         self._loop_interval_s = float(loop_interval_s)
         # 装配闭包读端（main 注入；fail-open 读失败为空段）
@@ -312,7 +315,7 @@ class ExplorationPlugin(Plugin):
         self._task: asyncio.Task | None = None
         self._terminated = False
 
-    # ── 生命周期（契约 v1.1：before_turn + start，零新钩子） ─────
+    # ── 生命周期 ────────────────────────────────────────────────
 
     def initialize(self, ctx: PluginContext) -> None:
         self._ctx = ctx
@@ -387,7 +390,7 @@ class ExplorationPlugin(Plugin):
             return start <= tod < end
         return tod >= start or tod < end
 
-    # ── before_turn：意图提案评估 ────────────────────────────────
+    # ── 回合意图提案评估 ────────────────────────────────────────
 
     # ── night29 affect 面（情绪埋点/决策日志/pace 上限消费） ────
 
@@ -452,6 +455,14 @@ class ExplorationPlugin(Plugin):
         return cap
 
     async def before_turn(self, turn: TurnHandle) -> None:
+        if not self.defer_to_post_turn:
+            await self._try_evaluate_proposal(turn)
+
+    async def post_turn(self, turn: TurnHandle) -> None:
+        if self.defer_to_post_turn:
+            await self._try_evaluate_proposal(turn)
+
+    async def _try_evaluate_proposal(self, turn: TurnHandle) -> None:
         try:
             await self._evaluate_proposal(turn)
         except Exception as e:
@@ -460,6 +471,9 @@ class ExplorationPlugin(Plugin):
                 e, exc_info=True)
 
     async def _evaluate_proposal(self, turn: TurnHandle) -> None:
+        metadata = getattr(turn.msg, "metadata", None) or {}
+        if turn.isolated or metadata.get("programmatic"):
+            return
         if self._ctx is None:
             return
         prompt = build_intent_proposal_prompt(
@@ -468,10 +482,11 @@ class ExplorationPlugin(Plugin):
             unfinished_explorations=self._unfinished_text(),
             self_interests=self._safe_read(self._self_reader),
             last_reflection=self._last_reflection_text())
-        response = await self._ctx.provider.chat(
+        response = await chat_structured(
+            self._ctx.provider,
             messages=[{"role": "user", "content": prompt}],
             tools=[], model=self._ctx.model,
-            max_tokens=self._ctx.max_tokens,
+            max_tokens=min(int(self._ctx.max_tokens or 512), 512),
             system=INTENT_PROPOSAL_SYSTEM)
         proposal = parse_intent_proposal(response.content or "")
         if proposal is None:
@@ -499,18 +514,35 @@ class ExplorationPlugin(Plugin):
                     proposal["track"], action, proposal["question"])
 
     def _conversation_summary(self, turn: TurnHandle) -> str:
-        """当前对话摘要：history 最近 12 条（user/assistant 交替）。"""
+        """从最近的用户与助手消息取最多 8 条、总计最多 1600 字符。"""
         lines = []
-        for item in list(turn.history or [])[-12:]:
+        total_chars = 0
+        found_user = False
+        for item in reversed(turn.history or []):
             if isinstance(item, dict):
                 role, content = item.get("role", ""), item.get("content", "")
             else:
                 role = getattr(item, "role", "")
                 content = getattr(item, "content", "")
-            text = " ".join(str(content or "").split())
-            if text:
-                lines.append(f"{role}: {text}")
-        return "\n".join(lines)
+            if role not in {"user", "assistant"}:
+                continue
+            original = str(content or "").lstrip()
+            cleaned = strip_turn_anchors(original).lstrip()
+            if cleaned.startswith("[对话摘要]"):
+                continue
+            text = " ".join((cleaned or original).split())
+            if not text:
+                continue
+            limit = 600 if role == "user" and not found_user else 280
+            found_user = found_user or role == "user"
+            line = f"{role}: {text[:limit]}"
+            total_chars += len(line) + bool(lines)
+            if total_chars > 1600:
+                break
+            lines.append(line)
+            if len(lines) == 8:
+                break
+        return "\n".join(reversed(lines))
 
     @staticmethod
     def _safe_read(reader) -> str:
@@ -704,10 +736,11 @@ class ExplorationPlugin(Plugin):
         if self._ctx is not None:
             prompt = build_reflection_prompt(intent, evidence,
                                              self._min_evidence)
-            response = await self._ctx.provider.chat(
+            response = await chat_structured(
+                self._ctx.provider,
                 messages=[{"role": "user", "content": prompt}],
                 tools=[], model=self._ctx.model,
-                max_tokens=self._ctx.max_tokens,
+                max_tokens=min(int(self._ctx.max_tokens or 1024), 1024),
                 system=REFLECTION_SYSTEM)
             parsed = parse_reflection(response.content or "")
         if parsed is None:
@@ -904,10 +937,11 @@ class ExplorationPlugin(Plugin):
         decision = None
         if self._ctx is not None:
             prompt = build_share_prompt(intent, finalized)
-            response = await self._ctx.provider.chat(
+            response = await chat_structured(
+                self._ctx.provider,
                 messages=[{"role": "user", "content": prompt}],
                 tools=[], model=self._ctx.model,
-                max_tokens=self._ctx.max_tokens,
+                max_tokens=min(int(self._ctx.max_tokens or 1024), 1024),
                 system=SHARE_DECISION_SYSTEM)
             decision = parse_share_decision(response.content or "")
         if decision is None:
@@ -1483,10 +1517,11 @@ class ExplorationPlugin(Plugin):
         if self._ctx is None:
             return None
         prompt = build_query_prompt(intent)
-        response = await self._ctx.provider.chat(
+        response = await chat_structured(
+            self._ctx.provider,
             messages=[{"role": "user", "content": prompt}],
             tools=[], model=self._ctx.model,
-            max_tokens=self._ctx.max_tokens, system=(
+            max_tokens=256, system=(
                 '依据探索问题生成开放网页搜索词，允许查原始资料，不限内容平台。'
                 '只输出<exploration_query>块，其中query和reason各一行。'
                 if self._interest_search is not None else QUERY_SYSTEM))

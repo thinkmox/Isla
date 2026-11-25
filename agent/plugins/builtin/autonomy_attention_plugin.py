@@ -6,7 +6,7 @@ import logging
 from datetime import datetime
 from agent.autonomy import clip, token_bound
 from agent.autonomy_attention import current_attention
-from agent.plugins.base import Plugin
+from agent.plugins.base import Plugin, chat_structured
 
 logger=logging.getLogger(__name__)
 
@@ -51,11 +51,13 @@ SYSTEM = (
 class AutonomyAttentionPlugin(Plugin):
     name='autonomy_attention'
 
-    def __init__(self, profile, states, *, updates_enabled=False):
+    def __init__(self, profile, states, *, updates_enabled=False,
+                 defer_to_post_turn: bool = False):
         self.profile=profile
         self.store=profile.authority
         self.states=states
         self.updates_enabled=updates_enabled
+        self.defer_to_post_turn = defer_to_post_turn
         self._selection_lock=asyncio.Lock()
 
     def initialize(self,ctx):
@@ -85,11 +87,19 @@ class AutonomyAttentionPlugin(Plugin):
         eid=self.store.record(source='chat',trace=str(msg.metadata.get('message_id') or f'{turn.session_key}:{msg.timestamp.isoformat()}'),material=f'chat:{material}',body=msg.content,happened=now)
         from agent.autonomy_boundary import apply_delivery_boundary
         apply_delivery_boundary(self.store,msg,eid)
-        await self.select(eid,'chat',msg.content,now)
-        # Snapshot after the decision, before this turn's response is generated.
+        if self.defer_to_post_turn:
+            turn.scratch['pending_select'] = (eid, msg.content, now)
+        else:
+            await self.select(eid, 'chat', msg.content, now)
         text,report=self.profile.persona_context(now)
         turn.ctx['autonomy_persona']=text
         turn.ctx['autonomy_budget_report']=report
+
+    async def post_turn(self, turn):
+        pending = turn.scratch.pop('pending_select', None)
+        if pending is not None:
+            eid, content, now = pending
+            await self.select(eid, 'chat', content, now)
 
     async def select(self,eid,source,body,now):
         async with self._selection_lock:
@@ -124,7 +134,9 @@ class AutonomyAttentionPlugin(Plugin):
                 request['message']=clip(request['message'],max(0,token_bound(request['message'])-16))
             with self.store.connect() as db:
                 db.execute("INSERT INTO audit(action,payload) VALUES('attention_context_budget',?)",(json.dumps(dict(experience_id=eid,**budget_report)),))
-            response=await self.ctx.provider.chat(messages=[dict(role='user',content=serialized())],tools=[],model=self.ctx.model,max_tokens=4096,system=SYSTEM)
+            response = await chat_structured(
+                self.ctx.provider, messages=[dict(role='user', content=serialized())],
+                tools=[], model=self.ctx.model, max_tokens=512, system=SYSTEM)
             if getattr(response,'finish_reason',None)=='length':
                 raise ValueError('truncated immediate decision')
             draft=json.loads(response.content)
@@ -146,11 +158,13 @@ class AutonomyAttentionPlugin(Plugin):
                     conflict_check=dict(fingerprint=fingerprint,verdict=correction.get('conflict_verdict')))
             with self.store.connect() as db:
                 db.execute("UPDATE attention_observations SET outcome='applied' WHERE experience_id=?",(eid,))
-        except Exception:
+        except (Exception, asyncio.CancelledError) as exc:
             # SQLite RAISE leaves the statement transaction open on the legacy connection.
             self.states._conn.rollback()
             with self.store.connect() as db:
                 db.execute("UPDATE attention_observations SET outcome='failed' WHERE experience_id=?",(eid,))
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             logger.warning('immediate attention decision skipped',exc_info=True)
     def apply(self,draft,eid,message,now,existing,*,origin='conversation'):
         if not isinstance(draft,dict):raise ValueError('invalid attention draft')

@@ -24,7 +24,7 @@ PYTHON = "/opt/isla/.venv/bin/python"
 STAGE_PREFIX = "/tmp/isla-context-dehydration-"
 BACKUP_PREFIX = "/opt/isla/deployment-backups/context-dehydration-"
 DEFAULT_OUT_DIR = ".deploy-artifacts/context-dehydration"
-BASELINE_REV = "6361a50"
+BASELINE_REV = "2debfe79b8a79b39c8a7ebd56a2832aca3efe046"
 QQBOT = "isla-qqbot"
 FEEDS = "isla-feeds"
 STAMP_PATTERN = r"[0-9]{8}T[0-9]{12}Z"
@@ -32,32 +32,41 @@ STAMP_PATTERN = r"[0-9]{8}T[0-9]{12}Z"
 MODIFIED_FILES = (
     "agent/compaction.py",
     "agent/config.py",
+    "agent/context_dehydration.py",
+    "agent/history_terms.py",
     "agent/loop.py",
     "agent/memory/engine.py",
+    "agent/memory_gate.py",
     "agent/plugins/base.py",
+    "agent/plugins/builtin/autonomy_attention_plugin.py",
+    "agent/plugins/builtin/autonomy_plugin.py",
     "agent/plugins/builtin/compaction_plugin.py",
     "agent/plugins/builtin/consolidation_plugin.py",
+    "agent/plugins/builtin/exploration_plugin.py",
     "agent/plugins/builtin/memory_plugin.py",
+    "agent/plugins/builtin/user_context_plugin.py",
+    "agent/plugins/loader.py",
     "agent/prompting.py",
     "agent/provider.py",
     "agent/session_store.py",
     "agent/tools/history_recall.py",
     "config.example.json",
     "main.py",
+    "tests/test_context_dehydration.py",
+    "tests/test_memory_gate.py",
 )
-CODE_FILES = MODIFIED_FILES + (
-    "agent/context_dehydration.py",
-    "agent/history_terms.py",
-    "agent/memory_gate.py",
+ADDITIVE_FILES = ("tests/test_sidecar_optimization.py",)
+TEST_FILES = (
+    "tests/test_context_dehydration.py", "tests/test_memory_gate.py", *ADDITIVE_FILES,
 )
-TEST_FILES = ("tests/test_context_dehydration.py", "tests/test_memory_gate.py")
-ADDITIVE_FILES = CODE_FILES[len(MODIFIED_FILES):] + TEST_FILES
-RELEASE_FILES = CODE_FILES + TEST_FILES
+CODE_FILES = tuple(name for name in MODIFIED_FILES if name not in TEST_FILES)
+RELEASE_FILES = MODIFIED_FILES + ADDITIVE_FILES
 STAGE_SUPPORT_FILES = ("tools/context_dehydration_eval.py",)
 REQUIRED_TESTS = TEST_FILES + ("tests/test_compaction_core.py", "tests/test_compaction_loop.py")
 STAGE_TESTS = REQUIRED_TESTS + (
     "tests/test_memory_config_wiring.py",
     "tests/test_night11_scenarios.py",
+    "tests/test_night28_exploration_plugin.py",
     "tests/test_shell_gate.py",
 )
 STAGE_DIRS = ("agent", "bus", "channels", "feeds", "prompts", "skills",
@@ -297,6 +306,22 @@ try:
         sys.exit(24)
     if loop.compaction.config.min_saving_tokens != 4000:
         sys.exit(25)
+    if loop._sidecar_async_enabled is not True:
+        sys.exit(26)
+    plugins = {plugin.name: plugin for plugin in loop._plugins.plugins}
+    attention = plugins.get("autonomy_attention")
+    if attention is not None and attention.defer_to_post_turn is not True:
+        sys.exit(27)
+    exploration = plugins.get("exploration")
+    if exploration is not None:
+        if exploration.defer_to_post_turn is not True:
+            sys.exit(28)
+        user_context_mode = getattr(loop.consolidation, "user_context_mode", "off")
+        if user_context_mode == "active" and exploration._memory_reader() != "":
+            sys.exit(29)
+    user_context = plugins.get("user_context")
+    if user_context is not None and user_context.fast_gate_enabled is not True:
+        sys.exit(30)
 finally:
     try:
         loop.stop()
@@ -337,7 +362,9 @@ def run_smoke(stage, config_data):
                                cwd=stage, script=SMOKE_SCRIPT.encode(), timeout=120)
         except ReleaseError as exc:
             raise ReleaseError(f"{exc} (21 projection, 22 dehydration, 23 isolation, "
-                               "24 memory gate, 25 compaction minimum of 4000)") from None
+                               "24 memory gate, 25 compaction minimum of 4000, "
+                               "26 sidecar async, 27 attention deferral, 28 exploration "
+                               "deferral, 29 active-mode memory input, 30 user context gate)") from None
     finally:
         config_path.unlink(missing_ok=True)
         for name in ("data", "memory"):

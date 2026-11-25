@@ -118,6 +118,15 @@ class PluginRegistry:
                     f"插件 {plugin.name} after_turn 异常（跳过本钩子）: {e}",
                     exc_info=True)
 
+    async def dispatch_post_turn(self, turn: TurnHandle) -> None:
+        for plugin in self._plugins:
+            try:
+                turn.scratch = turn.scratch_for(plugin.name)
+                await plugin.post_turn(turn)
+            except Exception as e:
+                logger.warning("插件 %s post_turn 异常: %s", plugin.name, e,
+                               exc_info=True)
+
     async def dispatch_on_error(self, msg, exc: BaseException) -> None:
         for plugin in self._plugins:
             try:

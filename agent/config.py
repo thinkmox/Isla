@@ -109,6 +109,7 @@ class Config:
     memory_gate_enabled: bool = True
     context_dehydration_enabled: bool = True
     conversation_isolation_enabled: bool = True
+    sidecar_async_enabled: bool = True
     dehydration_high_watermark_tokens: int = 14_000
     dehydration_low_target_tokens: int = 6_000
     dehydration_hot_turns: int = 4
@@ -399,6 +400,7 @@ class Config:
             memory_gate_enabled=data.get("memory_gate_enabled", True),
             context_dehydration_enabled=dehydration_enabled,
             conversation_isolation_enabled=data.get("conversation_isolation_enabled", True),
+            sidecar_async_enabled=data.get("sidecar_async_enabled", True),
             dehydration_high_watermark_tokens=data.get(
                 "dehydration_high_watermark_tokens", cls.dehydration_high_watermark_tokens),
             dehydration_low_target_tokens=data.get(
@@ -534,7 +536,7 @@ _BOOL_KEYS = (
     "self_state_enabled", "natural_expression_enabled",
     "history_time_markers_enabled",
     "context_projection_enabled", "context_dehydration_enabled", "memory_gate_enabled",
-    "conversation_isolation_enabled",
+    "conversation_isolation_enabled", "sidecar_async_enabled",
 )
 # 正整数键（consolidation_every_turns / wake_daily_cap /
 # wake_serendipity_every / schedule_cooldown_seconds /

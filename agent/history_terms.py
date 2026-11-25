@@ -5,6 +5,15 @@ import re
 from typing import Iterable
 
 WORD_CHUNKS = re.compile(r"[a-zA-Z0-9_]+|[\u3400-\u9fff]+")
+_TURN_ANCHOR = re.compile(
+    r"\A(?:\[今天 \d{4}-\d{2}-\d{2}\]|\[距上条消息 [^\]\r\n]+\])[ \t]*(?:\r?\n)?"
+)
+
+
+def strip_turn_anchors(text: str) -> str:
+    while match := _TURN_ANCHOR.match(text):
+        text = text[match.end():]
+    return text
 
 
 def history_query_terms(query: str) -> set[str]:

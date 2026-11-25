@@ -13,11 +13,36 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from inspect import Parameter, signature
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from agent.provider import LLMProvider
     from bus.queue import MessageBus
+
+
+def structured_chat_options(chat, **extra) -> dict:
+    """Disable thinking and pass optional arguments accepted by this chat callable."""
+    extra["thinking_enabled"] = False
+    try:
+        params = signature(chat).parameters
+    except (TypeError, ValueError):
+        return {}
+    if any(param.kind == Parameter.VAR_KEYWORD for param in params.values()):
+        return extra
+    return {
+        key: value for key, value in extra.items()
+        if key in params and params[key].kind in (
+            Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY)
+    }
+
+
+async def chat_structured(provider, *, messages: list, tools: list, model: str,
+                          max_tokens: int, system: str | None = None, **extra):
+    chat = provider.chat
+    return await chat(messages=messages, tools=tools, model=model,
+                      max_tokens=max_tokens, system=system,
+                      **structured_chat_options(chat, **extra))
 
 
 @dataclass(frozen=True)
@@ -101,6 +126,9 @@ class Plugin(ABC):
 
     async def after_turn(self, turn: TurnHandle) -> None:
         """reply 产出与事件落库后（commit/计数触发的位置）；turn.reply 已填。"""
+
+    async def post_turn(self, turn: TurnHandle) -> None:
+        """用回合快照执行收尾工作，常驻循环在发布回复后分发。"""
 
     # ── 事件钩子（async） ─────────────────────────────────────────
 

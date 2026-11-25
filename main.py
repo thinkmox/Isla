@@ -270,6 +270,7 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
         memory_gate_enabled=config.memory_gate_enabled,
         context_dehydration_enabled=config.context_dehydration_enabled,
         conversation_isolation_enabled=config.conversation_isolation_enabled,
+        sidecar_async_enabled=config.sidecar_async_enabled,
         dehydration_config=DehydrationConfig(
             high_watermark_tokens=config.dehydration_high_watermark_tokens,
             low_target_tokens=config.dehydration_low_target_tokens,
@@ -355,12 +356,16 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
     attention_selector = None
     if attention_states is not None:
         from agent.plugins.builtin.autonomy_attention_plugin import AutonomyAttentionPlugin
-        attention_selector = AutonomyAttentionPlugin(profile_store, attention_states, updates_enabled=config.autonomy_update_enabled)
+        attention_selector = AutonomyAttentionPlugin(
+            profile_store, attention_states, updates_enabled=config.autonomy_update_enabled,
+            defer_to_post_turn=config.sidecar_async_enabled)
         loop.register_plugin(attention_selector)
 
     if user_context_runtime_mode != 'off':
         from agent.plugins.builtin.user_context_plugin import UserContextPlugin
-        loop.register_plugin(UserContextPlugin(profile_store.user_context, profile_store, user_context_runtime_mode))
+        loop.register_plugin(UserContextPlugin(
+            profile_store.user_context, profile_store, user_context_runtime_mode,
+            fast_gate_enabled=config.sidecar_async_enabled))
         from agent.tools.user_background import UserBackgroundTool
         if user_context_runtime_mode in {"active","compat"}:
             tools.register(UserBackgroundTool(profile_store.user_context))
@@ -834,6 +839,8 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
                 history_path = WORKSPACE / history_path
 
             def _memory_reader() -> str:
+                if getattr(profile_store, "user_context_mode", "off") == "active":
+                    return ""
                 return profile_store.read_memory() or ""
 
             def _self_reader() -> str:
@@ -850,6 +857,7 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
                     if config.web_search_enabled and config.autonomy_lookup_enabled else None),
                 governance=governance,
                 memory_reader=_memory_reader,
+                defer_to_post_turn=config.sidecar_async_enabled,
                 self_reader=_self_reader,
                 query_history=QueryHistory(history_path),
                 daily_cap=config.exploration_daily_cap,

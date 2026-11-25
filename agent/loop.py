@@ -275,6 +275,8 @@ class AgentLoop:
         conversation_isolation_enabled: bool = False,
         memory_gate_enabled: bool = False,
         dehydration_config: DehydrationConfig | None = None,
+        *,
+        sidecar_async_enabled: bool = False,
     ) -> None:
         self.bus = bus
         self.provider = provider
@@ -299,6 +301,10 @@ class AgentLoop:
         self._alarm_channel = alarm_channel
         self._alarm_chat_id = alarm_chat_id
         self._running = False
+        self._sidecar_async_enabled = sidecar_async_enabled
+        self._post_turn_lock = asyncio.Lock()
+        self._post_turn_tasks: set[asyncio.Task] = set()
+        self._pending_post_turn: list[TurnHandle] = []
         self._history: dict[str, list[dict]] = {}  # session_key → OpenAI messages
         # 与 _history 平行的事件 seq（None=非事件条目：摘要前置消息、工具消息）
         self._seqs: dict[str, list[int | None]] = {}
@@ -434,11 +440,15 @@ class AgentLoop:
                 msg = await asyncio.wait_for(self.bus.consume_inbound(), timeout=1.0)
                 try:
                     response = await self.handle_message(msg)
+                    pending, self._pending_post_turn = self._pending_post_turn, []
                     # final expression 生成失败（空稿/占位形态）返回空
                     # 文本零溯源载体——不发布（渠道不收空消息；回执已
                     # 按 generation_failed 落账）
                     if response.text.strip() or response.metadata:
                         await self.bus.publish_outbound(response)
+                    if self._running:
+                        for turn in pending:
+                            self._schedule_post_turn(turn)
                 except Exception as e:
                     logger.error(f"处理消息出错: {e}", exc_info=True)
                     await self.bus.publish_outbound(OutboundMessage(
@@ -453,8 +463,34 @@ class AgentLoop:
 
     def stop(self) -> None:
         self._running = False
+        self._pending_post_turn.clear()
+        for task in self._post_turn_tasks:
+            task.cancel()
         self._plugins.terminate_all()  # 逆序幂等
         logger.info("AgentLoop 停止")
+
+    def _schedule_post_turn(self, turn: TurnHandle) -> None:
+        async def dispatch() -> None:
+            async with self._post_turn_lock:
+                await self._plugins.dispatch_post_turn(turn)
+
+        def on_done(task: asyncio.Task) -> None:
+            self._post_turn_tasks.discard(task)
+            try:
+                task.result()
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.warning("post_turn 后台任务异常", exc_info=True)
+
+        task = asyncio.create_task(dispatch())
+        self._post_turn_tasks.add(task)
+        task.add_done_callback(on_done)
+
+    async def drain_post_turn(self) -> None:
+        """等待已提交的后台回合收尾任务。"""
+        while self._post_turn_tasks:
+            await asyncio.gather(*self._post_turn_tasks, return_exceptions=True)
 
     # ── 插件注册（night12：外部插件经方法注册，不经构造器） ────────
 
@@ -755,6 +791,17 @@ class AgentLoop:
         # 位置）。注册表空时 no-op。
         turn.reply = reply
         await self._plugins.dispatch_after_turn(turn)
+        post_turn_handle = TurnHandle(
+            msg=turn.msg, session_key=turn.session_key, channel=turn.channel,
+            history=[dict(m) if isinstance(m, dict) else m for m in history],
+            seqs=list(seqs), ctx=dict(turn.ctx), isolated=turn.isolated,
+        )
+        post_turn_handle.reply = reply
+        post_turn_handle._scratch_store = turn._scratch_store
+        if self._running and self._sidecar_async_enabled:
+            self._pending_post_turn.append(post_turn_handle)
+        else:
+            await self._plugins.dispatch_post_turn(post_turn_handle)
 
         # 记忆 commit 与 Markdown 整理（每 K 个完成回合触发）已分别迁
         # MemoryPlugin.after_turn / ConsolidationPlugin.after_turn（night12）。

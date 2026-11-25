@@ -7,13 +7,12 @@ from dataclasses import dataclass
 from statistics import median
 from typing import TYPE_CHECKING, Iterable, Literal
 
-from agent.history_terms import WORD_CHUNKS, term_positions
+from agent.history_terms import WORD_CHUNKS, strip_turn_anchors, term_positions
 
 if TYPE_CHECKING:
     from agent.memory.model import RecallHit
     from agent.session_store import SessionStore
 
-_ANCHOR = re.compile(r"\A(?:\[今天 \d{4}-\d{2}-\d{2}\]|\[距上条消息 [^\]\r\n]+\])[ \t]*(?:\r?\n)?")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _QUOTE_LINE = re.compile(r"^[ \t]*>[ \t]?(.*)$")
 _FUNCTION_CHARS = frozenset(
@@ -72,12 +71,6 @@ _TASK_PREFIXES = ("【定时播报任务】", "【后台探索任务】", "定�
 _SENTENCE_END = "。！？?；;\n"
 
 Intent = Literal["explicit_recall", "personal_implicit", "general_unanchored"]
-
-
-def strip_turn_anchors(text: str) -> str:
-    while match := _ANCHOR.match(text):
-        text = text[match.end():]
-    return text
 
 
 def _split_user_text(text: str) -> tuple[str, str, bool]:
