@@ -1,8 +1,41 @@
 """Local checks for the release CLI, which is outside the production payload."""
 
+import os
+import stat
+from unittest.mock import Mock
+
 import pytest
 
 from tools import release_context_dehydration as release
+
+
+@pytest.mark.parametrize(("directory", "file"), [("data", "memory"), ("memory", "data")])
+def test_run_smoke_cleans_existing_data_and_memory(tmp_path, monkeypatch, directory, file):
+    root = tmp_path / "root"
+    root.mkdir()
+    monkeypatch.setattr(release, "ROOT", root)
+
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    (stage / directory).mkdir()
+    (stage / directory / "pytest-output").write_bytes(b"stale")
+    (stage / file).write_bytes(b"stale")
+
+    def check_smoke_directories(*args, cwd, **kwargs):
+        assert cwd == stage
+        for name in ("data", "memory"):
+            path = stage / name
+            assert list(path.iterdir()) == []
+            if os.name != "nt":
+                assert stat.S_IMODE(path.stat().st_mode) == 0o700
+
+    smoke_command = Mock(side_effect=check_smoke_directories)
+    monkeypatch.setattr(release, "run_remote_command", smoke_command)
+
+    release.run_smoke(stage, b"{}")
+
+    smoke_command.assert_called_once()
+    assert list(stage.iterdir()) == []
 
 
 def test_normalize_lf_preserves_other_bytes():

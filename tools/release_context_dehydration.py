@@ -318,6 +318,13 @@ def rebase_config(value, stage):
 
 
 def run_smoke(stage, config_data):
+    for name in ("data", "memory"):
+        path = stage / name
+        if not path.is_symlink() and path.is_dir():
+            shutil.rmtree(path)
+        else:
+            path.unlink(missing_ok=True)
+
     config_path = stage / "config.smoke.json"
     try:
         backup_databases(stage / "data", check=False)
