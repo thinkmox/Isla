@@ -416,6 +416,10 @@ def test_eval_recovers_deepseek_cache_usage_and_first_token_from_raw_stream():
     provider.started = time.perf_counter()
 
     async def fake_create(**kwargs):
+        assert kwargs["extra_headers"]["Accept-Encoding"] == "identity"
+        if kwargs["messages"][-1]["role"] == "tool":
+            assert kwargs["extra_headers"] == {"Accept-Encoding": "identity", "X-Test": "preserved"}
+
         async def stream():
             yield {"choices": [{"delta": {"role": "assistant"}}]}
             yield {"choices": [{"delta": {"reasoning_content": "first token"}}]}
@@ -427,7 +431,10 @@ def test_eval_recovers_deepseek_cache_usage_and_first_token_from_raw_stream():
     async def run():
         provider._create = fake_create
         for role, tools in (("user", []), ("user", [{}]), ("tool", [{}])):
-            stream = await provider._metered_create(messages=[{"role": role}], tools=tools)
+            options = {}
+            if role == "tool":
+                options["extra_headers"] = {"accept-encoding": "br", "X-Test": "preserved"}
+            stream = await provider._metered_create(messages=[{"role": role}], tools=tools, **options)
             assert len([chunk async for chunk in stream]) == 3
 
     asyncio.run(run())

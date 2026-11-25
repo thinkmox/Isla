@@ -510,6 +510,13 @@ class MeteredProvider(LLMProvider):
         self._client.chat.completions.create = self._metered_create
 
     async def _metered_create(self, **kwargs):
+        # Avoid the httpx2 Brotli decoder incompatibility when streaming SSE.
+        headers = {
+            name: value for name, value in (kwargs.get("extra_headers") or {}).items()
+            if name.lower() != "accept-encoding"
+        }
+        headers["Accept-Encoding"] = "identity"
+        kwargs["extra_headers"] = headers
         started = time.perf_counter()
         stream = await self._create(**kwargs)
         messages = kwargs["messages"]
