@@ -5,8 +5,7 @@ programmatic 回合 = 带工具的真实 agent 回合，围栏只剔四件
 （push_message/schedule/list_schedules/cancel_schedule）。night13
 防套娃断言（test_night13_scenarios.isdisjoint）零放松继续把关；
 本文件补放开后的正面断言：围栏四件不在场 + inbox/web_fetch 在场，
-三处模板文本从禁令改为"按需用工具 + 推送与调度类不可用"，schedule
-description 教学位改为 inbox 优先、digest: 降级为兼容。
+普通 soft 和 wake 回合按需使用工具；订阅简报使用送达后结算的 digest:。
 """
 from __future__ import annotations
 
@@ -17,7 +16,6 @@ from types import SimpleNamespace
 from agent.eventmail import EventMailStore
 from agent.loop import AgentLoop
 from agent.plugins.builtin.scheduler_plugin import (
-    _DIGEST_HEADER,
     _SOFT_DISABLED_TOOLS,
     _SOFT_TEMPLATE,
     ScheduleTool,
@@ -84,11 +82,11 @@ def test_programmatic_schema_read_tools_in_fence_tools_out(tmp_path):
         plugin._clock = lambda: BASE
         loop._ensure_plugins_initialized()
         plugin.create_job(
-            name="早报", trigger="at", payload="digest:早报",
+            name="早报", trigger="at", payload="整理今天的订阅要点",
             channel="qqbot", chat_id="c2c:owner", mode="soft",
             at_time=_iso(BASE + 60), now=BASE)
         await plugin.tick(BASE + 60)
-        assert len(bus.inbound) == 1  # digest 注入在场
+        assert len(bus.inbound) == 1
         reply = await loop.handle_message(bus.inbound[0])
         loop.stop()
         em.close()
@@ -96,7 +94,7 @@ def test_programmatic_schema_read_tools_in_fence_tools_out(tmp_path):
 
     provider, reply = asyncio.run(flow())
     call = provider.calls[0]
-    assert call["messages"][0]["content"].startswith("【定时播报任务·早报】")
+    assert call["messages"][0]["content"].startswith("【定时播报任务】")
     names = {t["function"]["name"] for t in call["tools"]}
     assert "inbox" in names          # 内容源=能力（night21 放开）
     assert "web_fetch" in names      # 只读检索同放
@@ -114,13 +112,6 @@ def test_soft_template_announces_tools_with_fence():
     assert "推送与调度类工具不可用" in soft
 
 
-def test_digest_header_announces_tools_with_fence():
-    digest = _DIGEST_HEADER.format(theme="早报")
-    assert "不要调用任何工具" not in digest
-    assert "web_fetch" in digest and "inbox" in digest
-    assert "推送与调度类工具不可用" in digest
-
-
 def test_wake_template_announces_tools_with_fence():
     wake = _WAKE_TEMPLATE.format(title="t", summary="s", source="weekly")
     assert "不要调用任何工具" not in wake
@@ -129,12 +120,7 @@ def test_wake_template_announces_tools_with_fence():
     assert "推送与调度类工具不可用" in wake
 
 
-# ── ScheduleTool description：教学位退役为"两种等效做法" ──────────
-
-def test_schedule_description_teaches_inbox_first_digest_compat():
+def test_schedule_description_teaches_receipt_backed_digest():
     desc = ScheduleTool.description
-    assert "两种等效做法" in desc
-    assert "inbox 工具" in desc and "（推荐）" in desc
-    assert "digest:" in desc and "到点自动注入" in desc
-    # 旧教学句退役：不再教"必须 digest: 开头"
-    assert "payload 以 digest: 开头" not in desc
+    assert "digest:主题" in desc and "正文确认送达后结算" in desc
+    assert "发送失败保留未读" in desc

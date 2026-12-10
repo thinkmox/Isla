@@ -374,7 +374,7 @@ class TelegramChannel:
                     "[telegram] 出站图片发送失败（纯文本降级）: %s", e,
                 )
 
-    async def _on_response(self, msg) -> None:
+    async def _on_response(self, msg) -> bool | None:
         """只消费结构化 OutboundMessage：切分逐段限速发送；msg.chat_id
         显式指定时以它为目标覆盖串行 _reply_chat_id（非法格式丢弃）；
         delivery 开启时先落账再发送（delivered 重复幂等跳过），send 失败
@@ -388,12 +388,12 @@ class TelegramChannel:
                     logger.warning(
                         "[telegram] 丢弃出站推送（非法 chat_id=%r）", msg.chat_id,
                     )
-                    return
+                    return False
                 target = msg.chat_id
             else:
                 target = self._reply_chat_id
                 if target is None:
-                    return
+                    return False
             # night25-meme-channels：media 只随 final 投递（先图后文），
             # 失败/缺失降级纯文本；live-edit 终帧路径不掺图片（图先发）
             media = getattr(msg, "media", None) or []

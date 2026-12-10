@@ -1,210 +1,173 @@
-"""night13 sched13-digest：Content 摘要出口（daily_at 早报 soft 任务）。
-
-全离线：tmp sqlite + 假 bus/真 bus + 注入时钟。覆盖：
-- 有未结算内容 → digest 注入含编号条目列表（标题/来源/链接）且
-  provider 可见（真 bus 全管线）；
-- 消费后条目流转 delivered（settlement_ref=任务 id）；
-- 空仓 → 零注入零投递（静默跳过，任务照常结算）；
-- digest 与普通 soft 共存互不干扰。
-"""
+"""Scheduled digest consumes a fixed snapshot only after transport success."""
 from __future__ import annotations
 
 import asyncio
 import time
-from types import SimpleNamespace
+from uuid import uuid4
 
+import pytest
+
+from agent.dispatch.inbox import DeliveryInbox
 from agent.eventmail import EventMailStore
-from agent.loop import AgentLoop
 from agent.plugins.base import PluginContext
 from agent.plugins.builtin.scheduler_plugin import SchedulerPlugin
-from agent.tools.registry import ToolRegistry
 from bus.queue import MessageBus
+from channels.qqbot import QQBotChannel
 
 BASE = 1_700_000_000.0
 TARGET = "qqbot:c2c:owner"
 
 
-def _iso(epoch: float) -> str:
-    return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(epoch))
-
-
-class FakeBus:
-    def __init__(self) -> None:
-        self.outbound: list = []
-        self.inbound: list = []
-
-    async def publish_outbound(self, msg) -> None:
-        self.outbound.append(msg)
-
-    async def publish_inbound(self, msg) -> None:
-        self.inbound.append(msg)
-
-
-class RecordingProvider:
-    streams_deltas = False
-
-    def __init__(self, content="早报来了") -> None:
-        self.content = content
-        self.calls: list[dict] = []
-
-    async def chat(self, *, messages, tools, model, max_tokens, system):
-        self.calls.append({"messages": [dict(m) for m in messages],
-                           "tools": tools, "system": system})
-        return SimpleNamespace(tool_calls=None, content=self.content)
-
-
-def _plugin(tmp_path, targets=(TARGET,), eventmail=None, bus=None):
+def _setup(tmp_path):
+    mailbox = EventMailStore(tmp_path / "eventmail.db")
+    bus = MessageBus()
     plugin = SchedulerPlugin(
-        targets=list(targets), cooldown_seconds=0,
+        targets=[TARGET], cooldown_seconds=0,
         db_path=str(tmp_path / "schedules.db"), clock=lambda: BASE,
-        eventmail=eventmail)
-    plugin.initialize(PluginContext(
-        bus=bus or FakeBus(), provider=object(), model="m", max_tokens=1))
-    return plugin
+        eventmail=mailbox,
+    )
+    plugin.initialize(PluginContext(bus=bus, provider=object(), model="m", max_tokens=1))
+    return mailbox, bus, plugin
 
 
-def _digest_job(plugin, fire_at=BASE + 60, payload="digest:早报", name="早报"):
+def _job(plugin, payload="digest:早报"):
+    fire_at = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(BASE + 60))
     return plugin.create_job(
-        name=name, trigger="at", payload=payload, channel="qqbot",
-        chat_id="c2c:owner", mode="soft", at_time=_iso(fire_at), now=BASE)
+        name=payload, trigger="at", payload=payload, channel="qqbot",
+        chat_id="c2c:owner", mode="soft", at_time=fire_at, now=BASE,
+    )
 
 
-def _seed_content(em, n=2, src="ruanyifeng-weekly"):
-    items = [{"title": f"周刊第 {400 + i} 期", "url": f"https://r.example/{i}",
-              "summary": f"摘要{i}"} for i in range(n)]
-    em.submit_content(src, f"b{now_ms()}", items, now=BASE)
-    return em.unsettled_content()
+def _seed(mailbox, count, title="周刊"):
+    items = [{"title": f"{title}{i}", "url": f"https://r.example/{i}"}
+             for i in range(count)]
+    return mailbox.submit_content("test-feed", uuid4().hex, items, now=BASE)["mail_ids"]
 
 
-def now_ms():
-    import uuid
-    return uuid.uuid4().hex[:8]
+async def _tick(plugin, bus):
+    pump_task = asyncio.create_task(bus.dispatch_outbound())
+    try:
+        return await asyncio.wait_for(plugin.tick(BASE + 60), timeout=3)
+    finally:
+        pump_task.cancel()
+        await asyncio.gather(pump_task, return_exceptions=True)
+        plugin.terminate()
 
 
-# ── 有内容：注入清单 + 消费流转 ──────────────────────────────────
+def test_digest_settles_only_snapshot_after_delivery(tmp_path):
+    async def flow():
+        mailbox, bus, plugin = _setup(tmp_path)
+        initial = set(_seed(mailbox, 2))
+        _job(plugin)
+        sent = []
+        arrivals = []
 
-def test_digest_with_content_injects_list_and_settles(tmp_path):
-    em = EventMailStore(tmp_path / "eventmail.db")
-    plugin = _plugin(tmp_path, eventmail=em)
-    _seed_content(em, 2)
-    job = _digest_job(plugin)
+        async def deliver(message):
+            sent.append(message)
+            # The channel sees both items still pending before delivery succeeds.
+            assert {i["mail_id"] for i in mailbox.unsettled_content()} == initial
+            receipt = mailbox.submit_content("new-feed", "new-batch", [{"title": "刚到"}], now=BASE)
+            arrivals.extend(receipt["mail_ids"])
 
-    sent = asyncio.run(plugin.tick(BASE + 60))
-    assert sent == 1
-    msg = plugin._ctx.bus.inbound[0]
-    assert msg.metadata.get("programmatic") is True
-    assert msg.content.startswith("【定时播报任务·早报】")
-    assert ("挑选值得说的" in msg.content
-            and "推送与调度类工具不可用" in msg.content)  # night21 围栏提示
-    # 编号列表：标题/来源/链接（同刻入箱条目顺序不保证，按行集合断言）
-    assert ("1. [ruanyifeng-weekly] 周刊第 400 期  https://r.example/0"
-            in msg.content) or (
-        "1. [ruanyifeng-weekly] 周刊第 401 期  https://r.example/1"
-        in msg.content)
-    assert "周刊第 400 期" in msg.content
-    assert "周刊第 401 期" in msg.content
-    # 消费后流转 delivered（settlement_ref=任务 id）
-    assert em.unsettled_content() == []
-    for mail_id in _all_content_mails(em):
-        actions = {t["action"]: t["detail"]
-                   for t in em.transitions_for(mail_id)}
-        assert actions["delivered"]["settlement_ref"] == job["id"]
-    # 任务结算：at 一次性触发过即 disabled
-    assert plugin.store.get_job(job["id"])["enabled"] == 0
-    em.close()
-    plugin.terminate()
+        bus.subscribe_outbound("qqbot", deliver)
+        assert await _tick(plugin, bus) == 1
+        assert len(sent) == 1 and sent[0].chat_id == "c2c:owner"
+        assert "周刊0" in sent[0].text and "https://r.example/1" in sent[0].text
+        assert {i["mail_id"] for i in mailbox.unsettled_content()} == set(arrivals)
+        for mail_id in initial:
+            delivered = mailbox.transitions_for(mail_id)[-1]
+            assert delivered["action"] == "delivered"
+            assert delivered["detail"]["settlement_ref"].startswith("digest:")
+        mailbox.close()
+
+    asyncio.run(flow())
 
 
-def _all_content_mails(em):
-    return [r["mail_id"] for r in em._conn.execute(
-        "SELECT mail_id FROM mail_envelopes WHERE kind = 'content'"
-    ).fetchall()]
+@pytest.mark.parametrize("failure", ["exception", "rejected", "no-channel", "later-page"])
+def test_digest_failure_preserves_all_unread(tmp_path, failure):
+    async def flow():
+        mailbox, bus, plugin = _setup(tmp_path)
+        initial = set(_seed(mailbox, 12, "测" * 170))
+        job = _job(plugin)
+        attempted = []
 
+        async def deliver(message):
+            attempted.append(message)
+            if failure == "later-page" and len(attempted) == 1:
+                return None
+            if failure == "rejected":
+                return False
+            raise OSError("transport unavailable")
 
-# ── 空仓：零注入零投递 ───────────────────────────────────────────
+        if failure != "no-channel":
+            bus.subscribe_outbound("qqbot", deliver)
+        try:
+            pump = asyncio.create_task(bus.dispatch_outbound())
+            try:
+                assert await asyncio.wait_for(plugin.tick(BASE + 60), timeout=3) == 0
+            finally:
+                pump.cancel()
+                await asyncio.gather(pump, return_exceptions=True)
+            assert plugin.store.get_job(job["id"])["last_status"] == "failed"
+            assert {i["mail_id"] for i in mailbox.unsettled_content()} == initial
+            if failure == "later-page":
+                assert len(attempted) == 2
+        finally:
+            plugin.terminate()
+            mailbox.close()
+
+    asyncio.run(flow())
+
 
 def test_digest_empty_silently_skipped(tmp_path):
-    em = EventMailStore(tmp_path / "eventmail.db")
-    plugin = _plugin(tmp_path, eventmail=em)
-    job = _digest_job(plugin)
-
-    sent = asyncio.run(plugin.tick(BASE + 60))
-    assert sent == 0
-    assert plugin._ctx.bus.inbound == []      # 零注入
-    assert plugin._ctx.bus.outbound == []     # 零投递零打扰
-    after = plugin.store.get_job(job["id"])
-    assert after["enabled"] == 0              # 任务照常结算（不重试轰炸）
-    assert after["last_status"] == "done"
-    em.close()
+    mailbox, bus, plugin = _setup(tmp_path)
+    job = _job(plugin)
+    assert asyncio.run(plugin.tick(BASE + 60)) == 0
+    assert bus.outbound_size == 0
+    assert bus.inbound_size == 0
+    assert plugin.store.get_job(job["id"])["last_status"] == "done"
     plugin.terminate()
+    mailbox.close()
 
 
-# ── digest 与普通 soft 共存 ───────────────────────────────────────
+def test_qqbot_digest_failure_does_not_leave_untracked_replay(tmp_path):
+    async def flow():
+        mailbox, bus, plugin = _setup(tmp_path)
+        ids = _seed(mailbox, 1)
+        _job(plugin)
+        inbox = DeliveryInbox(tmp_path / "delivery.db")
+
+        class RejectingAPI:
+            async def send_c2c_message(self, target, text, seq, msg_id=None):
+                assert target == "owner"
+                assert "周刊0" in text
+                raise OSError("send failed")
+
+        channel = QQBotChannel(bus, RejectingAPI(), allow_from=["owner"], inbox=inbox)
+        assert await _tick(plugin, bus) == 0
+        assert [item["mail_id"] for item in mailbox.unsettled_content()] == ids
+        assert await channel.replay_pending() == 0
+        mailbox.close()
+
+    asyncio.run(flow())
+
 
 def test_digest_and_plain_soft_coexist(tmp_path):
-    em = EventMailStore(tmp_path / "eventmail.db")
-    plugin = _plugin(tmp_path, eventmail=em)
-    _seed_content(em, 1)
-    digest_job = _digest_job(plugin, fire_at=BASE + 60)
-    plain_job = _digest_job(plugin, fire_at=BASE + 65,
-                            payload="今天的心情", name="播报")
-
-    sent = asyncio.run(plugin.tick(BASE + 65))
-    assert sent == 2
-    contents = [m.content for m in plugin._ctx.bus.inbound]
-    assert any(c.startswith("【定时播报任务·早报】") for c in contents)
-    assert any(c.startswith("【定时播报任务】") and "今天的心情" in c
-               for c in contents)
-    assert len(em.unsettled_content()) == 0  # digest 消费了唯一条目
-    em.close()
-    plugin.terminate()
-
-
-# ── 真 bus 全管线：provider 可见清单、回复定向 ────────────────────
-
-def test_digest_full_pipeline_provider_sees_items(tmp_path):
     async def flow():
-        em = EventMailStore(tmp_path / "eventmail.db")
-        _seed_content(em, 2)
-        bus = MessageBus()
-        provider = RecordingProvider()
-        loop = AgentLoop(bus=bus, provider=provider, tools=ToolRegistry(),
-                         schedule_targets=[TARGET],
-                         schedule_db_path=str(tmp_path / "schedules.db"))
-        plugin = loop._plugins.plugins[-1]
-        plugin._eventmail = em
-        plugin._clock = lambda: BASE
-        loop._ensure_plugins_initialized()
-        _digest_job(plugin)
+        mailbox, bus, plugin = _setup(tmp_path)
+        _seed(mailbox, 1)
+        _job(plugin)
+        _job(plugin, payload="今天的心情")
 
-        received: list = []
+        async def deliver(message):
+            assert "周刊0" in message.text
 
-        async def collector(msg):
-            received.append(msg)
+        bus.subscribe_outbound("qqbot", deliver)
+        assert await _tick(plugin, bus) == 2
+        assert bus.inbound_size == 1
+        ordinary = await bus.consume_inbound()
+        assert "今天的心情" in ordinary.content
+        assert mailbox.unsettled_content() == []
+        mailbox.close()
 
-        bus.subscribe_outbound("qqbot", collector)
-        runner = asyncio.create_task(loop.run())
-        pump = asyncio.create_task(bus.dispatch_outbound())
-
-        await plugin.tick(BASE + 60)
-        deadline = time.monotonic() + 3.0
-        while time.monotonic() < deadline and not received:
-            await asyncio.sleep(0.02)
-
-        loop.stop()
-        bus.stop()
-        await asyncio.gather(runner, pump, return_exceptions=True)
-        unsettled = em.unsettled_content()
-        em.close()
-        return received, provider, unsettled
-
-    received, provider, unsettled = asyncio.run(flow())
-    first = provider.calls[0]["messages"][0]
-    assert first["role"] == "user"
-    assert "【定时播报任务·早报】" in first["content"]
-    assert "周刊第 400 期" in first["content"]  # 条目列表对 provider 可见
-    assert "推送与调度类工具不可用" in first["content"]  # night21 围栏提示
-    assert len(received) == 1
-    assert received[0].chat_id == "c2c:owner"
-    assert received[0].text == "早报来了"
-    assert unsettled == []
+    asyncio.run(flow())

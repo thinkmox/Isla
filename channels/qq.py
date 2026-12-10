@@ -241,7 +241,7 @@ class QQChannel:
         gqq: 前缀群聊。"""
         return chat_id.startswith("gqq:") or chat_id.isdigit()
 
-    async def _on_response(self, msg) -> None:
+    async def _on_response(self, msg) -> bool | None:
         """只消费本渠道出站：按 gqq: 前缀路由到 send_group_msg /
         send_private_msg；整条发送不切分（QQ 无硬性文本长度上限，常规设计
         同此）；msg.chat_id 显式指定时以它为目标覆盖串行 _reply_chat_id
@@ -255,12 +255,12 @@ class QQChannel:
                     logger.warning(
                         "[qq] 丢弃出站推送（非法 chat_id=%r）", msg.chat_id,
                     )
-                    return
+                    return False
                 target = msg.chat_id
             else:
                 target = self._reply_chat_id
                 if target is None:
-                    return
+                    return False
             # night25-meme-channels：CQ 码在 send 闭包（final 投递路径）
             # 尾接——账本/切片不感知 media。night32-md-formatter：出站
             # 文本在 dispatch/直发前整段排版（排版后文本进账本——replay

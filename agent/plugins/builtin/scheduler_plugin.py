@@ -29,8 +29,9 @@ import json
 import logging
 import time
 from typing import Callable
+from uuid import uuid4
 
-from agent.outbound import OutboundMessage
+from agent.outbound import OutboundMessage, SCHEDULER_DIGEST
 from agent.plugins.base import Plugin, PluginContext
 from agent.proactive_governance import ProactiveGovernance
 from agent.scheduler import ScheduleStore
@@ -63,18 +64,11 @@ _SOFT_DISABLED_TOOLS = {
 _SOFT_TEMPLATE = (
     "【定时播报任务】请基于你的记忆与当前时间，就主题「{payload}」生成"
     "一段要主动发给用户的内容。如需真实信息（内容源、网页等）可使用"
-    "你的工具；推送与调度类工具不可用。"
+    "你的工具；信箱只读，推送与调度类工具不可用。"
 )
 
-# digest 变体（night13 sched13-digest）：payload 前缀 "digest:" 的 soft
-# 任务注入未读内容清单——LLM 挑选值得说的，结合记忆组织早报/晚报
-# （night21：清单是底稿，条目详情可再用工具核实/展开）
-_DIGEST_HEADER = (
-    "【定时播报任务·{theme}】以下是积累的未读内容，请挑选值得说的，"
-    "结合你的记忆组织一段自然的早报/晚报发给用户。如需条目详情可使用"
-    "工具（如 web_fetch 抓链接、inbox 重读清单）；推送与调度类工具"
-    "不可用。"
-)
+# 按完整条目分页，给渠道文本长度限制和标题留出空间。
+_DIGEST_PAGE_BYTES = 2800
 
 
 def _iso(epoch: float) -> str:
@@ -103,9 +97,9 @@ class ScheduleTool(Tool):
         "每天 anchor_time（\"HH:MM\"）触发。mode=instant 到点直投 "
         "payload 文本；mode=soft 到点由 AI 结合记忆就 payload 主题生成"
         "播报。内容汇报任务（用户要早报/晚报/想汇报积累的 RSS 等内容"
-        "源）mode=soft 两种等效做法：payload 指示到点回合用 inbox 工具"
-        "读取未读内容（推荐），或沿用 digest: 前缀（到点自动注入未读"
-        "清单）。修改已有任务：传 job_id 即原地编辑，未给出的字段保留原"
+        "源）请用 mode=soft，payload 填 digest:主题。系统将未读内容"
+        "编成简报，正文确认送达后结算；发送失败保留未读。"
+        "修改已有任务：传 job_id 即原地编辑，未给出的字段保留原"
         "值（改时间/改 payload 都不必取消重建）；id 见 list_schedules。"
         "目标缺省取白名单唯一项。"
     )
@@ -120,8 +114,7 @@ class ScheduleTool(Tool):
             "payload": {
                 "type": "string",
                 "description": "要投递的文本内容（instant）或播报主题"
-                    "（soft；内容汇报可用 digest: 前缀或在 payload 里"
-                    "指示到点用 inbox 工具读未读）",
+                    "（soft；订阅简报用 digest:主题，送达后自动结算）",
             },
             "at_time": {
                 "type": "string",
@@ -510,25 +503,14 @@ class SchedulerPlugin(Plugin):
                 # 送达目标会话。注入即结算（回合由 loop 原子消费）。
                 payload = job["payload"]
                 if payload.startswith("digest:"):
-                    # digest 变体（sched13-digest）：取未读内容拼清单；
-                    # 空仓静默跳过——零注入零投递零打扰
-                    content = self._digest_content(
-                        payload[len("digest:"):].strip() or "早报")
-                    if content is None:
-                        logger.info(
-                            "[scheduler] digest 任务 %s 无未读内容，静默跳过",
-                            job["name"])
-                        self.store.settle(job["id"], ok=True, now=now)
-                        continue
-                else:
-                    content = _SOFT_TEMPLATE.format(payload=payload)
+                    sent += await self._deliver_digest(job, now)
+                    continue
+                content = _SOFT_TEMPLATE.format(payload=payload)
                 await self._ctx.bus.publish_inbound(InboundMessage(
                     channel=channel, sender="scheduler", chat_id=chat_id,
                     content=content,
                     metadata={"programmatic": True, "job_id": job["id"]},
                 ))
-                if payload.startswith("digest:"):
-                    self._settle_digest_items(job["id"], now=now)
                 self._governance.mark_pushed(now)  # soft 播报同计入全局冷却
                 self.store.settle(job["id"], ok=True, now=now)
                 sent += 1
@@ -555,27 +537,55 @@ class SchedulerPlugin(Plugin):
 
     # ── Content 摘要出口（night13 sched13-digest） ───────────────
 
-    def _digest_content(self, theme: str) -> str | None:
-        """未读内容清单注入文本（标题/来源/链接编号列出）；空仓返回
-        None（调用方静默跳过）。"""
+    async def _deliver_digest(self, job: dict, now: float) -> int:
+        """固定本次条目，全部正文确认送达后再结算这个快照。"""
         items = (self._eventmail.unsettled_content()
                  if self._eventmail is not None else [])
         if not items:
-            return None
-        lines = [_DIGEST_HEADER.format(theme=theme)]
-        for i, item in enumerate(items, 1):
-            lines.append(
-                f"{i}. [{item['source_id']}] {item['title']}  {item['url']}")
-        return "\n".join(lines)
+            self.store.settle(job["id"], ok=True, now=now)
+            return 0
+        theme = job["payload"][len("digest:"):].strip() or "早报"
+        pages: list[list[str]] = [[]]
+        size = 0
+        for index, item in enumerate(items, 1):
+            title = " ".join(item["title"].split())[:180]
+            url = str(item["url"] or "").strip()
+            link = f"\n{url}" if url.startswith(("https://", "http://")) and len(url) <= 512 else ""
+            summary = " ".join(str(item.get("summary") or "").split())
+            excerpt = f"\n{summary[:90]}{'…' if len(summary) > 90 else ''}" if summary else ""
+            line = f"{index}. {title}{excerpt}{link}"
+            line_size = len(line.encode("utf-8")) + 2
+            if size + line_size > _DIGEST_PAGE_BYTES and pages[-1]:
+                pages.append([])
+                size = 0
+            pages[-1].append(line)
+            size += line_size
 
-    def _settle_digest_items(self, job_id: str, now: float) -> None:
-        """消费结算：注入即视为交给回合消费（回合原子），全部未读条
-        目流转 delivered transition（settlement_ref=本次任务 id）。"""
-        if self._eventmail is None:
-            return
-        for item in self._eventmail.unsettled_content():
-            self._eventmail.settle_content(
-                item["mail_id"], settlement_ref=job_id, now=now)
+        batch_id = f"digest:{job['id']}:{uuid4().hex}"
+        for index, lines in enumerate(pages, 1):
+            heading = f"【{theme[:60]}】{len(items)} 条订阅内容（{index}/{len(pages)}）"
+            delivered = await self._ctx.bus.publish_outbound_confirmed(OutboundMessage(
+                channel=job["channel"], role="assistant", chat_id=job["chat_id"],
+                text="\n\n".join([heading, *lines]),
+                metadata={"expression_id": f"{batch_id}:{index}", "source_kind": SCHEDULER_DIGEST},
+            ))
+            if not delivered:
+                logger.warning("[scheduler] 简报 %s 第 %d 页未确认送达，保留未读",
+                               job["id"], index)
+                self.store.settle(job["id"], ok=False, now=max(now, self._now()))
+                return 0
+            if index == 1:
+                self._governance.mark_pushed(now)
+        finished_at = max(now, self._now())
+        try:
+            self._eventmail.settle_content_batch(
+                tuple(item["mail_id"] for item in items), settlement_ref=batch_id, now=finished_at)
+        except Exception:
+            logger.exception("[scheduler] 简报 %s 已送达，信箱事务失败，保留未读", job["id"])
+            self.store.settle(job["id"], ok=False, now=finished_at)
+            return 0
+        self.store.settle(job["id"], ok=True, now=finished_at)
+        return 1
 
     # ── Alert 副通道（night13 sched13-alert） ────────────────────
 

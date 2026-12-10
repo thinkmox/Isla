@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
@@ -7,7 +9,8 @@ from agent.expression_delivery import (
     STATUS_DELIVERY_FAILED,
     STATUS_GENERATED,
 )
-from bus.events import DeltaMessage, InboundMessage, OutboundMessage
+from agent.outbound import OutboundMessage
+from bus.events import DeltaMessage, InboundMessage
 
 logger = logging.getLogger(__name__)
 
@@ -22,13 +25,14 @@ class MessageBus:
     def __init__(self) -> None:
         self._inbound: asyncio.Queue[InboundMessage] = asyncio.Queue()
         self._outbound: asyncio.Queue[OutboundMessage] = asyncio.Queue()
-        self._subscribers: dict[str, list[Callable[[OutboundMessage], Awaitable[None]]]] = {}
+        self._subscribers: dict[str, list[Callable[[OutboundMessage], Awaitable[bool | None]]]] = {}
         # 表达投递回执订阅（PLAN-subjectivity-audit-fix P1）：出站消息
         # metadata 携带 expression_id 时，分发器按「生成成功 → 渠道真实
         # 发送成功/失败」产生统一回执，结算归订阅方（wake/exploration
         # 插件——只有 delivered 才 mark_expressed/治理记账）
         self._receipt_subscribers: list[
             Callable[[str, str], Awaitable[None]]] = []
+        self._delivery_waiters: dict[str, asyncio.Future[bool]] = {}
         self._deltas: asyncio.Queue[DeltaMessage] = asyncio.Queue(
             maxsize=self.DELTA_QUEUE_MAXSIZE,
         )
@@ -54,10 +58,25 @@ class MessageBus:
         """agent → channel"""
         await self._outbound.put(msg)
 
+    async def publish_outbound_confirmed(self, msg: OutboundMessage) -> bool:
+        """Wait for this message's terminal transport result."""
+        expression_id = (msg.metadata or {}).get("expression_id")
+        if not expression_id or expression_id in self._delivery_waiters:
+            raise ValueError("confirmed delivery needs a unique expression_id")
+        waiter = asyncio.get_running_loop().create_future()
+        self._delivery_waiters[expression_id] = waiter
+        try:
+            await self.publish_outbound(msg)
+            return await asyncio.wait_for(waiter, timeout=90)
+        except asyncio.TimeoutError:
+            return False
+        finally:
+            self._delivery_waiters.pop(expression_id, None)
+
     def subscribe_outbound(
         self,
         channel: str,
-        callback: Callable[[OutboundMessage], Awaitable[None]],
+        callback: Callable[[OutboundMessage], Awaitable[bool | None]],
     ) -> None:
         """订阅某 channel 的出站消息"""
         self._subscribers.setdefault(channel, []).append(callback)
@@ -74,6 +93,11 @@ class MessageBus:
                                     status: str) -> None:
         """向全部订阅方广播一条投递回执（顺序、fail-open——单个订阅
         方故障不影响其余结算，也不炸分发循环）"""
+        waiter = self._delivery_waiters.get(expression_id)
+        if waiter is not None and not waiter.done() and status in (
+            STATUS_DELIVERED, STATUS_DELIVERY_FAILED,
+        ):
+            waiter.set_result(status == STATUS_DELIVERED)
         for cb in list(self._receipt_subscribers):
             try:
                 await cb(str(expression_id), str(status))
@@ -114,14 +138,15 @@ class MessageBus:
                 failed = False
                 for cb in subscribers:
                     try:
-                        await cb(msg)
+                        if await cb(msg) is False:
+                            failed = True
                     except Exception as e:
                         failed = True
                         logger.error(f"分发消息到 {msg.channel} 出错: {e}")
-                if expr_id and subscribers:
+                if expr_id and (subscribers or expr_id in self._delivery_waiters):
                     await self.emit_delivery_receipt(
                         expr_id,
-                        STATUS_DELIVERY_FAILED if failed
+                        STATUS_DELIVERY_FAILED if failed or not subscribers
                         else STATUS_DELIVERED)
             except asyncio.TimeoutError:
                 continue

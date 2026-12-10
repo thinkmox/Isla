@@ -22,7 +22,7 @@ from typing import Any, Awaitable, Callable
 
 from agent.dispatch.dispatcher import ChannelDispatcher
 from agent.dispatch.events import RECEIPT_SUCCESS
-from agent.outbound import OutboundMessage
+from agent.outbound import OutboundMessage, SCHEDULER_DIGEST
 from bus.events import InboundMessage
 from bus.queue import MessageBus
 from channels.qqbot_api import QQBotApi, QQBotApiError
@@ -449,7 +449,7 @@ class QQBotChannel:
             candidate = f"{base}.{n}"
         return candidate
 
-    async def _on_response(self, msg: OutboundMessage) -> None:
+    async def _on_response(self, msg: OutboundMessage) -> bool | None:
         """只消费本渠道出站：delivery 开启时先落账再发送（delivered 重复
         幂等跳过）；msg.chat_id 显式指定时以它为目标覆盖串行
         _reply_chat_id（非法格式丢弃，推送不走 preview）；preview/普通
@@ -468,12 +468,17 @@ class QQBotChannel:
                     logger.warning(
                         "[qqbot] 丢弃出站推送（非法 chat_id=%r）", msg.chat_id,
                     )
-                    return
+                    return False
                 target = msg.chat_id
             else:
                 target = self._reply_chat_id
                 if target is None:
-                    return
+                    return False
+            if pushed and (msg.metadata or {}).get("source_kind") == SCHEDULER_DIGEST:
+                # 失败时由信箱保留原条目，后续简报重新读取。旧渠道账本的
+                # 重放不携带简报结算回执，故这类消息直接确认本次发送。
+                await self._send_plain(msg, target=target)
+                return
             if self._dispatcher is not None and (msg.seq is not None
                                                  or pushed):
                 delivery_id = (f"qqbot|{target}|{msg.seq}"

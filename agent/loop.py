@@ -1681,6 +1681,9 @@ class AgentLoop:
                         tool_call_counts[sig_key] = seen
                         if seen >= 3:
                             result = f"tool_loop_guard: 同参数重复调用已熔断（{tc.name} 第 {seen} 次）"
+                        elif (programmatic and tc.name == "inbox"
+                              and str(tc.arguments.get("action", "")).strip().lower() == "settle"):
+                            result = "主动任务只能读取信箱。请输出正文，简报由送达回执结算。"
                         else:
                             result = await self.tools.execute(tc.name, tc.arguments)
                             result = self._tool_result_for_history(tc.name, tc.arguments, result)

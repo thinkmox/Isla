@@ -6,9 +6,9 @@
     回复含真实条目标题且工具结果在回合内可见；
 (b) programmatic 工具 schema：含 inbox/web_fetch，不含
     schedule/push_message/list_schedules/cancel_schedule；
-(c) 三处模板（soft/digest/wake）不含「不要调用任何工具」且含
+(c) soft/wake 模板不含「不要调用任何工具」且含
     「推送与调度类工具不可用」；
-(d) digest: 老路径回归——到点仍注入编号清单并 settle；
+(d) digest: 到点发送正文，确认送达后结算；
 (e) inbox settle 与 digest 消费先到先得（互斥不双花）；
 (f) 契约 v1.1 不变 inspect（inbox 是工具不是插件钩子）；
 (g) night13/night14 语义抽样（scheduler tick 投递、wake 池阈值）。
@@ -25,7 +25,6 @@ from agent.eventmail import EventMailStore
 from agent.loop import AgentLoop
 from agent.plugins.base import Plugin, PluginContext
 from agent.plugins.builtin.scheduler_plugin import (
-    _DIGEST_HEADER,
     _SOFT_DISABLED_TOOLS,
     _SOFT_TEMPLATE,
     SchedulerPlugin,
@@ -55,6 +54,10 @@ class FakeBus:
 
     async def publish_outbound(self, msg) -> None:
         self.outbound.append(msg)
+
+    async def publish_outbound_confirmed(self, msg) -> bool:
+        await self.publish_outbound(msg)
+        return True
 
     async def publish_inbound(self, msg) -> None:
         self.inbound.append(msg)
@@ -190,37 +193,35 @@ def test_programmatic_schema_allows_read_blocks_fence(tmp_path):
     assert names.isdisjoint(_SOFT_DISABLED_TOOLS)
 
 
-# ── (c) 三处模板：无禁令，有豁免 + 围栏提示 ───────────────────────
+# ── (c) soft/wake 回合工具围栏 ──────────────────────────────────
 
-def test_three_templates_fence_text():
+def test_tool_using_templates_fence_text():
     for text in (_SOFT_TEMPLATE.format(payload="晨间问候"),
-                 _DIGEST_HEADER.format(theme="早报"),
                  _WAKE_TEMPLATE.format(title="t", summary="s",
                                        source="weekly")):
         assert "不要调用任何工具" not in text
         assert "推送与调度类工具不可用" in text
 
 
-# ── (d) digest: 老路径回归（注入清单照旧 + settle） ────────────────
+# ── (d) digest: 发送正文并在确认后结算 ───────────────────────────
 
-def test_digest_legacy_path_injects_and_settles(tmp_path):
+def test_digest_delivers_content_and_settles(tmp_path):
     em = EventMailStore(tmp_path / "eventmail.db")
     _seed(em, ["周刊第 400 期"])
     plugin = _plugin(tmp_path, eventmail=em)
     job = _soft_loop_job(plugin, payload="digest:早报")
     assert asyncio.run(plugin.tick(BASE + 60)) == 1
-    msg = plugin._ctx.bus.inbound[0]
-    assert msg.metadata.get("programmatic") is True
-    assert msg.content.startswith("【定时播报任务·早报】")
-    assert "1. [ruanyifeng-weekly] 周刊第 400 期" in msg.content
-    assert _DIGEST_HEADER.format(theme="早报") in msg.content
-    assert em.unsettled_content() == []  # 注入即消费结算
+    assert plugin._ctx.bus.inbound == []
+    msg = plugin._ctx.bus.outbound[0]
+    assert msg.text.startswith("【早报】")
+    assert "1. 周刊第 400 期" in msg.text
+    assert em.unsettled_content() == []
     mail_id = [r["mail_id"] for r in em._conn.execute(
         "SELECT mail_id FROM mail_envelopes WHERE kind='content'"
     ).fetchall()][0]
     detail = {t["action"]: t["detail"]
               for t in em.transitions_for(mail_id)}
-    assert detail["delivered"]["settlement_ref"] == job["id"]
+    assert detail["delivered"]["settlement_ref"].startswith(f"digest:{job['id']}:")
     assert plugin.store.get_job(job["id"])["enabled"] == 0
     em.close()
     plugin.terminate()

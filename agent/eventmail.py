@@ -208,17 +208,23 @@ class EventMailStore:
 
     def settle_content(self, mail_id: str, settlement_ref: str,
                        now: float | None = None) -> bool:
-        """消费结算：content_pending 移除 + delivered transition（night13
-        sched13-digest 摘要出口消费后调用）。非未结算 mail_id → False。"""
-        cur = self._conn.execute(
-            "DELETE FROM content_pending WHERE mail_id = ?", (mail_id,))
-        if cur.rowcount == 0:
-            self._conn.commit()
-            return False
-        self._transition(mail_id, "delivered",
-                         {"settlement_ref": settlement_ref}, _iso(now))
-        self._conn.commit()
-        return True
+        """消费结算：非未结算 mail_id 返回 False。"""
+        return bool(self.settle_content_batch((mail_id,), settlement_ref, now))
+
+    def settle_content_batch(self, mail_ids: tuple[str, ...], settlement_ref: str,
+                             now: float | None = None) -> int:
+        """在同一事务中移出未读条目，并为实际移出的信封记录结算。"""
+        settled = 0
+        now_iso = _iso(now)
+        with self._conn:
+            for mail_id in mail_ids:
+                removed = self._conn.execute(
+                    "DELETE FROM content_pending WHERE mail_id = ?", (mail_id,))
+                if removed.rowcount:
+                    self._transition(mail_id, "delivered",
+                                     {"settlement_ref": settlement_ref}, now_iso)
+                    settled += 1
+        return settled
 
     # ── Alert（投影状态机：pending → delivered/skipped/expired） ──
 

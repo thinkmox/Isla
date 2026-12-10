@@ -15,6 +15,7 @@ import asyncio
 import time
 from types import SimpleNamespace
 
+from agent.eventmail import EventMailStore
 from agent.loop import AgentLoop
 from agent.outbound import OutboundMessage
 from agent.plugins.base import PluginContext
@@ -23,6 +24,8 @@ from agent.plugins.builtin.scheduler_plugin import (
     SchedulerPlugin,
 )
 from agent.prompting import PromptAssembler, PromptBlock
+from agent.provider import ToolCall
+from agent.tools.inbox import InboxTool
 from agent.tools.message_push import PushTool
 from agent.tools.registry import ToolRegistry
 from bus.events import InboundMessage
@@ -80,6 +83,38 @@ def _soft_job(plugin, fire_at=BASE + 60, payload="晨间问候"):
     return plugin.create_job(
         name="播报", trigger="at", payload=payload, channel="qqbot",
         chat_id="c2c:owner", mode="soft", at_time=_iso(fire_at), now=BASE)
+
+
+def test_programmatic_inbox_cannot_consume_before_delivery(tmp_path):
+    async def flow():
+        mailbox = EventMailStore(tmp_path / "eventmail.db")
+        receipt = mailbox.submit_content("test", "batch", [{"title": "测试条目"}], now=BASE)
+        registry = ToolRegistry()
+        registry.register(InboxTool(mailbox))
+
+        class SettlingProvider(RecordingProvider):
+            async def chat(self, *, messages, tools, model, max_tokens, system):
+                if len(self.calls) == 0:
+                    await super().chat(messages=messages, tools=tools, model=model,
+                                       max_tokens=max_tokens, system=system)
+                    return SimpleNamespace(content=None, tool_calls=[
+                        ToolCall("settle", "inbox", {
+                            "action": "settle", "mail_ids": receipt["mail_ids"],
+                        }),
+                    ])
+                assert "主动任务只能读取信箱" in messages[-1]["content"]
+                return SimpleNamespace(content="简报正文", tool_calls=None)
+
+        loop = AgentLoop(bus=MessageBus(), provider=SettlingProvider(), tools=registry)
+        reply = await loop.handle_message(InboundMessage(
+            channel="qqbot", chat_id="c2c:owner", sender="scheduler",
+            content="结算信箱", metadata={"programmatic": True},
+        ))
+        assert reply.text == "简报正文"
+        assert [item["mail_id"] for item in mailbox.unsettled_content()] == receipt["mail_ids"]
+        mailbox.close()
+
+    asyncio.run(flow())
 
 
 # ── soft 全链路（真 bus + run() 消费） ────────────────────────────

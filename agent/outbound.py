@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+SCHEDULER_DIGEST = "scheduler_digest"
+
 
 @dataclass
 class OutboundMessage:
