@@ -3,8 +3,7 @@
 语义来源（常规设计只读参照）：features.py bm25_scores（idf/saturation/
 查询词归一）与 _tail_surprisal（−ln(#严格更大/N)、全零返回全零）；
 readout._evidence_fields 的 current = current_dense + current_bm25
-双通道相加。唯一变体：jieba → 字符 2-gram（NOTES/memory-assumptions
-#7）。全部离线：确定性正交向量 embedder + 显式 started_at。
+双通道相加。全部离线：确定性正交向量 embedder + 显式 started_at。
 """
 from __future__ import annotations
 
@@ -48,20 +47,20 @@ def _make_engine(
     return MemoryEngine(store, DuoEmbedder(), MemoryConfig(**config_kwargs))
 
 
-# ── tokenize / turn_terms（字符 2-gram 变体指纹）──────────────────
+# ── tokenize / turn_terms ─────────────────────────────────────────
 
 
-def test_tokenize_char_bigram_fingerprint():
-    """lowercase、标点/空白只作分界不进词、块内滑窗 2-gram、单字符块
-    即单字词（jieba → 字符 2-gram 唯一变体的指纹断言）。"""
-
-    assert sparse.tokenize("你好，世界 Hello! 猫") == {
-        "你好": 1, "世界": 1, "猫": 1,
-        "he": 1, "el": 1, "ll": 1, "lo": 1,
+def test_tokenize_search_words_and_identifiers():
+    assert sparse.tokenize("你好，世界 HELLO hello! 猫 User_ID42") == {
+        "你好": 1, "世界": 1, "猫": 1, "hello": 2, "user_id42": 1,
     }
-    assert sparse.tokenize("   ") == {}
-    assert sparse.tokenize("苹果苹果") == {"苹果": 2, "果苹": 1}
-    assert sparse.tokenize("AB ab") == {"ab": 2}  # lowercase 合并计数
+    assert sparse.tokenize("   ！？🙂") == {}
+    assert sparse.tokenize("苹果苹果") == {"苹果": 2}
+    assert sparse.tokenize("甲一") == {"甲一": 1}
+    assert sparse.tokenize("南京市长江大桥") == {"南京市": 1, "长江大桥": 1}
+    assert sparse.turn_terms("南京市长江大桥", "") == {
+        "南京": 1, "京市": 1, "南京市": 1, "长江": 1, "大桥": 1, "长江大桥": 1,
+    }
 
 
 def test_turn_terms_merges_user_and_assistant():
@@ -69,7 +68,7 @@ def test_turn_terms_merges_user_and_assistant():
     语义）。"""
 
     assert sparse.turn_terms("苹果", "好") == {"苹果": 1, "好": 1}
-    assert sparse.turn_terms("苹果苹果", "苹果") == {"苹果": 3, "果苹": 1}
+    assert sparse.turn_terms("苹果苹果", "苹果") == {"苹果": 3}
 
 
 # ── bm25_scores 已知值（构造语料手算）────────────────────────────
@@ -178,6 +177,25 @@ def test_sparse_on_direct_semantics_unchanged(tmp_path):
     assert by_text["苹果甜"].direct and by_text["苹果甜"].seed > 0.0
     banana = by_text["香蕉香"]
     assert banana.direct is False and banana.seed == 0.0
+
+
+def test_sparse_recall_uses_search_words_after_reopening_store(tmp_path):
+    # DuoEmbedder gives these texts and queries the same vector.
+    engine = _make_engine(tmp_path)
+    engine.commit_turn("cli", "南京市长江大桥", "记下了", started_at=T0)
+    engine.commit_turn("cli", "Please run hostname", "记下了", started_at=T1)
+    engine.commit_turn("cli", "Calculate the mean", "记下了", started_at=T2)
+    engine.store.close()
+
+    reopened = _make_engine(tmp_path)
+    try:
+        for query, expected in (("长江", "南京市长江大桥"), ("MEAN", "Calculate the mean")):
+            hits = reopened.recall(query, limit=8)
+            assert hits[0].user_text == expected
+            seeds = reopened._recall_seeds_fused(query, reopened.embedder.embed(query))
+            assert set(seeds) == {hits[0].node_id}
+    finally:
+        reopened.store.close()
 
 
 # ── v1 golden 门（默认配置，任何情况下不许放松）──────────────────

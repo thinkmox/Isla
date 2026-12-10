@@ -1,4 +1,4 @@
-"""BM25 稀疏通道（night19-sparse-bm25）：常规设计词项通道的 stdlib 变体。
+"""BM25 稀疏通道与中英混合文本的检索分词。
 
 语义照搬 isla-core plugins/memory/domain/features.py（只读参照）：
 - bm25_scores（L135-166）：idf=log1p((N−df+0.5)/(df+0.5))、saturation=
@@ -7,11 +7,9 @@
 - tail_surprisal（L750-755 _tail_surprisal）：每元素 −ln(#严格更大/N)，
   全零（或空）输入返回全零——排名对比面，最小值恒 0。
 
-唯一变体（偏离登记 docs/memory.md #7）：jieba 分词 →
-字符 2-gram（主仓禁第三方依赖）。分块与原文 encoding.TOKEN_CHUNKS
-同款正则（[A-Za-z0-9_]+ 或 CJK 连续块，标点/空白只作分界不进词），
-块内滑窗取 2-gram、单字符块即单字词。无倒排表：toy 规模逐文档直算，
-确定性（词项按字典序累加，浮点求和顺序与构造顺序无关）。
+中文查询用 Jieba 精确模式，文档用搜索模式扩展子词。英文、数字和
+下划线组成的连续块作为完整词项。
+文档词频按原文计算，词项按字典序累加以保证浮点求和顺序确定。
 """
 from __future__ import annotations
 
@@ -19,20 +17,36 @@ import bisect
 import math
 import re
 from collections import Counter
+from functools import lru_cache
+
+import jieba
 
 TOKEN_CHUNKS = re.compile(r"[A-Za-z0-9_]+|[\u3400-\u9fff]+")
+_TOKENIZER = jieba.Tokenizer()
 
 
-def tokenize(text: str) -> dict[str, int]:
-    """字符 2-gram 词频：lowercase → 正则分块 → 块内滑窗（≥1 字符成词）。"""
+def _chinese_terms(chunk: str, search_mode: bool) -> tuple[str, ...]:
+    cut = _TOKENIZER.cut_for_search if search_mode else _TOKENIZER.cut
+    # 词典分词避免查询和文档对未登录词做出不同的推断。
+    words = tuple(word for word in cut(chunk, HMM=False) if len(word) > 1)
+    # 避免单字重合造成误命中，同时保留无法切出词的完整原文块。
+    return words or (chunk,)
+
+
+_cached_chinese_terms = lru_cache(maxsize=4096)(_chinese_terms)
+
+
+def tokenize(text: str, *, search_mode: bool = False) -> dict[str, int]:
+    """计算词频；文档可用搜索模式扩展长词的子词。"""
 
     terms: Counter[str] = Counter()
     for chunk in TOKEN_CHUNKS.findall(text.lower()):
-        if len(chunk) == 1:
+        if chunk.isascii() or len(chunk) == 1:
             terms[chunk] += 1
-        else:
-            for index in range(len(chunk) - 1):
-                terms[chunk[index:index + 2]] += 1
+            continue
+        # 召回和续接反复处理同一批原文，只缓存较短的中文块。
+        segment = _cached_chinese_terms if len(chunk) <= 256 else _chinese_terms
+        terms.update(segment(chunk, search_mode))
     return dict(terms)
 
 
@@ -41,8 +55,8 @@ def turn_terms(user_text: str, assistant_text: str) -> dict[str, int]:
     features._combined_terms 的 user_terms+assistant_terms 合并语义）。"""
 
     combined: Counter[str] = Counter()
-    combined.update(tokenize(user_text))
-    combined.update(tokenize(assistant_text))
+    combined.update(tokenize(user_text, search_mode=True))
+    combined.update(tokenize(assistant_text, search_mode=True))
     return dict(combined)
 
 
