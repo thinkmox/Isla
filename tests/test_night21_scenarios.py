@@ -97,8 +97,9 @@ class OneShotProvider:
 
 
 def _ctx(bus) -> PluginContext:
-    return PluginContext(bus=bus, provider=object(), model="m",
-                         max_tokens=1)
+    provider = OneShotProvider(
+        '{"sections":[{"title":"本期周刊","body":"整理后的周刊观点。","ids":[1]}]}')
+    return PluginContext(bus=bus, provider=provider, model="m", max_tokens=4000)
 
 
 def _plugin(tmp_path, eventmail=None):
@@ -214,7 +215,7 @@ def test_digest_delivers_content_and_settles(tmp_path):
     assert plugin._ctx.bus.inbound == []
     msg = plugin._ctx.bus.outbound[0]
     assert msg.text.startswith("【早报】")
-    assert "1. 周刊第 400 期" in msg.text
+    assert "整理后的周刊观点。" in msg.text
     assert em.unsettled_content() == []
     mail_id = [r["mail_id"] for r in em._conn.execute(
         "SELECT mail_id FROM mail_envelopes WHERE kind='content'"

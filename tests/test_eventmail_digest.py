@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -18,7 +20,28 @@ BASE = 1_700_000_000.0
 TARGET = "qqbot:c2c:owner"
 
 
-def _setup(tmp_path):
+class DigestProvider:
+    def __init__(self, *, split=False, response=None, finish_reason="stop"):
+        self.split = split
+        self.response = response
+        self.finish_reason = finish_reason
+        self.calls = []
+
+    async def chat(self, *, messages, tools, model, max_tokens, system, **kwargs):
+        assert tools == []
+        request = json.loads(messages[0]["content"])
+        self.calls.append(request)
+        ids = [item["id"] for item in request["items"]]
+        if self.split:
+            sections = [{"title": "一组动态", "body": "经过模型整理的正文。" * 26, "ids": [i]}
+                        for i in ids]
+        else:
+            sections = [{"title": "本期观察", "body": "这是归纳后的专题正文。", "ids": ids}]
+        content = json.dumps({"sections": sections}) if self.response is None else self.response
+        return SimpleNamespace(content=content, finish_reason=self.finish_reason)
+
+
+def _setup(tmp_path, provider=None):
     mailbox = EventMailStore(tmp_path / "eventmail.db")
     bus = MessageBus()
     plugin = SchedulerPlugin(
@@ -26,7 +49,8 @@ def _setup(tmp_path):
         db_path=str(tmp_path / "schedules.db"), clock=lambda: BASE,
         eventmail=mailbox,
     )
-    plugin.initialize(PluginContext(bus=bus, provider=object(), model="m", max_tokens=1))
+    plugin.initialize(PluginContext(bus=bus, provider=provider or DigestProvider(),
+                                    model="m", max_tokens=4000))
     return mailbox, bus, plugin
 
 
@@ -56,7 +80,8 @@ async def _tick(plugin, bus):
 
 def test_digest_settles_only_snapshot_after_delivery(tmp_path):
     async def flow():
-        mailbox, bus, plugin = _setup(tmp_path)
+        provider = DigestProvider()
+        mailbox, bus, plugin = _setup(tmp_path, provider)
         initial = set(_seed(mailbox, 2))
         _job(plugin)
         sent = []
@@ -72,7 +97,11 @@ def test_digest_settles_only_snapshot_after_delivery(tmp_path):
         bus.subscribe_outbound("qqbot", deliver)
         assert await _tick(plugin, bus) == 1
         assert len(sent) == 1 and sent[0].chat_id == "c2c:owner"
-        assert "周刊0" in sent[0].text and "https://r.example/1" in sent[0].text
+        assert len(provider.calls) == 1
+        assert {item["title"] for item in provider.calls[0]["items"]} == {"周刊0", "周刊1"}
+        assert "这是归纳后的专题正文。" in sent[0].text
+        assert "周刊0" not in sent[0].text
+        assert "https://r.example/1" in sent[0].text
         assert {i["mail_id"] for i in mailbox.unsettled_content()} == set(arrivals)
         for mail_id in initial:
             delivered = mailbox.transitions_for(mail_id)[-1]
@@ -86,7 +115,7 @@ def test_digest_settles_only_snapshot_after_delivery(tmp_path):
 @pytest.mark.parametrize("failure", ["exception", "rejected", "no-channel", "later-page"])
 def test_digest_failure_preserves_all_unread(tmp_path, failure):
     async def flow():
-        mailbox, bus, plugin = _setup(tmp_path)
+        mailbox, bus, plugin = _setup(tmp_path, DigestProvider(split=True))
         initial = set(_seed(mailbox, 12, "测" * 170))
         job = _job(plugin)
         attempted = []
@@ -119,6 +148,24 @@ def test_digest_failure_preserves_all_unread(tmp_path, failure):
     asyncio.run(flow())
 
 
+@pytest.mark.parametrize("provider", [
+    DigestProvider(response="19 条都已结算完，信箱空了。"),
+    DigestProvider(response='{"sections":[{"title":"要点","body":"只整理一条。","ids":[1]}]}'),
+    DigestProvider(response='{"sections":[{"title":"要点","body":"重复一条。","ids":[1,1]}]}'),
+    DigestProvider(finish_reason="length"),
+])
+def test_incomplete_model_draft_keeps_unread_without_sending(tmp_path, provider):
+    mailbox, bus, plugin = _setup(tmp_path, provider)
+    initial = set(_seed(mailbox, 2))
+    job = _job(plugin)
+    assert asyncio.run(plugin.tick(BASE + 60)) == 0
+    assert bus.outbound_size == 0
+    assert plugin.store.get_job(job["id"])["last_status"] == "failed"
+    assert {item["mail_id"] for item in mailbox.unsettled_content()} == initial
+    plugin.terminate()
+    mailbox.close()
+
+
 def test_digest_empty_silently_skipped(tmp_path):
     mailbox, bus, plugin = _setup(tmp_path)
     job = _job(plugin)
@@ -140,7 +187,7 @@ def test_qqbot_digest_failure_does_not_leave_untracked_replay(tmp_path):
         class RejectingAPI:
             async def send_c2c_message(self, target, text, seq, msg_id=None):
                 assert target == "owner"
-                assert "周刊0" in text
+                assert "归纳后的专题正文" in text
                 raise OSError("send failed")
 
         channel = QQBotChannel(bus, RejectingAPI(), allow_from=["owner"], inbox=inbox)
@@ -160,7 +207,7 @@ def test_digest_and_plain_soft_coexist(tmp_path):
         _job(plugin, payload="今天的心情")
 
         async def deliver(message):
-            assert "周刊0" in message.text
+            assert "归纳后的专题正文" in message.text
 
         bus.subscribe_outbound("qqbot", deliver)
         assert await _tick(plugin, bus) == 2
