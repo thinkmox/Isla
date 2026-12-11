@@ -16,6 +16,7 @@ from pathlib import Path
 
 from agent.dispatch.dispatcher import ChannelDispatcher
 from agent.dispatch.events import RECEIPT_SUCCESS
+from agent.outbound import SCHEDULER_DIGEST
 from bus.events import InboundMessage
 from bus.queue import MessageBus
 from channels.qq_api import OneBotApiError
@@ -268,7 +269,10 @@ class QQChannel:
             # 文本，跨片结构不被切碎）
             media_suffix = _cq_image_suffix(getattr(msg, "media", None))
             out_text = self._out_text(msg.text)
-            if self._dispatcher is not None and msg.seq is not None:
+            # 简报重试从未读信箱重新生成，渠道重放无法确认原批次。
+            source_kind = (getattr(msg, "metadata", None) or {}).get("source_kind")
+            if (self._dispatcher is not None and msg.seq is not None
+                    and source_kind != SCHEDULER_DIGEST):
                 delivery_id = f"qq|{target}|{msg.seq}"
 
                 async def send(_ch, text):

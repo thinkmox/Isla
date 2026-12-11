@@ -8,6 +8,7 @@ from agent.expression_delivery import (
     STATUS_DELIVERED,
     STATUS_DELIVERY_FAILED,
     STATUS_GENERATED,
+    STATUS_GENERATION_FAILED,
 )
 from agent.outbound import OutboundMessage
 from bus.events import DeltaMessage, InboundMessage
@@ -49,6 +50,23 @@ class MessageBus:
     async def publish_inbound(self, msg: InboundMessage) -> None:
         """channel → agent"""
         await self._inbound.put(msg)
+
+    async def publish_inbound_confirmed(
+        self, msg: InboundMessage, *, timeout: float = 180.0,
+    ) -> bool:
+        """Wait for the agent turn's generation failure or transport result."""
+        expression_id = (msg.metadata or {}).get("expression_id")
+        if not expression_id or expression_id in self._delivery_waiters:
+            raise ValueError("confirmed delivery needs a unique expression_id")
+        waiter: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+        self._delivery_waiters[expression_id] = waiter
+        try:
+            await self.publish_inbound(msg)
+            return await asyncio.wait_for(waiter, timeout=timeout)
+        except asyncio.TimeoutError:
+            return False
+        finally:
+            self._delivery_waiters.pop(expression_id, None)
 
     async def consume_inbound(self) -> InboundMessage:
         """阻塞直到有消息可消费"""
@@ -95,7 +113,7 @@ class MessageBus:
         方故障不影响其余结算，也不炸分发循环）"""
         waiter = self._delivery_waiters.get(expression_id)
         if waiter is not None and not waiter.done() and status in (
-            STATUS_DELIVERED, STATUS_DELIVERY_FAILED,
+            STATUS_DELIVERED, STATUS_DELIVERY_FAILED, STATUS_GENERATION_FAILED,
         ):
             waiter.set_result(status == STATUS_DELIVERED)
         for cb in list(self._receipt_subscribers):

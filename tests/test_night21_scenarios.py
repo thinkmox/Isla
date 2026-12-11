@@ -23,8 +23,10 @@ from types import SimpleNamespace
 
 from agent.eventmail import EventMailStore
 from agent.loop import AgentLoop
+from agent.outbound import SCHEDULER_DIGEST
 from agent.plugins.base import Plugin, PluginContext
 from agent.plugins.builtin.scheduler_plugin import (
+    _DIGEST_HEADER,
     _SOFT_DISABLED_TOOLS,
     _SOFT_TEMPLATE,
     SchedulerPlugin,
@@ -55,12 +57,12 @@ class FakeBus:
     async def publish_outbound(self, msg) -> None:
         self.outbound.append(msg)
 
-    async def publish_outbound_confirmed(self, msg) -> bool:
-        await self.publish_outbound(msg)
-        return True
-
     async def publish_inbound(self, msg) -> None:
         self.inbound.append(msg)
+
+    async def publish_inbound_confirmed(self, msg) -> bool:
+        await self.publish_inbound(msg)
+        return True
 
 
 class TwoStageProvider:
@@ -97,9 +99,7 @@ class OneShotProvider:
 
 
 def _ctx(bus) -> PluginContext:
-    provider = OneShotProvider(
-        '{"sections":[{"title":"本期周刊","body":"整理后的周刊观点。","ids":[1]}]}')
-    return PluginContext(bus=bus, provider=provider, model="m", max_tokens=4000)
+    return PluginContext(bus=bus, provider=OneShotProvider(), model="m", max_tokens=4000)
 
 
 def _plugin(tmp_path, eventmail=None):
@@ -206,23 +206,24 @@ def test_tool_using_templates_fence_text():
 
 # ── (d) digest: 发送正文并在确认后结算 ───────────────────────────
 
-def test_digest_delivers_content_and_settles(tmp_path):
+def test_digest_publishes_content_and_settles_on_confirmation(tmp_path):
     em = EventMailStore(tmp_path / "eventmail.db")
-    _seed(em, ["周刊第 400 期"])
+    mail_id, = _seed(em, ["周刊第 400 期"])
     plugin = _plugin(tmp_path, eventmail=em)
     job = _soft_loop_job(plugin, payload="digest:早报")
     assert asyncio.run(plugin.tick(BASE + 60)) == 1
-    assert plugin._ctx.bus.inbound == []
-    msg = plugin._ctx.bus.outbound[0]
-    assert msg.text.startswith("【早报】")
-    assert "整理后的周刊观点。" in msg.text
+    msg, = plugin._ctx.bus.inbound
+    assert msg.content.splitlines() == [
+        _DIGEST_HEADER.format(theme="早报"),
+        f"1. [{SRC}] 周刊第 400 期  https://r.example/0",
+    ]
+    assert msg.metadata["programmatic"] is True
+    assert msg.metadata["source_kind"] == SCHEDULER_DIGEST
+    assert msg.metadata["expression_id"].startswith(f"digest:{job['id']}:")
     assert em.unsettled_content() == []
-    mail_id = [r["mail_id"] for r in em._conn.execute(
-        "SELECT mail_id FROM mail_envelopes WHERE kind='content'"
-    ).fetchall()][0]
     detail = {t["action"]: t["detail"]
               for t in em.transitions_for(mail_id)}
-    assert detail["delivered"]["settlement_ref"].startswith(f"digest:{job['id']}:")
+    assert detail["delivered"]["settlement_ref"] == msg.metadata["expression_id"]
     assert plugin.store.get_job(job["id"])["enabled"] == 0
     em.close()
     plugin.terminate()

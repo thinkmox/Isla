@@ -17,7 +17,7 @@ from types import SimpleNamespace
 
 from agent.eventmail import EventMailStore
 from agent.loop import AgentLoop
-from agent.outbound import OutboundMessage
+from agent.outbound import OutboundMessage, SCHEDULER_DIGEST
 from agent.plugins.base import PluginContext
 from agent.plugins.builtin.scheduler_plugin import (
     _SOFT_DISABLED_TOOLS,
@@ -108,7 +108,11 @@ def test_programmatic_inbox_cannot_consume_before_delivery(tmp_path):
         loop = AgentLoop(bus=MessageBus(), provider=SettlingProvider(), tools=registry)
         reply = await loop.handle_message(InboundMessage(
             channel="qqbot", chat_id="c2c:owner", sender="scheduler",
-            content="结算信箱", metadata={"programmatic": True},
+            content="结算信箱",
+            metadata={
+                "programmatic": True, "expression_id": "digest:test",
+                "source_kind": SCHEDULER_DIGEST,
+            },
         ))
         assert reply.text == "简报正文"
         assert [item["mail_id"] for item in mailbox.unsettled_content()] == receipt["mail_ids"]

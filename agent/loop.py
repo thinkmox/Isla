@@ -24,7 +24,7 @@ from agent.session_store import (
 from bus.events import InboundMessage
 from bus.queue import MessageBus
 from agent.interrupt import INTERRUPT_MARK
-from agent.outbound import OutboundMessage
+from agent.outbound import OutboundMessage, SCHEDULER_DIGEST
 from agent.plugins.base import PluginContext, TurnHandle
 from agent.plugins.builtin.compaction_plugin import CompactionPlugin
 from agent.plugins.builtin.alarm_plugin import AlarmPlugin
@@ -451,11 +451,12 @@ class AgentLoop:
                             self._schedule_post_turn(turn)
                 except Exception as e:
                     logger.error(f"处理消息出错: {e}", exc_info=True)
-                    await self.bus.publish_outbound(OutboundMessage(
-                        channel=msg.channel,
-                        role="assistant",
-                        text=f"出错：{e}",
-                    ))
+                    if (msg.metadata or {}).get("source_kind") != SCHEDULER_DIGEST:
+                        await self.bus.publish_outbound(OutboundMessage(
+                            channel=msg.channel,
+                            role="assistant",
+                            text=f"出错：{e}",
+                        ))
                     # 插件错误钩子（night12）：自报警等经 on_error 分发
                     await self._plugins.dispatch_on_error(msg, e)
             except asyncio.TimeoutError:
@@ -609,7 +610,9 @@ class AgentLoop:
         # night13 sched13-soft：调度器注入的 programmatic 回合——防套娃
         # 剔除工具 schema，回复定向目标会话（user 事件行也以
         # programmatic_task 类别落库——本值在 user 追加点之前已算好）
-        programmatic = bool((msg.metadata or {}).get("programmatic"))
+        metadata = msg.metadata or {}
+        programmatic = bool(metadata.get("programmatic"))
+        is_digest = programmatic and metadata.get("source_kind") == SCHEDULER_DIGEST
         isolated = self._conversation_isolation_enabled and programmatic
         history = self._history.get(msg.session_key)
         if history is None:
@@ -719,7 +722,10 @@ class AgentLoop:
         # 流式分片路由：传入 on_delta 时只用传入者（web 直推，不走 bus）；
         # 否则 provider 具备流式能力时经 bus delta 通道分发（供
         # telegram/qqbot 订阅消费）。非流式 provider 一律不产生回调。
-        if on_delta is None and getattr(self.provider, "streams_deltas", False):
+        if is_digest:
+            # 分片没有目标 chat_id，定向简报只发送完成的正文。
+            on_delta = None
+        elif on_delta is None and getattr(self.provider, "streams_deltas", False):
             async def sink(delta: str) -> None:
                 await self.bus.publish_delta(msg.channel, delta)
             on_delta = sink
@@ -746,16 +752,22 @@ class AgentLoop:
         # 分发按它产生统一回执）；provider 空回复/占位/中断截断/迭代耗
         # 尽=生成失败——回执 generation_failed（表达不结算、无推送计
         # 数），且出站不携带溯源键（不产生 delivered 回执）
-        expr_meta: dict = {}
-        if programmatic:
-            expr_meta = _expression_passthrough(msg.metadata)
-            if expr_meta.get("expression_id") and _is_failed_generation(reply):
+        expr_meta = _expression_passthrough(metadata) if programmatic else {}
+        expr_id = expr_meta.get("expression_id")
+        if (expr_id or is_digest) and _is_failed_generation(reply):
+            if expr_id:
                 try:
                     await self.bus.emit_delivery_receipt(
-                        expr_meta["expression_id"], STATUS_GENERATION_FAILED)
+                        expr_id, STATUS_GENERATION_FAILED)
                 except Exception as e:
                     logger.warning("投递回执（generation_failed）广播失败: %s", e)
-                expr_meta = {}
+            expr_meta = {}
+            if is_digest:
+                self._pad_seqs(seqs, history)
+                return OutboundMessage(
+                    channel=msg.channel, role="assistant", text="", chat_id=msg.chat_id,
+                    metadata=None,
+                )
         # meme 装饰点（night25-meme-kernel）：回复产出后、_log_event 前
         # ——剥标记后净文本进落库/记忆 commit/consolidation/回放全下
         # 游；media 附 OutboundMessage 出站（不入库，同 night15 入站先
@@ -1718,7 +1730,12 @@ class AgentLoop:
                     if _nonempty_content(response.content)
                     else _EMPTY_REPLY_PLACEHOLDER
                 )
-                history.append({"role": "assistant", "content": content})
+                is_digest = (
+                    programmatic and turn is not None
+                    and (turn.msg.metadata or {}).get("source_kind") == SCHEDULER_DIGEST
+                )
+                if not is_digest or not _is_failed_generation(content):
+                    history.append({"role": "assistant", "content": content})
                 return content
 
         if broke:

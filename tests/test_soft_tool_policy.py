@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from agent.eventmail import EventMailStore
 from agent.loop import AgentLoop
 from agent.plugins.builtin.scheduler_plugin import (
+    _DIGEST_HEADER,
     _SOFT_DISABLED_TOOLS,
     _SOFT_TEMPLATE,
     ScheduleTool,
@@ -112,6 +113,14 @@ def test_soft_template_announces_tools_with_fence():
     assert "推送与调度类工具不可用" in soft
 
 
+def test_digest_header_announces_read_only_tools_and_selection():
+    digest = _DIGEST_HEADER.format(theme="早报")
+    assert "早报" in digest and "请挑选值得说的" in digest
+    assert "结合你的记忆" in digest
+    assert "web_fetch" in digest and "inbox" in digest
+    assert "信箱只读，推送与调度类工具不可用" in digest
+
+
 def test_wake_template_announces_tools_with_fence():
     wake = _WAKE_TEMPLATE.format(title="t", summary="s", source="weekly")
     assert "不要调用任何工具" not in wake
@@ -123,4 +132,5 @@ def test_wake_template_announces_tools_with_fence():
 def test_schedule_description_teaches_receipt_backed_digest():
     desc = ScheduleTool.description
     assert "digest:主题" in desc and "正文确认送达后结算" in desc
-    assert "发送失败保留未读" in desc
+    assert "Isla" in desc and "自然的简报" in desc
+    assert "生成或发送失败保留未读" in desc
