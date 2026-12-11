@@ -19,14 +19,25 @@ if [ -z "$BACKUP" ]; then
 fi
 echo "[rollback] 使用备份: $BACKUP"
 
-echo "[rollback 2/4] 停服 + 覆盖解包恢复（--exclude=.venv）"
+echo "[rollback 2/4] 停服 + 覆盖解包恢复（保留 .venv/data/memory/logs）"
 ssh "$HOST" "sudo -n systemctl stop isla-qqbot"
-ssh "$HOST" "tar xzf '$BACKUP' -C $DIR --exclude=.venv --overwrite"
+ssh "$HOST" "tar xzf '$BACKUP' -C '$DIR' \
+  --no-same-owner --overwrite \
+  --exclude=.venv --exclude=.venv-feeds \
+  --exclude=./data --exclude=./memory --exclude=./logs \
+  --exclude=./deployment-backups"
+ssh "$HOST" "cat '$DIR/VERSION' 2>/dev/null || true"
 
 echo "[rollback 3/4] 启动 isla-qqbot"
 ssh "$HOST" "sudo -n systemctl start isla-qqbot"
 
 echo "[rollback 4/4] 健康检查（sleep 8 → is-active）"
 sleep 8
-ssh "$HOST" "systemctl is-active isla-qqbot"
+IS_ACTIVE_RC=0
+ssh "$HOST" "systemctl is-active isla-qqbot" || IS_ACTIVE_RC=$?
+if [ "$IS_ACTIVE_RC" -ne 0 ]; then
+  ssh "$HOST" "journalctl -u isla-qqbot -n 10 --no-pager" || true
+  echo "[rollback] 健康检查失败（is-active rc=$IS_ACTIVE_RC）" >&2
+  exit "$IS_ACTIVE_RC"
+fi
 echo "[rollback] 完成: $BACKUP → $HOST:$DIR"

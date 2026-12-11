@@ -23,13 +23,33 @@ else
   echo "[deploy 0/7] 未配置 backup remote（跳过；初始化：bash automation/backup-remote.sh --init）"
 fi
 
-echo "[deploy 1/7] 远程时间戳备份 → $HOST:$DIR"
-ssh "$HOST" "f=/tmp/isla-backup-\$(date +%Y%m%d-%H%M%S).tgz && \
-  tar czf \"\$f\" -C $DIR --exclude=.venv --exclude=./memory --exclude=./data --exclude=./logs . && \
-  chmod 600 \"\$f\" && echo \"backup: \$f\""
+echo "[deploy 1/7] 预检权限 + 远程时间戳备份 → $HOST:$DIR"
+ssh "$HOST" "set -euo pipefail
+  for p in '$DIR' '$DIR/main.py' '$DIR/VERSION'; do
+    if [ -e \"\$p\" ] && [ ! -w \"\$p\" ]; then
+      echo \"[deploy] 权限不足: \$p 不可写（请先修正属主，如 sudo chown -R \$(id -un):\$(id -gn) '$DIR/main.py' '$DIR/VERSION'）\" >&2
+      exit 1
+    fi
+  done
+  f=/tmp/isla-backup-\$(date +%Y%m%d-%H%M%S).tgz
+  tar czf \"\$f\" -C '$DIR' \
+    --exclude=.venv \
+    --exclude=.venv-feeds \
+    --exclude=./memory \
+    --exclude=./data \
+    --exclude=./logs \
+    --exclude=./deployment-backups \
+    --exclude=./.pytest_cache \
+    --exclude='__pycache__' \
+    --exclude='*.pyc' \
+    --exclude='./config-backup-*' \
+    --exclude='./config.json.*' \
+    .
+  chmod 600 \"\$f\"
+  echo \"backup: \$f\""
 
 echo "[deploy 2/7] git archive 推送 HEAD ($SHORT_COMMIT)"
-git archive --format=tar HEAD | ssh "$HOST" "tar -xf - -C $DIR"
+git archive --format=tar HEAD | ssh "$HOST" "tar --no-same-owner --overwrite -xf - -C '$DIR'"
 
 echo "[deploy 3/7] 写 $DIR/VERSION"
 VERSION_LINE="$SHORT_COMMIT $(date -u +%Y-%m-%dT%H:%M:%SZ)"
