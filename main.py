@@ -31,6 +31,7 @@ from agent.memory.embedder import (
 from agent.interrupt import InterruptController
 from agent.memory.engine import MemoryEngine
 from agent.memory.store import MemoryStore
+from agent.observability import ObservabilityStore
 from agent.persona import ensure_veda, read_veda, reset_veda
 from agent.persona_interests import merge_keywords, parse_interest_keywords
 from agent.plugins.builtin.scheduler_plugin import SchedulerPlugin
@@ -50,6 +51,7 @@ from agent.provider import LLMProvider
 from agent.session_store import SessionStore
 from agent.skills import SkillsLoader, skills_config_from_dict
 from agent.plugins.builtin.mcp_plugin import McpPlugin
+from agent.plugins.builtin.observability_plugin import ObservabilityPlugin
 from agent.plugins.builtin.skills_plugin import SkillsPlugin
 from agent.tools.inbox import InboxTool
 from agent.tools.message_push import PushTool
@@ -372,6 +374,9 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
 
     store = SessionStore(config.db_path)
     loop.session_store = store
+    loop.register_plugin(ObservabilityPlugin(
+        ObservabilityStore(Path(config.db_path).parent / "observability.db"),
+    ))
     from agent.tools.history_recall import HistoryRecallTool
 
     def _history_scope_provider():
@@ -1272,9 +1277,22 @@ def run_web(config_path: str = "config.json", port: int | None = None) -> None:
         sharded=config.delivery_sharded,
         delta_bytes=config.delivery_delta_bytes,
         stream_deltas=config.web_stream_delta,
+        data_dir=Path(config.db_path).parent,
     )
     # host 来自 config.web_host（默认 127.0.0.1），本机单用户、无鉴权
     uvicorn.run(app, host=config.web_host, port=port or config.web_port)
+
+
+def run_observability(
+    config_path: str, port: int | None = None, data_dir: str | None = None,
+) -> None:
+    import uvicorn
+
+    from channels.web import create_observability_app
+
+    config = Config.load(config_path)
+    resolved_data_dir = Path(data_dir) if data_dir is not None else Path(config.db_path).parent
+    uvicorn.run(create_observability_app(resolved_data_dir), host=config.web_host, port=port or 8080)
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -1287,6 +1305,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--web", action="store_true",
         help="以 Web Chat 渠道启动（FastAPI + WebSocket 单页 UI）",
     )
+    parser.add_argument(
+        "--observability", action="store_true",
+        help="只启动观测面板（默认端口 8080）",
+    )
+    parser.add_argument("--data-dir", help="观测面板读取的数据库目录")
     parser.add_argument(
         "--telegram", action="store_true",
         help="以 Telegram Bot 渠道启动（需在 config.json 配置 telegram_bot_token）",
@@ -1323,7 +1346,9 @@ if __name__ == "__main__":
         print(f"找不到配置文件 {ns.config!r}，请先复制 config.example.json 为 config.json 并填写 API Key。")
         sys.exit(1)
 
-    if ns.web:
+    if ns.observability:
+        run_observability(ns.config, ns.port, ns.data_dir)
+    elif ns.web:
         run_web(ns.config, ns.port)
     elif ns.telegram:
         run_telegram(ns.config)

@@ -15,11 +15,12 @@ import logging
 from pathlib import Path
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 
 from agent.dispatch.dispatcher import ChannelDispatcher
 from agent.dispatch.events import RECEIPT_SUCCESS
 from agent.dispatch.slicing import DELTA_BYTES, plan_delivery
+from agent.observability import ObservabilityReader
 from agent.outbound import OutboundMessage
 from bus.events import InboundMessage
 
@@ -129,8 +130,39 @@ async def _deliver_sharded(ws: "WebSocket", dispatcher: ChannelDispatcher,
         raise RuntimeError(f"投递失败: {receipt.detail}")
 
 
+def _observability_page():
+    path = Path(__file__).resolve().parent.parent / "static" / "observability.html"
+    try:
+        return HTMLResponse(path.read_text(encoding="utf-8"))
+    except OSError:
+        return JSONResponse({"status": "ok", "overview": "/api/observability/overview"})
+
+
+def mount_observability(
+    app: FastAPI, data_dir: str | Path, *, include_journal: bool = True,
+) -> None:
+    reader = ObservabilityReader(data_dir, include_journal=include_journal)
+    for path in ("/observability", "/dashboard"):
+        app.add_api_route(path, _observability_page, methods=["GET"], response_class=HTMLResponse)
+    for path, endpoint in (
+        ("overview", reader.get_overview),
+        ("turns", reader.get_turns),
+        ("eventmail", reader.get_eventmail_and_schedules),
+        ("proactive", reader.get_proactive),
+        ("health", reader.get_health),
+    ):
+        app.add_api_route(f"/api/observability/{path}", endpoint, methods=["GET"])
+
+
+def create_observability_app(data_dir: str | Path, *, include_journal: bool = True) -> FastAPI:
+    app = FastAPI(title="Isla Observability")
+    mount_observability(app, data_dir, include_journal=include_journal)
+    app.add_api_route("/", _observability_page, methods=["GET"], response_class=HTMLResponse)
+    return app
+
+
 def create_app(loop, inbox=None, sharded=False, delta_bytes=DELTA_BYTES,
-               stream_deltas=True) -> FastAPI:
+               stream_deltas=True, data_dir=None) -> FastAPI:
     """薄壳：WS 直连 AgentLoop 的 turn 输出（不经 MessageBus）。
 
     既有 create_app(loop) 位置调用完全兼容。sharded=True 且 inbox 注入时
@@ -149,6 +181,10 @@ def create_app(loop, inbox=None, sharded=False, delta_bytes=DELTA_BYTES,
     """
     dispatcher = ChannelDispatcher(inbox) if sharded and inbox is not None else None
     app = FastAPI(title="Isla Web Chat")
+    if data_dir is None:
+        db_path = getattr(getattr(loop, "session_store", None), "db_path", None)
+        data_dir = Path(db_path).parent if db_path else Path("data")
+    mount_observability(app, data_dir)
 
     @app.get("/")
     async def index():

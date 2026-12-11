@@ -1,0 +1,393 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Isla Observability · 只读面板</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #10141c;
+    --panel: #1a2029;
+    --text: #e6ebf2;
+    --muted: #8a94a6;
+    --border: #2d3848;
+    --blue: #a5c9ff;
+    --green: #8cdda9;
+    --amber: #f0c484;
+    --red: #ff9d9d;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.5 system-ui, "Segoe UI", "Microsoft YaHei", sans-serif;
+  }
+  button, select { font: inherit; }
+  a { color: var(--blue); text-underline-offset: 3px; }
+  button, select {
+    color: var(--text); background: #202b3a; border: 1px solid var(--border);
+    border-radius: 6px; padding: 6px 10px;
+  }
+  button { cursor: pointer; }
+  button:hover, button[aria-pressed="true"] { background: #2b405a; border-color: #537399; }
+  :focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
+  header { background: var(--panel); border-bottom: 1px solid var(--border); }
+  .header-inner, main { width: min(1500px, 100%); margin: 0 auto; padding: 16px 24px; }
+  .header-inner, .toolbar, .tabs, .badges {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+  }
+  .header-inner { justify-content: space-between; }
+  h1, h2, h3, p { margin: 0; }
+  h1 { font-size: clamp(18px, 3vw, 22px); }
+  #refresh-status { color: var(--muted); font-size: 12px; }
+  #refresh-status.error { color: var(--red); }
+  .toolbar label { display: inline-flex; align-items: center; gap: 5px; }
+  .toolbar a { margin-left: 4px; }
+  .metrics { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; }
+  .metric, .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 9px; }
+  .metric { min-width: 0; padding: 10px 12px; }
+  .metric h2 { color: var(--muted); font-size: 12px; font-weight: 600; margin-bottom: 5px; }
+  .metric-value { font-size: 20px; font-weight: 650; min-height: 30px; font-variant-numeric: tabular-nums; }
+  .metric-value.badges { gap: 5px; font-size: 12px; font-weight: 500; }
+  .tabs { margin: 18px 0 12px; padding-bottom: 10px; border-bottom: 1px solid var(--border); }
+  .tabs button { background: transparent; }
+  .tabs button[aria-pressed="true"], .tabs button:hover { background: #2b405a; }
+  .view { margin-bottom: 18px; }
+  .view h2 { margin: 0 0 8px; font-size: 17px; }
+  .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .panel { min-width: 0; overflow: hidden; }
+  .panel.wide { grid-column: 1 / -1; }
+  .panel h3 { font-size: 14px; padding: 10px 12px; border-bottom: 1px solid var(--border); }
+  .panel > p, .panel > .badges { padding: 10px 12px; }
+  .table-wrap { overflow: auto; max-height: 420px; }
+  table { border-collapse: separate; border-spacing: 0; width: 100%; text-align: left; }
+  th, td { padding: 7px 10px; border-bottom: 1px solid #293342; vertical-align: top; }
+  th {
+    position: sticky; top: 0; z-index: 1; background: #222c39; color: var(--muted);
+    font-size: 12px; white-space: nowrap;
+  }
+  td { font-size: 13px; overflow-wrap: anywhere; white-space: pre-wrap; }
+  td.nowrap { white-space: nowrap; font-variant-numeric: tabular-nums; }
+  tr:last-child td { border-bottom: 0; }
+  tbody tr:hover { background: #202936; }
+  .muted { color: var(--muted); }
+  .badge {
+    display: inline-block; border: 1px solid currentColor; border-radius: 100px;
+    color: var(--muted); padding: 1px 7px; font-size: 11px; white-space: nowrap;
+  }
+  .badge.good { color: var(--green); }
+  .badge.warn { color: var(--amber); }
+  .badge.bad { color: var(--red); }
+  details summary { cursor: pointer; color: var(--blue); }
+  .db-list { margin-bottom: 16px; }
+  .db-list > summary { padding: 9px 12px; }
+  @media (max-width: 1040px) { .metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+  @media (max-width: 760px) {
+    .header-inner, main { padding: 12px; }
+    .grid { grid-template-columns: minmax(0, 1fr); }
+  }
+  @media (max-width: 440px) { .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+</style>
+</head>
+<body>
+<header>
+  <div class="header-inner">
+    <div>
+      <h1>Isla Observability · 只读面板</h1>
+      <p id="refresh-status" role="status">正在加载…</p>
+    </div>
+    <div class="toolbar">
+      <button id="refresh" type="button">手动刷新</button>
+      <label><input type="checkbox" id="auto"> 自动刷新 (15s)</label>
+      <label>条数
+        <select id="limit"><option>20</option><option selected>50</option><option>100</option></select>
+      </label>
+      <a href="/">Web Chat</a>
+    </div>
+  </div>
+</header>
+<main>
+  <section class="metrics" aria-label="概览指标">
+    <div class="metric"><h2>未读订阅池</h2><div id="k-unread" class="metric-value">—</div></div>
+    <div class="metric"><h2>待发告警</h2><div id="k-alerts" class="metric-value">—</div></div>
+    <div class="metric"><h2>启用的定时任务</h2><div id="k-jobs" class="metric-value">—</div></div>
+    <div class="metric"><h2>主动分享 / 沉默</h2><div id="k-decisions" class="metric-value badges">—</div></div>
+    <div class="metric"><h2>表达投递状态</h2><div id="k-delivery" class="metric-value badges">—</div></div>
+    <div class="metric"><h2>近期报错</h2><div id="k-errors" class="metric-value">—</div></div>
+  </section>
+  <nav class="tabs" aria-label="面板视图">
+    <button type="button" data-view="all" aria-pressed="true">全部总览</button>
+    <button type="button" data-view="turns" aria-pressed="false">对话 · 记忆 · 压缩</button>
+    <button type="button" data-view="eventmail" aria-pressed="false">EventMail · 定时任务</button>
+    <button type="button" data-view="proactive" aria-pressed="false">主动表达 · 沉默原因</button>
+    <button type="button" data-view="health" aria-pressed="false">报错 · 渠道投递</button>
+  </nav>
+  <section class="view" id="turns"><h2>对话 · 记忆 · 压缩</h2><div class="grid"></div></section>
+  <section class="view" id="eventmail"><h2>EventMail · 定时任务</h2><div class="grid"></div></section>
+  <section class="view" id="proactive"><h2>主动表达 · 沉默原因</h2><div class="grid"></div></section>
+  <section class="view" id="health"><h2>报错 · 渠道投递</h2><div class="grid"></div></section>
+  <details id="databases" class="panel db-list">
+    <summary>数据库</summary>
+    <p id="data-directory" class="muted"></p>
+    <div id="db-files"></div>
+  </details>
+</main>
+<script>
+  "use strict";
+  const byId = id => document.getElementById(id);
+  const views = ["turns", "eventmail", "proactive", "health"];
+  const good = new Set(["ok", "delivered", "shared", "enabled", "present"]);
+  const warn = new Set(["pending", "queued", "generated", "checking", "silenced", "deferred", "disabled"]);
+  const bad = new Set(["error", "failed", "delivery_failed", "generation_failed", "missing"]);
+
+  function element(tag, text, className) {
+    const node = document.createElement(tag);
+    if (text != null) node.textContent = String(text);
+    if (className) node.className = className;
+    return node;
+  }
+
+  function badge(value, label = value) {
+    const tone = good.has(value) ? "good" : warn.has(value) ? "warn" : bad.has(value) ? "bad" : "";
+    return element("span", label, "badge " + tone);
+  }
+
+  function countBadges(target, counts) {
+    target.replaceChildren(...Object.entries(counts).map(([key, value]) => badge(key, key + " " + value)));
+    if (!target.childNodes.length) target.textContent = "—";
+  }
+
+  function time(value) {
+    if (value == null || value === "") return "—";
+    const date = new Date(typeof value === "number" ? value * 1000 : value);
+    return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
+  }
+
+  function status(value) {
+    return value == null || value === "" ? "—" : badge(value);
+  }
+
+  function compactionSummary(preview, row) {
+    if (!row.summary || row.summary === preview) return preview;
+    const details = element("details");
+    details.append(element("summary", preview), element("div", row.summary));
+    return details;
+  }
+
+  function table(rows, columns) {
+    if (!rows.length) return element("p", "暂无记录", "muted");
+    const wrap = element("div", null, "table-wrap");
+    const node = element("table");
+    const header = node.createTHead().insertRow();
+    for (const [, label] of columns) {
+      const heading = element("th", label);
+      heading.scope = "col";
+      header.append(heading);
+    }
+    const body = node.createTBody();
+    for (const row of rows) {
+      const tr = body.insertRow();
+      for (const [key, , format] of columns) {
+        const td = tr.insertCell();
+        const value = format ? format(row[key], row) : row[key];
+        if (format === time) td.className = "nowrap";
+        if (value instanceof Node) td.append(value);
+        else td.textContent = value == null || value === "" ? "—" : String(value);
+      }
+    }
+    wrap.append(node);
+    return wrap;
+  }
+
+  function panel(title, rows, columns, { wide = false, counts } = {}) {
+    const node = element("section", null, wide ? "panel wide" : "panel");
+    node.append(element("h3", title));
+    if (counts) {
+      const badges = element("div", null, "badges");
+      countBadges(badges, counts);
+      node.append(badges);
+    }
+    node.append(table(rows, columns));
+    return node;
+  }
+
+  function fill(id, ...panels) {
+    byId(id).querySelector(".grid").replaceChildren(...panels);
+  }
+
+  function renderTurns(data) {
+    fill("turns",
+      panel("对话轨迹", data.traces, [
+        ["finished_at", "完成时间", time], ["session_key", "会话"], ["status", "状态", status],
+        ["latency_ms", "耗时 (ms)"], ["prompt_tokens", "输入 tokens"], ["completion_tokens", "输出 tokens"],
+        ["total_tokens", "总 tokens"], ["recalled_count", "召回"], ["compaction_generation", "压缩代次"],
+        ["user_preview", "用户"], ["reply_preview", "回复"], ["recalled_preview", "召回预览"], ["error_text", "错误"]
+      ], { wide: true }),
+      panel("Journal LLM 用量", data.journal_usage, [
+        ["model", "模型"], ["finish", "结束原因"], ["prompt_tokens", "输入"], ["completion_tokens", "输出"],
+        ["total_tokens", "合计"]
+      ]),
+      panel("记忆召回", data.memory_recalls, [
+        ["created_at", "时间", time], ["channel", "渠道"], ["node_id", "节点"],
+        ["user_text", "用户"], ["assistant_text", "回复"]
+      ]),
+      panel("压缩检查点", data.compactions, [
+        ["created_at", "时间", time], ["session_key", "会话"], ["generation", "代次"],
+        ["threshold_tokens", "阈值"], ["summary_preview", "摘要", compactionSummary]
+      ]),
+      panel("近期会话事件", data.events, [
+        ["created_at", "时间", time], ["channel", "渠道"], ["role", "角色"], ["event_kind", "类型"],
+        ["delivery_status", "投递状态", status], ["content", "内容"]
+      ])
+    );
+  }
+
+  function renderEventmail(data) {
+    fill("eventmail",
+      panel("未读订阅池", data.unread_content, [
+        ["created_at", "入池时间", time], ["source_id", "来源"], ["title", "标题"]
+      ]),
+      panel("待发告警", data.pending_alerts, [
+        ["event_id", "事件"], ["mail_id", "邮件"], ["not_before", "最早发送", time], ["expires_at", "过期", time]
+      ]),
+      panel("定时任务", data.jobs, [
+        ["name", "任务", (value, row) => value || row.id], ["trigger", "触发"], ["mode", "模式"],
+        ["enabled", "启用", value => value ? badge("enabled", "启用") : badge("disabled", "停用")],
+        ["next_fire", "下次执行", time], ["channel", "渠道"], ["run_count", "执行次数"], ["last_status", "上次状态", status]
+      ]),
+      panel("近期邮件流转", data.recent_transitions, [
+        ["created_at", "时间", time], ["action", "操作"], ["kind", "类型"], ["source_id", "来源"],
+        ["mail_id", "邮件"], ["detail_json", "详情"]
+      ], { counts: data.transition_counts })
+    );
+  }
+
+  function renderProactive(data) {
+    fill("proactive",
+      panel("分享决策", data.share_decisions, [
+        ["created_at", "时间", time], ["intent_id", "意图"],
+        ["shared", "决策", value => value ? badge("shared", "分享") : badge("silenced", "沉默")],
+        ["reason", "原因"], ["audience", "受众"], ["timeliness", "时机"], ["opening", "开场"]
+      ], { wide: true }),
+      panel("唤醒状态", data.wake_state ? [data.wake_state] : [], [
+        ["last_evaluate_at", "最近评估", time], ["content_high_watermark", "内容水位"]
+      ]),
+      panel("最近唤醒尝试", data.wake_attempt ? [data.wake_attempt] : [], [
+        ["status", "状态", status], ["outcome", "结果", status],
+        ["started_at", "开始", time], ["finished_at", "完成", time]
+      ]),
+      panel("唤醒评分", data.wake_scores, [
+        ["scored_at", "时间", time], ["source_id", "来源"], ["item_id", "条目"], ["revision", "版本"],
+        ["initial_score", "初始评分"], ["semantic_interest", "语义兴趣"]
+      ], { wide: true }),
+      panel("自我状态", data.self_states, [
+        ["first_seen_at", "发现时间", time], ["status", "状态", status], ["content", "内容"],
+        ["stance", "立场"], ["unresolved_question", "未解问题"]
+      ]),
+      panel("探索意图", data.intents, [
+        ["created_at", "时间", time], ["status", "状态", status], ["question", "问题"], ["why_now", "时机理由"]
+      ]),
+      panel("情感反应", data.reactions, [
+        ["created_at", "时间", time], ["mail_id", "邮件"], ["noticed_why", "关注原因"],
+        ["stance", "立场"], ["doubt", "疑虑"]
+      ]),
+      panel("推送抑制", data.suppressions, [
+        ["kind", "类型"], ["until", "截止时间", time]
+      ], { counts: { "累计推送": data.push_count } })
+    );
+  }
+
+  function renderHealth(data) {
+    fill("health",
+      panel("表达投递", data.expression_deliveries, [
+        ["updated_at", "更新时间", time], ["expression_id", "表达"], ["source", "来源"],
+        ["status", "状态", status], ["detail", "详情"]
+      ], { counts: data.expression_delivery_counts }),
+      panel("渠道收件箱投递", data.channel_deliveries, [
+        ["updated_at", "更新时间", time], ["db_file", "数据库"], ["channel", "渠道"],
+        ["status", "状态", status], ["text", "内容"]
+      ], { counts: data.channel_delivery_counts }),
+      panel("订阅源健康", data.feed_sources, [
+        ["source", "来源"], ["last_ok", "最近成功", time], ["fail_count", "连续失败"], ["last_error", "最近错误"]
+      ]),
+      panel("运行时报错", data.error_events, [
+        ["created_at", "时间", time], ["session_key", "会话"], ["error_type", "类型", value => badge("error", value)],
+        ["message", "消息"]
+      ]),
+      panel("Journal 警告", data.journal_warnings.map(line => ({ line })), [["line", "日志"]], { wide: true })
+    );
+  }
+
+  function render(data) {
+    const summary = data.summary;
+    byId("k-unread").textContent = summary.unread_content_count;
+    byId("k-alerts").textContent = summary.pending_alerts_count;
+    byId("k-jobs").textContent = summary.active_jobs_count;
+    byId("k-errors").textContent = summary.recent_error_count;
+    byId("k-decisions").replaceChildren(
+      badge("shared", "分享 " + summary.shared_decisions_count),
+      badge("silenced", "沉默 " + summary.silenced_decisions_count)
+    );
+    countBadges(byId("k-delivery"), summary.expression_delivery_counts);
+    renderTurns(data.turns);
+    renderEventmail(data.eventmail);
+    renderProactive(data.proactive);
+    renderHealth(data.health);
+    byId("data-directory").textContent = summary.data_dir;
+    byId("db-files").replaceChildren(table(summary.db_files, [
+      ["name", "数据库"], ["exists", "状态", value => value ? badge("present", "存在") : badge("missing", "缺失")],
+      ["size_bytes", "大小 (bytes)", value => value.toLocaleString()]
+    ]));
+  }
+
+  let pendingRequest;
+  let lastRefresh;
+  async function refresh() {
+    pendingRequest?.abort();
+    const request = new AbortController();
+    pendingRequest = request;
+    const indicator = byId("refresh-status");
+    indicator.classList.remove("error");
+    indicator.textContent = lastRefresh ? "上次刷新 " + lastRefresh + " · 刷新中…" : "正在加载…";
+    try {
+      const limit = encodeURIComponent(byId("limit").value);
+      const response = await fetch("/api/observability/overview?limit=" + limit, {
+        cache: "no-store", signal: request.signal
+      });
+      if (!response.ok) throw new Error("HTTP " + response.status);
+      const data = await response.json();
+      if (request.signal.aborted) return;
+      render(data);
+      lastRefresh = time(data.summary.generated_at);
+      indicator.textContent = "上次刷新 " + lastRefresh;
+    } catch (error) {
+      if (request.signal.aborted) return;
+      indicator.classList.add("error");
+      indicator.textContent = "刷新失败 (" + error.message + ")" + (lastRefresh ? " · 上次刷新 " + lastRefresh : "");
+    } finally {
+      if (pendingRequest === request) pendingRequest = null;
+    }
+  }
+
+  const tabs = [...document.querySelectorAll("[data-view]")];
+  for (const button of tabs) {
+    button.addEventListener("click", () => {
+      const selected = button.dataset.view;
+      for (const tab of tabs) tab.setAttribute("aria-pressed", String(tab === button));
+      for (const view of views) byId(view).hidden = selected !== "all" && selected !== view;
+      byId("databases").hidden = selected !== "all";
+    });
+  }
+  byId("refresh").addEventListener("click", refresh);
+  byId("limit").addEventListener("change", refresh);
+  let timer;
+  byId("auto").addEventListener("change", event => {
+    clearInterval(timer);
+    if (event.target.checked) timer = setInterval(() => {
+      if (!pendingRequest) refresh();
+    }, 15000);
+  });
+  refresh();
+</script>
+</body>
+</html>
