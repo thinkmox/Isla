@@ -384,7 +384,9 @@ def test_scenario_g_six_switches_off_sampling(tmp_path, monkeypatch):
 
 _FROZEN_HOOKS = {
     "initialize", "start", "terminate",
-    "before_turn", "transform_history", "after_turn",
+    "before_turn", "transform_history", "after_turn", "post_turn",
+    "on_inbound", "before_tool_call", "after_tool_call",
+    "before_outbound", "on_delivery_receipt",
     "on_error", "on_restore", "on_session_evicted",
     "contribute_tools", "contribute_prompt_blocks",
 }
@@ -395,7 +397,7 @@ def test_scenario_h_contract_v1_1_unchanged():
         name for name, value in inspect.getmembers(Plugin, inspect.isfunction)
         if not name.startswith("_")
     }
-    assert public == _FROZEN_HOOKS          # 契约 v1.1 钩子集合逐项一致
+    assert public == _FROZEN_HOOKS          # 契约 v1.2 钩子集合逐项一致
     assert Plugin.rewrites_history is False
     # night25 新能力均走工具/prompt/构造器面，非插件钩子
     assert issubclass(SpawnTool, Tool) and not issubclass(SpawnTool, Plugin)

@@ -25,7 +25,7 @@ from bus.events import InboundMessage
 from bus.queue import MessageBus
 from agent.interrupt import INTERRUPT_MARK
 from agent.outbound import OutboundMessage, SCHEDULER_DIGEST
-from agent.plugins.base import PluginContext, TurnHandle
+from agent.plugins.base import PluginContext, ToolCallContext, TurnHandle
 from agent.plugins.builtin.compaction_plugin import CompactionPlugin
 from agent.plugins.builtin.alarm_plugin import AlarmPlugin
 from agent.plugins.builtin.consolidation_plugin import (
@@ -410,12 +410,13 @@ class AgentLoop:
         # 测试/显式兼容模式）保留旧 _on_share_receipt 原始回执面——
         # 生产 main 新模式必须装配协调器（装配错误 fail-loud）。
         self._settlement_coordinator = None
+        subscribe = getattr(bus, "subscribe_receipt", None)
         if settlement_coordinator is not None:
             self.set_settlement_coordinator(settlement_coordinator)
-        else:
-            subscribe = getattr(bus, "subscribe_receipt", None)
-            if callable(subscribe):
-                subscribe(self._on_share_receipt)
+        elif callable(subscribe):
+            subscribe(self._on_share_receipt)
+        if callable(subscribe):
+            subscribe(self._plugins.dispatch_on_delivery_receipt)
 
     def set_settlement_coordinator(self, coordinator) -> None:
         """装配权威结算协调器（main 装配点后设，同 session_store/
@@ -573,6 +574,11 @@ class AgentLoop:
     # ── 私有方法 ──────────────────────────────────────────────────
 
     async def _process(self, msg: InboundMessage, on_delta=None) -> OutboundMessage:
+        self._ensure_plugins_initialized()
+        inbound_res = await self._plugins.dispatch_on_inbound(msg)
+        if isinstance(inbound_res, OutboundMessage):
+            return await self._plugins.dispatch_before_outbound(inbound_res, msg)
+        msg = inbound_res
         if msg.metadata is None:
             msg = replace(msg, metadata={})
         # 当前回合目标（§3.2）：ContextVar 每回合隔离（并发 handle_
@@ -585,7 +591,8 @@ class AgentLoop:
         user_token = active_user.set(user_identity)
         token = _turn_scope.set((msg.channel, str(msg.chat_id or "")))
         try:
-            return await self._process_inner(msg, on_delta=on_delta)
+            response = await self._process_inner(msg, on_delta=on_delta)
+            return await self._plugins.dispatch_before_outbound(response, msg)
         finally:
             _turn_scope.reset(token)
             active_user.reset(user_token)
@@ -690,7 +697,6 @@ class AgentLoop:
         # 插件回合分发点（night12）：transform_history（特权改写，compaction
         # 压缩门位置）→ before_turn（recall/档案预取注入 ctx 位置）。注册表
         # 空时全部 no-op。
-        self._ensure_plugins_initialized()
         ctx: dict = {
             "channel": msg.channel,
             "_trusted_user_identity": None if programmatic else f"{msg.channel}:{msg.sender}",
@@ -1697,8 +1703,22 @@ class AgentLoop:
                               and str(tc.arguments.get("action", "")).strip().lower() == "settle"):
                             result = "主动任务只能读取信箱。请输出正文，简报由送达回执结算。"
                         else:
-                            result = await self.tools.execute(tc.name, tc.arguments)
-                            result = self._tool_result_for_history(tc.name, tc.arguments, result)
+                            call_ctx = ToolCallContext(
+                                name=tc.name, arguments=tc.arguments, tool_call_id=tc.id,
+                                session_key=session_key or "",
+                                channel=turn.channel if turn is not None else "",
+                                programmatic=programmatic, turn=turn,
+                            )
+                            await self._plugins.dispatch_before_tool_call(call_ctx)
+                            if call_ctx.blocked_result is not None:
+                                result = call_ctx.blocked_result
+                            else:
+                                result = await self.tools.execute(call_ctx.name, call_ctx.arguments)
+                                result = self._tool_result_for_history(
+                                    call_ctx.name, call_ctx.arguments, result)
+                            call_ctx.result = result
+                            await self._plugins.dispatch_after_tool_call(call_ctx)
+                            result = call_ctx.result if call_ctx.result is not None else result
                         tool_exchange.append(
                             {"role": "tool", "tool_call_id": tc.id, "content": result})
                         if self._interrupt_hit(session_key):

@@ -273,12 +273,14 @@ def test_attempt_crash_recovery(tmp_path):
 
 def test_plugin_contract_v1_1_unchanged_by_wake(tmp_path):
     # 与 NOTES/plugin-assumptions.md 第 1 节冻结清单逐项一致
-    # （v1.1 含 async start）；wake 上线不添加任何钩子
+    # （当前 v1.2）；wake 上线不添加任何钩子
     expected = {
         "name",                                # 抽象成员
         "initialize", "start", "terminate",    # 生命周期（v1.1 加 start）
         "before_turn", "transform_history",    # 回合钩子
-        "after_turn",
+        "after_turn", "post_turn",
+        "on_inbound", "before_tool_call", "after_tool_call",
+        "before_outbound", "on_delivery_receipt",
         "on_error", "on_restore",              # 事件钩子
         "on_session_evicted",
         "contribute_tools",                    # 贡献钩子

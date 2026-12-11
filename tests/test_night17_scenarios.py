@@ -235,7 +235,9 @@ def test_d_plugin_contract_v1_1_unchanged():
     expected = {
         "name",
         "initialize", "start", "terminate",
-        "before_turn", "transform_history", "after_turn",
+        "before_turn", "transform_history", "after_turn", "post_turn",
+        "on_inbound", "before_tool_call", "after_tool_call",
+        "before_outbound", "on_delivery_receipt",
         "on_error", "on_restore",
         "on_session_evicted",
         "contribute_tools",

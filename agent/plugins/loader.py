@@ -14,7 +14,9 @@ import logging
 import sys
 from pathlib import Path
 
-from agent.plugins.base import Plugin, PluginContext, TurnHandle
+from agent.outbound import OutboundMessage
+from agent.plugins.base import Plugin, PluginContext, ToolCallContext, TurnHandle
+from bus.events import InboundMessage
 
 logger = logging.getLogger(__name__)
 
@@ -126,6 +128,58 @@ class PluginRegistry:
             except Exception as e:
                 logger.warning("插件 %s post_turn 异常: %s", plugin.name, e,
                                exc_info=True)
+
+    async def dispatch_on_inbound(self, msg: InboundMessage) -> InboundMessage | OutboundMessage:
+        for plugin in self._plugins:
+            try:
+                replacement = await plugin.on_inbound(msg)
+            except Exception as e:
+                logger.warning("插件 %s on_inbound 异常: %s", plugin.name, e, exc_info=True)
+                continue
+            if isinstance(replacement, OutboundMessage):
+                return replacement
+            if isinstance(replacement, InboundMessage):
+                msg = replacement
+        return msg
+
+    async def dispatch_before_tool_call(self, call: ToolCallContext) -> None:
+        for plugin in self._plugins:
+            if call.blocked_result is not None:
+                break
+            try:
+                if call.turn is not None:
+                    call.turn.scratch = call.turn.scratch_for(plugin.name)
+                await plugin.before_tool_call(call)
+            except Exception as e:
+                logger.warning("插件 %s before_tool_call 异常: %s", plugin.name, e, exc_info=True)
+
+    async def dispatch_after_tool_call(self, call: ToolCallContext) -> None:
+        for plugin in self._plugins:
+            try:
+                if call.turn is not None:
+                    call.turn.scratch = call.turn.scratch_for(plugin.name)
+                await plugin.after_tool_call(call)
+            except Exception as e:
+                logger.warning("插件 %s after_tool_call 异常: %s", plugin.name, e, exc_info=True)
+
+    async def dispatch_before_outbound(self, response: OutboundMessage,
+                                       msg: InboundMessage) -> OutboundMessage:
+        for plugin in self._plugins:
+            try:
+                replacement = await plugin.before_outbound(response, msg)
+            except Exception as e:
+                logger.warning("插件 %s before_outbound 异常: %s", plugin.name, e, exc_info=True)
+                continue
+            if isinstance(replacement, OutboundMessage):
+                response = replacement
+        return response
+
+    async def dispatch_on_delivery_receipt(self, expression_id: str, status: str) -> None:
+        for plugin in self._plugins:
+            try:
+                await plugin.on_delivery_receipt(expression_id, status)
+            except Exception as e:
+                logger.warning("插件 %s on_delivery_receipt 异常: %s", plugin.name, e, exc_info=True)
 
     async def dispatch_on_error(self, msg, exc: BaseException) -> None:
         for plugin in self._plugins:

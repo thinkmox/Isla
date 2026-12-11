@@ -1,9 +1,9 @@
-"""插件契约（night12 plug12-contract 立项；night13 sched13-contract 升 v1.1）：核心=指挥器、功能=插件。
+"""插件契约 v1.2：核心=指挥器、功能=插件。
 
 契约即 ABI：钩子签名自内置四件消费者（compaction/memory/
 consolidation/alarm）使用起冻结于 NOTES/plugin-assumptions.md，变更须新 night 立项
-并升 API 版本记录（v1.1 即本次：仅新增异步生命周期钩子 start，其余
-钩子集合不动）。普通插件钩子对 history 只读；唯一特权钩子
+并升 API 版本记录。v1.1 新增异步生命周期钩子 start。v1.2 新增入站、
+工具调用、出站与投递回执中间件。普通插件钩子对 history 只读；唯一特权钩子
 transform_history 仅限声明 rewrites_history=True 的插件（内置件中仅
 compaction）。任何插件不得绕过 night11 历史终闸——终闸
 （_sanitize_history）在 _chat_with_fallback 入口，先于一切插件产物
@@ -83,6 +83,21 @@ class TurnHandle:
         return self._scratch_store.setdefault(plugin_name, {})
 
 
+@dataclass
+class ToolCallContext:
+    """Mutable tool arguments and result shared by the middleware chain."""
+
+    name: str
+    arguments: dict
+    tool_call_id: str = ""
+    session_key: str = ""
+    channel: str = ""
+    programmatic: bool = False
+    turn: TurnHandle | None = None
+    blocked_result: str | None = None
+    result: str | None = None
+
+
 class Plugin(ABC):
     """系统功能插件基类。
 
@@ -129,6 +144,25 @@ class Plugin(ABC):
 
     async def post_turn(self, turn: TurnHandle) -> None:
         """用回合快照执行收尾工作，常驻循环在发布回复后分发。"""
+
+    # ── Middleware (v1.2) ─────────────────────────────────────────
+
+    async def on_inbound(self, msg) -> object | None:
+        """Return an InboundMessage to rewrite input or an OutboundMessage to end the turn."""
+        return None
+
+    async def before_tool_call(self, call: ToolCallContext) -> None:
+        """Inspect or rewrite arguments, or set blocked_result to skip execution."""
+
+    async def after_tool_call(self, call: ToolCallContext) -> None:
+        """Inspect or replace the result that will be appended to history."""
+
+    async def before_outbound(self, response, msg) -> object | None:
+        """Return an OutboundMessage to replace the response, or None to keep it."""
+        return None
+
+    async def on_delivery_receipt(self, expression_id: str, status: str) -> None:
+        """Observe a delivery receipt broadcast by the message bus."""
 
     # ── 事件钩子（async） ─────────────────────────────────────────
 

@@ -311,7 +311,9 @@ def test_scenario_e_both_switches_off_zero_change(tmp_path):
 
 _FROZEN_HOOKS = {
     "initialize", "start", "terminate",
-    "before_turn", "transform_history", "after_turn",
+    "before_turn", "transform_history", "after_turn", "post_turn",
+    "on_inbound", "before_tool_call", "after_tool_call",
+    "before_outbound", "on_delivery_receipt",
     "on_error", "on_restore", "on_session_evicted",
     "contribute_tools", "contribute_prompt_blocks",
 }
@@ -322,7 +324,7 @@ def test_scenario_f_contract_inspect():
         name for name, value in inspect.getmembers(Plugin, inspect.isfunction)
         if not name.startswith("_")
     }
-    assert public == _FROZEN_HOOKS          # 契约 v1.1 钩子集合不变
+    assert public == _FROZEN_HOOKS          # 契约 v1.2 钩子集合逐项一致
     assert Plugin.rewrites_history is False
 
     # ConsolidationPlugin：旧位置参兼容 + 新参全带默认值

@@ -57,7 +57,7 @@ ssh "$HOST" "printf '%s\n' '$VERSION_LINE' > $DIR/VERSION && cat $DIR/VERSION"
 
 echo "[deploy 4/7] 远程 venv 冒烟 + 离线快测子集"
 ssh "$HOST" "cd $DIR && .venv/bin/python -c 'import main' && \
-  .venv/bin/python -m pytest -q tests/test_night11_scenarios.py tests/test_shell_gate.py"
+  .venv/bin/python -m pytest -q tests/test_night11_scenarios.py tests/test_shell_gate.py tests/test_loop_architecture_gate.py tests/test_plugin_middleware.py"
 
 echo "[deploy 5/7] 重启 isla-qqbot"
 ssh "$HOST" "sudo -n systemctl restart isla-qqbot"

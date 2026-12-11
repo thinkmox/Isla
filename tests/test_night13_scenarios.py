@@ -9,8 +9,8 @@
 (e) Alert 即时链路——report→due→投递→delivered；超 deadline→
     expire+通知；幂等零重复；
 (f) 治理——冷却延后、白名单拒绝；
-(g) 契约 v1.1——inspect Plugin 公开成员与 NOTES/plugin-assumptions.md
-    第 1 节冻结清单（含 v1.1 start）逐项比对，文档漂移即红灯。
+(g) 插件契约——inspect Plugin 公开成员与 NOTES/plugin-assumptions.md
+    第 1 节当前冻结清单逐项比对，文档漂移即红灯。
 """
 from __future__ import annotations
 
@@ -375,15 +375,17 @@ def test_governance_daily_cap_defers_to_next_midnight(tmp_path):
     plugin.terminate()
 
 
-# ── (g) 契约 v1.1 inspect 冻结清单比对 ────────────────────────────
+# ── (g) 插件契约 inspect 冻结清单比对 ──────────────────────────────
 
 def test_plugin_contract_v1_1_frozen_members():
-    # 与 NOTES/plugin-assumptions.md 第 1 节冻结清单逐项一致（v1.1 含 start）
+    # 与 NOTES/plugin-assumptions.md 第 1 节冻结清单逐项一致（当前 v1.2）
     expected = {
         "name",                                # 抽象成员
         "initialize", "start", "terminate",    # 生命周期（v1.1 加 start）
         "before_turn", "transform_history",    # 回合钩子
-        "after_turn",
+        "after_turn", "post_turn",
+        "on_inbound", "before_tool_call", "after_tool_call",
+        "before_outbound", "on_delivery_receipt",
         "on_error", "on_restore",              # 事件钩子
         "on_session_evicted",
         "contribute_tools",                    # 贡献钩子
