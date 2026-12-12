@@ -12,6 +12,7 @@ token 缓存语义照原实现：复用至 now >= expires_at - 300（过期前
 """
 from __future__ import annotations
 
+import base64
 import logging
 import time
 from typing import Any, Awaitable, Callable
@@ -132,6 +133,32 @@ class QQBotApi:
         body: dict[str, Any] = {
             "msg_type": 2,
             "markdown": {"content": content},
+            "msg_seq": msg_seq,
+        }
+        if msg_id:
+            body["msg_id"] = msg_id
+        return await self.request("POST", f"/v2/users/{openid}/messages", body)
+
+    async def upload_c2c_image(self, openid: str, image_bytes: bytes) -> str:
+        """POST /v2/users/{openid}/files：以 base64 上传本地图片（file_type=1），返回 file_info。"""
+        b64 = base64.b64encode(image_bytes).decode("ascii")
+        data = await self.request(
+            "POST",
+            f"/v2/users/{openid}/files",
+            {"file_type": 1, "file_data": b64, "srv_send_msg": False},
+        )
+        file_info = data.get("file_info")
+        if not file_info:
+            raise QQBotApiError(description=f"富媒体上传响应缺 file_info: {data!r}")
+        return str(file_info)
+
+    async def send_c2c_media(
+        self, openid: str, file_info: str, msg_seq: int, msg_id: str | None = None,
+    ) -> dict:
+        """POST /v2/users/{openid}/messages：发送已上传的富媒体图片（msg_type=7）。"""
+        body: dict[str, Any] = {
+            "msg_type": 7,
+            "media": {"file_info": file_info},
             "msg_seq": msg_seq,
         }
         if msg_id:

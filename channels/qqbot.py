@@ -385,6 +385,37 @@ class QQBotChannel:
             return text
         return markdown_to_plain(text)
 
+    async def _send_media(self, msg: OutboundMessage,
+                          target: str | None = None) -> None:
+        """出站附加图片发送（表情包等）：纯出站不入会话库、严格 fail-open 不影响已发正文。"""
+        media_items = list(getattr(msg, "media", None) or ())
+        if not media_items:
+            return
+        openid = target or getattr(msg, "chat_id", None) or self._reply_chat_id or ""
+        if openid.startswith("c2c:"):
+            openid = openid[len("c2c:"):]
+        if not openid:
+            return
+        upload_fn = getattr(self.api, "upload_c2c_image", None)
+        send_media_fn = getattr(self.api, "send_c2c_media", None)
+        if upload_fn is None or send_media_fn is None:
+            return
+        from pathlib import Path
+
+        msg_id = self._last_c2c_msg_id.get(openid)
+        for item in media_items:
+            try:
+                path = Path(str(item))
+                if not path.is_file():
+                    logger.warning("[qqbot] 跳过不存在的出站图片: %s", item)
+                    continue
+                file_info = await upload_fn(openid, path.read_bytes())
+                await send_media_fn(
+                    openid, file_info, self._next_msg_seq(), msg_id=msg_id,
+                )
+            except Exception as e:
+                logger.warning("[qqbot] 出站图片发送失败（不影响正文）%s: %s", item, e)
+
     async def _send_plain(self, msg: OutboundMessage,
                           target: str | None = None) -> None:
         """既有出站路径：剥 c2c: 前缀整条发送（不切分）；target 显式
@@ -392,10 +423,12 @@ class QQBotChannel:
         target = target or self._reply_chat_id or ""
         if target.startswith("c2c:"):
             target = target[len("c2c:"):]
-        await self.api.send_c2c_message(
-            target, self._out_text(msg.text), self._next_msg_seq(),
-            msg_id=self._last_c2c_msg_id.get(target),
-        )
+        if msg.text or not getattr(msg, "media", None):
+            await self.api.send_c2c_message(
+                target, self._out_text(msg.text), self._next_msg_seq(),
+                msg_id=self._last_c2c_msg_id.get(target),
+            )
+        await self._send_media(msg, target=target)
 
     async def _send_now(self, msg: OutboundMessage) -> None:
         """既有发送逻辑：preview 活跃时发终帧；终帧失败短退避重试一次
@@ -407,12 +440,14 @@ class QQBotChannel:
             if not state.disabled:
                 text = self._out_text(msg.text)
                 if await self._send_live_frame(state, text, is_final=True):
+                    await self._send_media(msg, target=state.openid)
                     return
                 # 终帧失败重试一次：index 竞态已由帧级互斥消除，重试兜
                 # 残余瞬态——成功则同一条流式消息原位收尾，不产生第二条
                 # 完整消息；首次失败未推进 index，重试同 index 合法
                 await asyncio.sleep(_FINAL_RETRY_BACKOFF_S)
                 if await self._send_live_frame(state, text, is_final=True):
+                    await self._send_media(msg, target=state.openid)
                     return
             # 走不到终帧（重试仍失败，或预览中途已熔断）：撤回已发的半
             # 截预览（尽力而为）再普通发送。撤回可能被平台拒绝——未终

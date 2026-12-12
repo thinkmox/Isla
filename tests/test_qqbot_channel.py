@@ -469,3 +469,92 @@ def test_cancelled_error_propagates_out_of_run():
     started, outcome = asyncio.run(flow())
     assert started is True
     assert outcome == "cancelled"
+
+
+# ── 出站附加图片（表情包）上传与 fail-open 发送 ───────────────────
+
+def test_qqbot_api_upload_and_send_media():
+    from channels.qqbot_api import QQBotApi
+
+    calls = []
+
+    async def transport(method, url, body, auth):
+        calls.append((method, url, body, auth))
+        if "getAppAccessToken" in url:
+            return 200, {"access_token": "tok", "expires_in": 7200}
+        if url.endswith("/v2/users/OPENID1/files"):
+            return 200, {"file_info": "INFO_ABC"}
+        return 200, {"id": "M1"}
+
+    async def flow():
+        api = QQBotApi("app", "sec", transport=transport)
+        info = await api.upload_c2c_image("OPENID1", b"\xff\xd8\xff\xe0img")
+        await api.send_c2c_media("OPENID1", info, msg_seq=2, msg_id="MSG1")
+        return info
+
+    info = asyncio.run(flow())
+    assert info == "INFO_ABC"
+    upload_call = calls[1]
+    assert upload_call[0] == "POST"
+    assert upload_call[2]["file_type"] == 1
+    assert upload_call[2]["srv_send_msg"] is False
+    assert isinstance(upload_call[2]["file_data"], str) and upload_call[2]["file_data"]
+    send_call = calls[2]
+    assert send_call[2] == {
+        "msg_type": 7,
+        "media": {"file_info": "INFO_ABC"},
+        "msg_seq": 2,
+        "msg_id": "MSG1",
+    }
+
+
+def test_outbound_media_sends_after_text_and_is_fail_open(tmp_path):
+    img = tmp_path / "oh_meh.jpg"
+    img.write_bytes(b"fake-jpg-bytes")
+
+    uploaded = []
+    sent_media = []
+
+    class MediaFakeApi(FakeApi):
+        def __init__(self, fail_upload: bool = False):
+            super().__init__()
+            self.fail_upload = fail_upload
+
+        async def upload_c2c_image(self, openid: str, image_bytes: bytes) -> str:
+            if self.fail_upload:
+                raise RuntimeError("upload boom")
+            uploaded.append((openid, image_bytes))
+            return "FILE_INFO_1"
+
+        async def send_c2c_media(self, openid: str, file_info: str, msg_seq: int, msg_id=None):
+            sent_media.append({"openid": openid, "file_info": file_info, "msg_seq": msg_seq, "msg_id": msg_id})
+            return {"id": "IMG1"}
+
+    async def flow_ok():
+        api = MediaFakeApi()
+        ch = _channel(api)
+        ch._reply_chat_id = "c2c:OPENID1"
+        ch._last_c2c_msg_id["OPENID1"] = "MSG1"
+        await ch._on_response(OutboundMessage(channel=CHANNEL, text="行吧", media=[str(img)]))
+        return api.sent
+
+    sent_text = asyncio.run(flow_ok())
+    assert len(sent_text) == 1 and sent_text[0]["content"] == "行吧"
+    assert uploaded == [("OPENID1", b"fake-jpg-bytes")]
+    assert len(sent_media) == 1
+    assert sent_media[0]["file_info"] == "FILE_INFO_1"
+    assert sent_media[0]["msg_id"] == "MSG1"
+    assert sent_media[0]["msg_seq"] > sent_text[0]["msg_seq"]
+
+    # 上传失败严格 fail-open：不影响正文送达，不抛异常
+    async def flow_fail():
+        api = MediaFakeApi(fail_upload=True)
+        ch = _channel(api)
+        ch._reply_chat_id = "c2c:OPENID1"
+        ch._last_c2c_msg_id["OPENID1"] = "MSG1"
+        await ch._on_response(OutboundMessage(channel=CHANNEL, text="正文照发", media=[str(img)]))
+        return api.sent
+
+    sent_text_fail = asyncio.run(flow_fail())
+    assert len(sent_text_fail) == 1 and sent_text_fail[0]["content"] == "正文照发"
+
