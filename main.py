@@ -387,6 +387,20 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
             defer_to_post_turn=config.sidecar_async_enabled)
         loop.register_plugin(attention_selector)
 
+    shared_style_bank = None
+    if ((config.natural_expression_enabled or config.persona_v2_exploration_share_enabled)
+            and config.expression_style_corpus_path
+            and config.expression_style_sample_count > 0):
+        from agent.expression_style_bank import ExpressionStyleBank
+        corpus_path = Path(config.expression_style_corpus_path)
+        if not corpus_path.is_absolute():
+            corpus_path = WORKSPACE / corpus_path
+        shared_style_bank = ExpressionStyleBank(
+            corpus_path,
+            sample_count=config.expression_style_sample_count,
+        )
+
+    persona_store = None
     if config.persona_v2_enabled:
         from agent.persona_store import PersonaStore
         from agent.plugins.builtin.persona_v2_plugin import PersonaV2Plugin
@@ -409,6 +423,8 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
                 share_daily_cap=config.persona_v2_exploration_share_daily_cap,
                 share_cooldown_seconds=config.persona_v2_exploration_share_cooldown_seconds,
                 quiet_hours=config.persona_v2_exploration_quiet_hours,
+                style_bank=shared_style_bank,
+                expression_log_path=WORKSPACE / "data" / "self_expression.jsonl",
             ))
 
     if user_context_runtime_mode != 'off':
@@ -676,13 +692,20 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
                 logger.warning(f"对话读端读取失败（空段降级）: {e}")
                 return []
 
-        _persona_readend = lambda: render_persona({})  # noqa: E731
+        def _persona_readend():
+            base = render_persona({})
+            if config.persona_v2_enabled and persona_store is not None:
+                from agent.plugins.builtin.persona_v2_plugin import render_persona_v2_context
+                hot = render_persona_v2_context(persona_store.list_hot(), [])
+                return "\n\n".join(filter(None, (base, hot)))
+            return base
+
         def _recipient_persona_readend(channel, chat_id):
             if user_context_runtime_mode in {'active','compat'}:
                 if config.persona_v2_enabled:
                     user = user_context_service.resolve_target(channel, chat_id)
                     text, _ = user_context_service.render_user_only(user)
-                    return "\n\n".join(filter(None, (veda_provider(), text)))
+                    return "\n\n".join(filter(None, (_persona_readend(), text)))
                 user=profile_store.user_context.resolve_target(channel,chat_id)
                 attention=''
                 if profile_store.attention_store is not None:
@@ -742,17 +765,7 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
                                  f"你说过：{assistant_text}")
             return "；".join(parts)
 
-        style_bank = None
-        if (natural_on and config.expression_style_corpus_path
-                and config.expression_style_sample_count > 0):
-            from agent.expression_style_bank import ExpressionStyleBank
-            corpus_path = Path(config.expression_style_corpus_path)
-            if not corpus_path.is_absolute():
-                corpus_path = WORKSPACE / corpus_path
-            style_bank = ExpressionStyleBank(
-                corpus_path,
-                sample_count=config.expression_style_sample_count,
-            )
+        style_bank = shared_style_bank if natural_on else None
 
         if config.wake_enabled:
             keywords_provider = None

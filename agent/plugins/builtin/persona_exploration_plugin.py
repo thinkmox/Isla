@@ -20,6 +20,16 @@ from agent.plugins.builtin.persona_v2_plugin import (
     _embed_text,
     _model_text,
     _note_payload,
+    render_persona_v2_context,
+)
+from agent.self_expression import (
+    PATH_NATURAL,
+    PATH_QUALITY_REJECTED,
+    build_expression_prompt,
+    build_expression_system,
+    check_expression,
+    log_expression,
+    parse_expression_text,
 )
 
 logger = logging.getLogger(__name__)
@@ -110,6 +120,7 @@ class PersonaExplorationPlugin(Plugin):
         share_daily_cap: int = 1, share_cooldown_seconds: float = 14400,
         quiet_hours: str = "", loop_interval_s: float = 3600, max_steps: int = 3,
         clock: Callable[[], float] = time.time, rng=None,
+        style_bank=None, expression_log_path=None,
     ) -> None:
         self.store = store
         self.embedder = embedder
@@ -128,6 +139,8 @@ class PersonaExplorationPlugin(Plugin):
         self.max_steps = max(0, min(3, max_steps))
         self._clock = clock
         self._rng = random.Random() if rng is None else rng
+        self.style_bank = style_bank
+        self._expression_log_path = expression_log_path
         self._cycle_lock = asyncio.Lock()
         self._task: asyncio.Task | None = None
 
@@ -206,8 +219,60 @@ class PersonaExplorationPlugin(Plugin):
 
         shared = False
         if decision.get("want_to_share") is True:
-            shared = await self._share(_model_text(decision.get("share_text")), day, now)
+            share_text = _model_text(decision.get("share_text"))
+            if self.style_bank is not None:
+                share_text = await self._compose_styled_share(
+                    topic=topic or question,
+                    note=note or share_text,
+                    materials=materials,
+                    now=now,
+                )
+            shared = await self._share(share_text, day, now)
         return {"status": "done", "shared": shared}
+
+    async def _compose_styled_share(
+        self, *, topic: str, note: str, materials: list[dict], now: float,
+    ) -> str:
+        """统一走 Isla 动态人格（VEDA + Persona V2 热层）+ 风格范本库生成并做底线检查。"""
+        bundle = self.style_bank.sample()
+        hot_text = render_persona_v2_context(self.store.list_hot(now=now), [])
+        persona = "\n\n".join(filter(None, (self.veda_provider(), hot_text)))
+        summary = "；".join(
+            f"{m.get('title', '')}：{m.get('summary', '')[:160]}".strip("：")
+            for m in materials[:2] if m.get("title") or m.get("summary")
+        )[:360]
+        prompt = build_expression_prompt(
+            content=note,
+            title=topic,
+            summary=summary,
+            current_time=datetime.fromtimestamp(now).strftime("%Y-%m-%d %H:%M"),
+            style_examples=bundle.rendered,
+        )
+        try:
+            resp = await self._ctx.provider.chat(
+                messages=[{"role": "user", "content": prompt}],
+                tools=[], model=self._ctx.model,
+                max_tokens=self._ctx.max_tokens,
+                system=build_expression_system(persona),
+            )
+            draft = parse_expression_text(resp.content or "")
+        except Exception:
+            logger.warning("Persona exploration styled share generation failed", exc_info=True)
+            return ""
+        verdict = check_expression(draft, title=topic)
+        if self._expression_log_path is not None:
+            log_expression(self._expression_log_path, {
+                "content": draft,
+                "ts": datetime.fromtimestamp(now).isoformat(timespec="seconds"),
+                "source": "persona_exploration",
+                "ok": verdict["ok"],
+                "violations": verdict["violations"],
+                "expression_path": PATH_NATURAL if verdict["ok"] else PATH_QUALITY_REJECTED,
+                **({"style_example_ids": bundle.example_ids,
+                    "style_categories": bundle.categories}
+                   if bundle.example_ids else {}),
+            })
+        return draft if verdict["ok"] else ""
 
     async def _pick_feed_item(self, active_notes: list[dict]) -> dict | None:
         items = self.feed_provider()

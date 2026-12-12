@@ -46,16 +46,16 @@ def parse_communication_decision(text):
     except (ValueError,TypeError):return None
 
 EXPRESSION_CHAT_STYLE = (
-    "写成有话题的随手聊天，像在 QQ 给朋友发一两条消息（60–160 字）。"
-    "直接跟朋友聊一个角度，抓住一个具体发现、反差或有意思的细节。"
-    "自然带出对象和关键背景，让没看过来源的朋友立刻能接上，不要写成新闻播报或自言自语。"
+    "写成有话题的随手聊天，像在 QQ 给熟人发一两条消息（60–160 字）。"
+    "直接聊一个角度，抓住一个具体发现、反差或吐槽点，自然带出对象和关键背景让对方秒懂，"
+    "不要新闻播报腔、不要自言自语、也不要用‘我卡在/我最在意/我最想不通’这类固定过渡句。"
 )
-RECENT_SHARES_GUIDANCE = "避开近期分享的开头结构、转折方式和结尾节奏。"
+RECENT_SHARES_GUIDANCE = "避开近期已经聊过的话题，也别重复之前的开口节奏。"
 
 EXPRESSION_OUTPUT_DISCIPLINE = (
     EXPRESSION_CHAT_STYLE
     + "只输出要说的话本身。不要标题、不要列表、不要表格、不要总结腔。"
-    "从读到材料和正在聊天的位置说话，来源作者、用户和助手各自的经历要分清。"
+    "来源作者、用户和你各自的经历要分清。"
 )
 
 # 兼容别名（既有导入面）：无 persona 注入时的独立 system 即纯纪律。
@@ -72,7 +72,7 @@ def build_expression_system(persona: str = "") -> str:
 
 _EXPRESSION_TEMPLATE = (
     "现在时间：{current_time}\n"
-    "这次想说的核心：{content}\n"
+    "{content_line}"
     "{background_line}"
     "{stance_line}"
     "{question_line}"
@@ -81,20 +81,20 @@ _EXPRESSION_TEMPLATE = (
     "{dialogue_line}"
     "{shares_line}"
     "{style_examples_line}"
-    "素材供选用。围绕一个细节，随口带出具体对象和必要背景，让没看过来源的朋友也能接上。"
-    "可以直接问‘你觉得呢’或‘你看过没’，问题贴着话题就好。"
-    "事实、数字和原因以来源为准，反应和联想保留为个人看法。"
+    "只抓一个最有意思的切口随口聊开，自然带出具体对象和必要背景；"
+    "事实、数字和原因以来源为准，反应和吐槽保留为个人看法。"
     "对话只支持双方实际说过的事，提到时间时以当前时间和 [MM-DD HH:MM] 时间戳为准。"
     "{memory_discipline}没有具体想说的点时，可以留空。"
 )
 
+_CONTENT_LINE = "这次想说的核心：{content}\n"
 _STANCE_LINE = "你对此的立场（可选素材，不必照抄）：{stance}\n"
 _QUESTION_LINE = "你还没想通的地方（可选素材）：{unresolved_question}\n"
 _FACTS_LINE = "支撑事实（至多提两条，不必全提）：{facts}\n"
 _DIALOGUE_LINE = (
     "你们最近的对话（供分寸与连续性参考，不必提及）：{dialogue}\n")
 _SHARES_LINE = (
-    "你最近主动分享过的内容（供防重复和衔接参考）：{shares}\n"
+    "你最近已经聊过的话题（仅供防重复，别再聊同一件事）：{shares}\n"
     + RECENT_SHARES_GUIDANCE + "\n")
 
 # 背景行：有摘要给标题+要点；只有标题时如实声明（薄素材不包装成已
@@ -198,9 +198,11 @@ def build_expression_prompt(*, content: str, stance: str = "",
         background_line = _BACKGROUND_TITLE_ONLY.format(title=title_text)
     else:
         background_line = ""
+    content_text = str(content or "").strip()
     return _EXPRESSION_TEMPLATE.format(
         current_time=str(current_time or "").strip() or "（未提供）",
-        content=str(content or "").strip(),
+        content_line=(_CONTENT_LINE.format(content=content_text)
+                      if content_text else ""),
         background_line=background_line,
         stance_line=(_STANCE_LINE.format(stance=stance.strip())
                      if str(stance or "").strip() else ""),

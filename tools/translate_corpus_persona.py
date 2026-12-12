@@ -96,9 +96,16 @@ def call_gemini_generate(
     if proxy:
         client_kwargs["proxy"] = proxy
     with httpx.Client(**client_kwargs) as client:
-        resp = client.post(url, json=payload)
-        resp.raise_for_status()
-        data = resp.json()
+        for attempt in range(3):
+            resp = client.post(url, json=payload)
+            if resp.status_code == 429 and attempt < 2:
+                wait_s = 15 * (attempt + 1)
+                logger.info("Hit 429 RPM limit, sleeping %ds before retry...", wait_s)
+                time.sleep(wait_s)
+                continue
+            resp.raise_for_status()
+            data = resp.json()
+            break
 
     candidates = data.get("candidates") or []
     if not candidates:

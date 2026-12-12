@@ -283,3 +283,111 @@ def test_wake_plugin_injects_style_examples_and_logs_metadata(tmp_path: Path):
     assert len(logged) == 1
     assert len(logged[0]["style_example_ids"]) == 2
     assert len(set(logged[0]["style_categories"])) == 2
+
+
+def test_empty_content_omits_blank_core_line_and_recent_shares_strips_old_body(tmp_path: Path):
+    prompt = build_expression_prompt(
+        content="",
+        title="国家电网电工类招考疑似泄题",
+        summary="武汉警方通报疑似泄题，国网称将重新组织考试",
+        recent_shares="《假公函调动警力》、《冷冻杀菌误区》",
+    )
+    assert "这次想说的核心：" not in prompt
+    assert "国家电网电工类招考疑似泄题" in prompt
+    assert "《假公函调动警力》" in prompt
+
+    # 验证 WakePlugin._recent_shares_material 只输出话题标题，不回灌旧消息正文
+    fake_ledger = SimpleNamespace(
+        recent_delivered_shares=lambda channel, chat_id, limit=3: [{
+            "title": "假公函调动警力",
+            "content": "我最想不通的是中间那一步：假公章怎么能通过核验。",
+        }],
+    )
+    plugin = WakePlugin(
+        targets=["qqbot:owner"],
+        delivery_ledger=fake_ledger,
+        wake_state=WakeState(tmp_path / "wake.db"),
+    )
+    material = plugin._recent_shares_material("qqbot", "owner")
+    assert "假公函调动警力" in material
+    assert "我最想不通的是" not in material
+
+
+def test_persona_exploration_plugin_uses_style_bank_and_logs(tmp_path: Path):
+    from agent.persona_store import PersonaStore
+    from agent.plugins.builtin.persona_exploration_plugin import PersonaExplorationPlugin
+
+    corpus_file = tmp_path / "corpus.json"
+    corpus_file.write_text(json.dumps(_sample_corpus_dict(), ensure_ascii=False), encoding="utf-8")
+    bank = ExpressionStyleBank(corpus_file, sample_count=2, rng=random.Random(5))
+
+    store = PersonaStore(tmp_path / "persona.db")
+    store.add_note(
+        "老设计偏好", "物理按键盲操比大屏顺手多了",
+        tier="core_trait", origin="conversation", confirmed_in_chat=True, now=1000.0,
+    )
+    store.add_curiosity("为什么老式物理旋钮比触控屏安全", context="车机交互", origin="conversation", now=1000.0)
+
+    sent = []
+    calls = []
+
+    class _Provider:
+        streams_deltas = False
+
+        async def chat(self, *, messages, tools, model, max_tokens, system, **kwargs):
+            calls.append({"system": system, "prompt": messages[-1]["content"]})
+            if "SETTLE" in system or '"want_to_share"' in system:
+                return SimpleNamespace(
+                    tool_calls=None,
+                    finish_reason="stop",
+                    content=json.dumps({
+                        "topic": "车机实体按键",
+                        "note": "盲操旋钮确实比大屏靠谱",
+                        "pin_focus": False,
+                        "cooled_note_ids": [],
+                        "want_to_share": True,
+                        "share_text": "原始草稿",
+                    }, ensure_ascii=False),
+                )
+            return SimpleNamespace(
+                tool_calls=None,
+                finish_reason="stop",
+                content="欧洲新车安全评鉴要求关键功能回归实体按键才给五星，车机屏幕铺满中控结果调空调都要翻两层菜单，真挺离谱的。",
+            )
+
+    class _Search:
+        async def execute(self, *, query, count=3, need_content=False):
+            return {"results": [{"title": "欧洲新车安全评鉴要求回归实体按键", "summary": "盲操比触屏安全三倍", "url": "https://example.com/a"}]}
+
+    class _Embedder:
+        def embed(self, text: str):
+            return [0.1, 0.2, 0.3, 0.4]
+
+    log_path = tmp_path / "expr.jsonl"
+    plugin = PersonaExplorationPlugin(
+        store,
+        embedder=_Embedder(),
+        veda_provider=lambda: "# Isla\n松弛损友",
+        search_tool=_Search(),
+        share_targets=["qqbot:owner"],
+        share_sender=lambda msg: sent.append(msg) or True,
+        share_enabled=True,
+        share_daily_cap=2,
+        share_cooldown_seconds=0,
+        style_bank=bank,
+        expression_log_path=log_path,
+    )
+    plugin.initialize(PluginContext(bus=SimpleNamespace(), provider=_Provider(), model="test-model", max_tokens=512))
+
+    res = asyncio.run(plugin.run_cycle(now=2000.0))
+    assert res["status"] == "done" and res["shared"] is True
+    assert len(sent) == 1
+    assert "实体按键" in sent[0].text
+    # 第二次 LLM 调用应注入了 Persona V2 热层 + 风格范本
+    assert len(calls) == 2
+    assert "老设计偏好" in calls[1]["system"]
+    assert "以下是你平时跟熟人随口聊天时的自然语调参考" in calls[1]["prompt"]
+    logged = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(logged) == 1 and logged[0]["source"] == "persona_exploration"
+    assert len(logged[0]["style_example_ids"]) == 2
+

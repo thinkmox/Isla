@@ -88,8 +88,7 @@ class TestPrompt:
             recent_shares="「招聘数字」你说过：「不太敢信」")
         assert "对方：在忙啥" in prompt
         assert "不太敢信" in prompt
-        assert "开头结构、转折方式和结尾节奏" in prompt
-        assert "你觉得呢" in prompt and "你看过没" in prompt
+        assert "避开近期已经聊过的话题" in prompt
 
     def test_no_recall_hard_discipline(self):
         prompt = build_expression_prompt(content="念头", motivation="none",

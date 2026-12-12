@@ -1030,25 +1030,26 @@ class WakePlugin(Plugin):
         return self._recent_user_context()
 
     def _recent_shares_material(self, channel: str, chat_id: str) -> str:
-        """最近已投递分享（话题连续性材料，step3）：读投递账本 share_
-        records 的 delivered 行；账本缺省/读失败 = 空串（材料缺失不挡
-        表达）。"""
+        """最近已投递分享的话题清单（防重复选材，不回灌旧消息全文，避免句式自污染）。"""
 
         if self._delivery_ledger is None:
             return ""
         try:
             rows = self._delivery_ledger.recent_delivered_shares(
-                str(channel), str(chat_id), limit=2)
+                str(channel), str(chat_id), limit=3)
         except Exception as e:
             logger.warning("[wake] 最近分享读端失败（空段降级）: %s", e)
             return ""
         items = []
         for r in rows:
             title = " ".join(str(r.get("title") or "").split())[:60]
-            text = " ".join(str(r.get("content") or "").split())[:MAX_EXPRESSION_CHARS]
-            if title or text:
-                items.append(f"「{title}」你说过：「{text}」")
-        return "；".join(items)
+            if title:
+                items.append(f"《{title}》")
+            else:
+                snippet = " ".join(str(r.get("content") or "").split())[:24]
+                if snippet:
+                    items.append(f"《{snippet}…》")
+        return "、".join(items)
 
     async def _compose_natural(self, *, source_item: dict,
                                reaction: dict, state_id: str,
