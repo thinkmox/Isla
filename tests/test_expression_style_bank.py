@@ -123,8 +123,8 @@ def test_length_stratified_pairing_and_anti_repetition(tmp_path: Path):
     assert len(first.examples[0].text) >= EXPANDED_MIN_CHARS
     assert len(first.examples[1].text) < EXPANDED_MIN_CHARS
 
-    # 验证渲染文本显式解决「省略原帖前情」「偏短」和「防串味」
-    assert "省略了原帖前情" in first.rendered
+    # 验证渲染文本显式解决「省去前情」「偏短」和「防串味」
+    assert "省去了前情" in first.rendered
     assert "带出具体对象和关键背景" in first.rendered
     assert "60–160 字" in first.rendered
     assert "绝不要借用里面的具体话题" in first.rendered
@@ -162,7 +162,7 @@ def test_build_expression_prompt_includes_style_examples_when_provided():
         summary="要求年底前全量切换",
         style_examples=block,
     )
-    assert "以下是真实的人类口语参考" in prompt
+    assert "以下是你平时跟熟人随口聊天时的自然语调参考" in prompt
     assert "智能水杯" in prompt
 
 
@@ -277,7 +277,7 @@ def test_wake_plugin_injects_style_examples_and_logs_metadata(tmp_path: Path):
     assert asyncio.run(plugin.tick(base_ts)) == 1
     natural_calls = [c for c in provider.calls if c["system"] == NATURAL_EXPRESSION_SYSTEM]
     assert len(natural_calls) == 1
-    assert "以下是真实的人类口语参考" in natural_calls[0]["prompt"]
+    assert "以下是你平时跟熟人随口聊天时的自然语调参考" in natural_calls[0]["prompt"]
 
     logged = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     assert len(logged) == 1

@@ -103,20 +103,20 @@ def parse_corpus_examples(data: dict) -> dict[str, list[StyleExample]]:
 
 
 def format_style_examples_block(examples: Sequence[StyleExample]) -> str:
-    """将抽样出的真实评论渲染为「语境桥接 + 长度锚定 + 防串味」的风格参考块。"""
+    """将抽样出的 Isla 语调范本渲染为「语境桥接 + 长度锚定 + 防串味」的参考块。"""
     if not examples:
         return ""
     lines = [
-        "以下是真实的人类口语参考（原句出自论坛评论区，省略了原帖前情且部分偏短）。",
-        "只借鉴它们的说话口吻、断句节奏和切入/反应方式，绝不要借用里面的具体话题、事实、人名或用词梗。",
+        "以下是你平时跟熟人随口聊天时的自然语调参考（部分偏短且省去了前情背景）。",
+        "只借鉴这种口吻、断句节奏和切入/反应方式，绝不要借用里面的具体话题、事实、人名或用词梗。",
         "面对没看过来源的朋友，先用半句到一句自然口语带出具体对象和关键背景（不写成新闻播报），"
-        "再顺着这种真人口吻把你的发现、反应或问题展开成 60–160 字的随手聊天：",
+        "再顺着你自己的这种口吻，把想说的发现、吐槽或问题展开成 60–160 字的随手聊天：",
     ]
     for idx, ex in enumerate(examples, 1):
         if ex.is_expanded:
             role = f"展开节奏参考 · {ex.category_label}"
         else:
-            role = f"短反应/切口参考 · {ex.category_label}，原评省去了前情"
+            role = f"短反应/切口参考 · {ex.category_label}，省去了前情"
         lines.append(f"{idx}. [{role}] {ex.text}")
     return "\n".join(lines)
 
