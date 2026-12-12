@@ -205,7 +205,7 @@ class TestWakeAdmissionAndExpression:
 
     def test_not_noticed_creates_no_state(self, tmp_path):
         """必须覆盖⑤：noticed=no 不创建 self_state（反应照记可审计）。"""
-        provider = FakeProvider(reaction_blocks=[REACTION_NOT_NOTICED])
+        provider = FakeProvider(reaction_blocks=[REACTION_NOT_NOTICED] * 3)
         plugin, affect, states = _wake(tmp_path, provider=provider)
         assert asyncio.run(plugin.tick(BASE)) == 0
         assert plugin._ctx.bus.inbound == []
@@ -217,13 +217,14 @@ class TestWakeAdmissionAndExpression:
     def test_motive_none_keeps_thinking_with_state(self, tmp_path):
         """motive=none → 不进入主动分享，但状态已建（keep thinking 语义
         ——念头留在后台）。"""
-        provider = FakeProvider(reaction_blocks=[REACTION_NONE_LINK.replace(
-            "expression_motive: self_reaction", "expression_motive: none")])
+        motive_none = REACTION_NONE_LINK.replace(
+            "expression_motive: self_reaction", "expression_motive: none")
+        provider = FakeProvider(reaction_blocks=[motive_none] * 3)
         plugin, _affect, states = _wake(tmp_path, provider=provider)
         assert asyncio.run(plugin.tick(BASE)) == 0
         assert plugin._ctx.bus.inbound == []
-        assert len(states.list_states()) == 1  # 状态在，沉默
-        assert states.list_states()[0]["status"] == "simmering"
+        assert len(states.list_states()) >= 1  # 状态在，沉默
+        assert all(s["status"] == "simmering" for s in states.list_states())
 
     def test_recall_chosen_none_not_injected_into_expression(self,
                                                              tmp_path):
@@ -258,16 +259,17 @@ class TestWakeAdmissionAndExpression:
             ["mem_real_1"]
 
     def test_quality_rejection_silences_without_marking(self, tmp_path):
-        """必须覆盖⑨：质量检查拒绝 → 不发送不重写，状态不标记已表达
+        """必须覆盖⑨：质量检查在改写一次后仍拒绝 → 不发送，状态不标记已表达
         （last_expressed_at 空）。"""
-        provider = FakeProvider(reaction_blocks=[REACTION_NONE_LINK],
-                                drafts=[NATURAL_DIRTY])  # 无 ID 提共同经历
+        provider = FakeProvider(
+            reaction_blocks=[REACTION_NONE_LINK, REACTION_NOT_NOTICED, REACTION_NOT_NOTICED],
+            drafts=[NATURAL_DIRTY, NATURAL_DIRTY])  # 首稿与改写稿均违规
         plugin, _affect, states = _wake(tmp_path, provider=provider)
         assert asyncio.run(plugin.tick(BASE)) == 0
         assert plugin._ctx.bus.inbound == []
         natural_calls = [c for c in provider.calls
                          if c["system"] == NATURAL_EXPRESSION_SYSTEM]
-        assert len(natural_calls) == 1  # 不重写（恰一次生成尝试）
+        assert len(natural_calls) == 2  # 首稿 + 针对性改写 1 次
         state = states.list_states()[0]
         assert state["last_expressed_at"] is None
         assert state["status"] == "simmering"
@@ -340,7 +342,8 @@ class TestNoConcernHardGate:
         callback_no_ids = REACTION_WEAK_LINK.replace(
             "memory_link: weak", "memory_link: none").replace(
             "related_memory_ids: mem_real_1", "related_memory_ids: ")
-        provider = FakeProvider(reaction_blocks=[callback_no_ids])
+        provider = FakeProvider(
+            reaction_blocks=[callback_no_ids, REACTION_NOT_NOTICED, REACTION_NOT_NOTICED])
         plugin, _affect, states = _wake(tmp_path, provider=provider)
         assert asyncio.run(plugin.tick(BASE)) == 0
         assert plugin._ctx.bus.inbound == []
@@ -352,8 +355,10 @@ class TestNoConcernHardGate:
     def test_motive_none_silence_records_revisit_shadow(self, tmp_path):
         """P2 重访 shadow：沉默周期里 active/simmering 高能量念头进
         候选、只记录 shadow decision（零发送零新状态）。"""
-        provider = FakeProvider(reaction_blocks=[REACTION_NONE_LINK.replace(
-            "expression_motive: self_reaction", "expression_motive: none")])
+        motive_none = REACTION_NONE_LINK.replace(
+            "expression_motive: self_reaction", "expression_motive: none")
+        provider = FakeProvider(
+            reaction_blocks=[motive_none, REACTION_NOT_NOTICED, REACTION_NOT_NOTICED])
         plugin, _affect, states = _wake(tmp_path, provider=provider)
         assert asyncio.run(plugin.tick(BASE)) == 0
         assert plugin._ctx.bus.inbound == []
@@ -526,10 +531,10 @@ class TestExplorationShareDecision:
         assert "final_expression" not in msg.metadata
 
     def test_quality_rejection_background_and_not_marked(self, tmp_path):
-        """质量拒绝 → 不发送不重写落后台；已建状态不被标记已表达。"""
+        """质量拒绝（改写后仍不合格）→ 不发送落后台；已建状态不被标记已表达。"""
         plugin, store, states = _exploration(
             tmp_path, [_reflection()], [_SHARE_PLAIN],
-            drafts=[NATURAL_DIRTY])
+            drafts=[NATURAL_DIRTY, NATURAL_DIRTY])
         intent_id = _reviewing_intent(store)
         assert asyncio.run(plugin.review_cycle(BASE)) == CYCLE_REFLECTED
         assert plugin._ctx.bus.published == []

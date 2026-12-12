@@ -322,6 +322,28 @@ class TestFadeExpired:
         assert transitions[0]["to"] == "dropped"
         assert transitions[0]["why"] == "expires_at"
 
+    def test_expressed_fades_at_stale_boundary_and_then_drops(self, tmp_path):
+        store = _store(tmp_path)
+        state = store.create_state(content="发过的念头", origin="feed",
+                                   energy=1.0, now=BASE)
+        sid = state["state_id"]
+        self._reach(store, sid, "simmering", "active")
+        shared_at = BASE + HOUR
+        store.mark_expressed(sid, now=shared_at)
+        faded_at = shared_at + 72 * HOUR
+
+        assert store.fade_expired(now=faded_at - 1) == []
+        assert store.fade_expired(now=faded_at) == [
+            {"state_id": sid, "from": "expressed", "to": "fading", "why": "stale"},
+        ]
+        row = store.get_state(sid)
+        assert row["energy"] == pytest.approx(0.5)
+        assert row["last_expressed_at"] == _iso(shared_at)
+        assert store.fade_expired(now=faded_at + 168 * HOUR - 1) == []
+        assert store.fade_expired(now=faded_at + 168 * HOUR) == [
+            {"state_id": sid, "from": "fading", "to": "dropped", "why": "stale"},
+        ]
+
     def test_fading_drops_after_drop_window(self, tmp_path):
         store = _store(tmp_path)
         state = store.create_state(content="念头", origin="feed", now=BASE)

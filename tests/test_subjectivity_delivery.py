@@ -253,8 +253,11 @@ class TestQueuedNotExpressed:
         """必须覆盖⑬（wake 侧）：质量拒绝 → jsonl expression_path=
         quality_rejected、零发布零账本（拒绝稿不产生投递账本）。"""
         provider = FakeProvider(
-            reaction_blocks=[REACTION_SHARE],
-            drafts=["我们之前提到的那个算法又出事了。"])  # 无 ID 提共同经历
+            reaction_blocks=[REACTION_SHARE,
+                             REACTION_SHARE.replace("noticed: yes", "noticed: no").replace("expression_motive: self_reaction", "expression_motive: none"),
+                             REACTION_SHARE.replace("noticed: yes", "noticed: no").replace("expression_motive: self_reaction", "expression_motive: none")],
+            drafts=["我们之前提到的那个算法又出事了。",
+                    "我们之前提到的那个算法又出事了。"])  # 无 ID 提共同经历（改写仍违规）
         plugin, gov, affect, states, ledger = _wake(tmp_path,
                                                     provider=provider)
         assert asyncio.run(plugin.tick(BASE)) == 0

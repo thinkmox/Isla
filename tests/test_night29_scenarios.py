@@ -411,7 +411,7 @@ class TestDecisionLogReplayability:
         not_noticed = GOOD_REACTION.replace(
             "noticed: yes", "noticed: no").replace(
             "expression_motive: self_reaction", "expression_motive: none")
-        provider = V2Provider(reaction_blocks=[not_noticed])
+        provider = V2Provider(reaction_blocks=[not_noticed] * 3)
         plugin, _gov, _mail, state = _wake(
             tmp_path / "i1", concerns=("量子计算",), affect_store=store,
             pace_readend=pace, provider=provider)

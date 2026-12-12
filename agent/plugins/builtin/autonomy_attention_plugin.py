@@ -221,10 +221,19 @@ class AutonomyAttentionPlugin(Plugin):
                 protected={entry.get('state_id') for entry in attention}
                 choices=[row for row in live if row['state_id'] not in protected and eid not in row.get('metadata',{}).get('experience_ids',[])]
                 def rank(row):
-                    meta=row.get('metadata',{})
-                    return (row['status']!='fading',bool(meta.get('experience_ids')),float(meta.get('attention_priority',0.5)),row['last_updated_at'],row['state_id'])
-                victim=min(choices,key=rank) if choices else None
-                if victim is None or (victim['status']!='fading' and victim.get('metadata',{}).get('experience_ids') and item.get('priority',0.5)<victim.get('metadata',{}).get('attention_priority',0.5)):
+                    meta = row.get('metadata', {})
+                    status_rank = {'fading': 0, 'expressed': 1}.get(row['status'], 2)
+                    return (status_rank, bool(meta.get('experience_ids')),
+                            float(meta.get('attention_priority', 0.5)),
+                            row['last_updated_at'], row['state_id'])
+
+                victim = min(choices, key=rank, default=None)
+                victim_meta = (victim or {}).get('metadata', {})
+                if victim is None or (
+                    victim['status'] not in ('fading', 'expressed')
+                    and victim_meta.get('experience_ids')
+                    and item.get('priority', 0.5) < victim_meta.get('attention_priority', 0.5)
+                ):
                     logger.info('attention capacity: lower priority input retained in experience history, no active slot')
                     continue
                 self.states.update_state(victim['state_id'],status='dropped',metadata_merge=dict(replaced_by_experience=eid),now=now.timestamp())

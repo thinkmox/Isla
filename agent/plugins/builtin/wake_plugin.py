@@ -8,14 +8,14 @@
     tick(now)：
       1. 静音窗 → 跳过本次评估（**只约束 wake**，scheduler 不受约
          束——instant/digest 是用户主动要求的行为，裁剪见 PLAN 0.4）；
-      2. 每日上限（按注入时钟本地日期计数，0=不限）；
+      2. 分享间隔及每日上限（按注入时钟判断，0=不限）；
       3. attempt begin（先 close_interrupted 崩溃恢复）；
       4. unsettled_content 过滤 seen 与滞留（first_seen 距 now <24h
          不合格——内容至少滞留一天才可能被分享，冲动抑制）；
       5. keyword 命中映射 interest（命中 0.8 / 未命中 0.3 / 表空
          全部 0.5）→ 一次性打分持久化 → measure_pool（新增=未 seen）；
       6. 不开口 → finish(no_due/pool_insufficient)；
-      7. 开口 → rank top-1 → programmatic 注入（走完整 _process 管
+      7. 开口 → 依序尝试前三个候选 → programmatic 注入（走完整 _process 管
          线，照常进记忆）→ mark_seen + governance.mark_pushed（全局
          冷却与 scheduler 共账——wake 的推送推进冷却，scheduler 到
          期任务据此 defer）→ finish(shared)。
@@ -64,16 +64,18 @@ from agent.expression_delivery import (
 from agent.plugins.base import Plugin, PluginContext
 from agent.proactive_governance import ProactiveGovernance
 from agent.self_expression import (
+    EXPRESSION_CHAT_STYLE,
     FALLBACK_NATURAL_GENERATION_ERROR,
+    MAX_EXPRESSION_CHARS,
     NATURAL_EXPRESSION_SYSTEM,
     PATH_NATURAL,
     PATH_QUALITY_REJECTED,
+    RECENT_SHARES_GUIDANCE,
     SUMMARY_STYLE_PATTERNS,
     build_expression_prompt as build_natural_expression_prompt,
     build_expression_system,
-    check_expression,
-    review_expression,
     compose_expression,
+    finalize_expression_draft,
     log_expression,
     parse_expression_text,
 )
@@ -292,7 +294,8 @@ class WakePlugin(Plugin):
                  self_state_drop_hours: float = 168.0,
                  persona_readend: Optional[Callable[[], str]] = None,
                  dialogue_readend: Optional[Callable] = None,
-                 settlement_coordinator=None) -> None:
+                 settlement_coordinator=None,
+                 wake_min_interval_seconds: int = 0) -> None:
         # 共享治理（night14 wake14-governance）：与 SchedulerPlugin
         # 注入同一实例；未注入时自建（targets 白名单，冷却默认 3600s）
         self._governance = (
@@ -307,6 +310,8 @@ class WakePlugin(Plugin):
         self.autonomy_interest_required = False
         self._clock = clock
         self._daily_cap = max(0, int(daily_cap))  # 0 = 不设上限
+        self._min_interval_seconds = max(0, int(wake_min_interval_seconds))
+        self._last_share_at: float | None = None
         self._quiet = self._parse_quiet_hours(quiet_hours)
         self._keywords = [str(k) for k in (keywords or [])]
         # night26-interest-wake：兴趣画像读端（SELF 兴趣节实时提取）。
@@ -675,7 +680,8 @@ class WakePlugin(Plugin):
                 '输出JSON：share布尔值；不想说时只给share:false。想说时提供message（完整口语消息）、'
                 'reason（内部交流来由，不是消息的一部分）、memory_ids（消息确实依赖的真实记忆ID数组，无则空）、'
                 'motivation（self_reaction/curiosity/complaint/discovery/practical_relevance/memory_callback/unfinished_thought）。'
-                'message会原样进入接收者、事实与归属检查，通过后直接使用，不会再由另一个写作回合补成立场短评。')
+                'message通过接收者、事实与归属检查后直接使用。'
+                + EXPRESSION_CHAT_STYLE + RECENT_SHARES_GUIDANCE)
         response = await self._ctx.provider.chat(
             messages=[{"role": "user", "content": prompt}],
             tools=[], model=self._ctx.model,
@@ -865,6 +871,7 @@ class WakePlugin(Plugin):
             if status == STATUS_DELIVERED:
                 if not self.ledger.settle_delivered(expression_id, now=now):
                     return  # 幂等：已结算过，重复回执抑制
+                self._remember_share(now)
                 self._mark_state_expressed(row["state_id"] or "")
                 self._governance.mark_pushed(now)
                 if self._affect_store is not None:
@@ -905,6 +912,7 @@ class WakePlugin(Plugin):
         delivered_epoch = result.delivered_epoch
         if delivered_epoch is None:
             raise ValueError("权威成功结果缺少可信 delivered_at")
+        self._remember_share(delivered_epoch)
         if result.state_id:
             if self._self_state_store is None:
                 raise RuntimeError("权威状态应用未装配 self-state 存储")
@@ -1033,7 +1041,7 @@ class WakePlugin(Plugin):
         items = []
         for r in rows:
             title = " ".join(str(r.get("title") or "").split())[:60]
-            text = " ".join(str(r.get("content") or "").split())[:80]
+            text = " ".join(str(r.get("content") or "").split())[:MAX_EXPRESSION_CHARS]
             if title or text:
                 items.append(f"「{title}」你说过：「{text}」")
         return "；".join(items)
@@ -1044,15 +1052,8 @@ class WakePlugin(Plugin):
                                chat_id: str = "",
                                log_extra: dict | None = None
                                ):
-        """自然表达路径（natural_expression_enabled 开态，step4 重构）：
-        核心念头 + 最少事件背景（标题/摘要——只有标题时如实声明薄素
-        材）+ 可选素材（立场/存疑/真实 recall）+ 双方近期对话 + 最近
-        已投递分享 → 一条口语消息（人格=装配同源 VEDA 读端 + 输出纪
-        律，不再要求第一人称开头/句数/转折骨架）。机械质量检查失败**
-        不发送不重写**（返回 None，调用方落后台记录）。P0：memory_
-        callback 无真实记忆 ID 的机械校验在调用方（tick）先行——无 ID
-        的回调动机到不了这里。"""
-
+        """Compose and check a natural share, with one targeted rewrite on rejection."""
+        reaction = reaction or {}
         used_ids = list(reaction.get("related_memory_ids") or [])
         relation = reaction.get("memory_link") or "none"
         if self.autonomy_attention_selector is not None:
@@ -1078,24 +1079,32 @@ class WakePlugin(Plugin):
             recent_shares=self._recent_shares_material(channel, chat_id),
             current_time=_iso_weekday(float(self._clock())),
         )
-        direct=self.autonomy_attention_selector is not None and 'draft_message' in reaction
-        if direct:
-            draft=parse_expression_text(reaction['draft_message'])
-            review_material=json.dumps(dict(source_title=source_item.get('title',''),source_excerpt=source_item.get('summary',''),verified_memory=recall_for_prompt,dialogue=self._dialogue_context(channel,chat_id),current_time=_iso_weekday(float(self._clock()))),ensure_ascii=False)
-        else:
+        async def generate(message: str) -> str:
             response = await self._ctx.provider.chat(
-                messages=[{"role": "user", "content": prompt}],
+                messages=[{"role": "user", "content": message}],
                 tools=[], model=self._ctx.model,
                 max_tokens=self._ctx.max_tokens,
-                system=build_expression_system(await self._persona_for_recipient(channel, chat_id, prompt)))
-            draft = parse_expression_text(response.content or "")
-            review_material=prompt
-        verdict = check_expression(
-            draft, used_memory_ids=used_ids, relation_strength=relation,
+                system=build_expression_system(
+                    await self._persona_for_recipient(channel, chat_id, prompt)))
+            return parse_expression_text(response.content or "")
+
+        direct = self.autonomy_attention_selector is not None and "draft_message" in reaction
+        if direct:
+            draft = parse_expression_text(reaction["draft_message"])
+            review_material = json.dumps(dict(
+                source_title=source_item.get("title", ""),
+                source_excerpt=source_item.get("summary", ""),
+                verified_memory=recall_for_prompt,
+                dialogue=self._dialogue_context(channel, chat_id),
+                current_time=_iso_weekday(float(self._clock()))), ensure_ascii=False)
+        else:
+            draft = await generate(prompt)
+            review_material = prompt
+        draft, verdict = await finalize_expression_draft(
+            self._ctx.provider, draft=draft, material=prompt,
+            review_material=review_material, model=self._ctx.model,
+            generate=generate, used_memory_ids=used_ids, relation_strength=relation,
             title=str(source_item.get("title") or ""))
-        if verdict["ok"]:
-            verdict = await review_expression(
-                self._ctx.provider, content=draft, material=review_material, model=self._ctx.model)
         result = compose_expression(
             content=draft, state_id=state_id,
             motivation=reaction.get("expression_motive")
@@ -1112,7 +1121,7 @@ class WakePlugin(Plugin):
             **(log_extra or {})))
         if not verdict["ok"]:
             logger.info(
-                "[wake] 自然表达质量拒绝（不发送不重写）: %s",
+                "[wake] 自然表达质量拒绝: %s",
                 verdict["violations"])
             return None
         return result
@@ -1172,6 +1181,24 @@ class WakePlugin(Plugin):
                              f"\"channel:chat_id\"）: {targets[0]}")
         return channel, chat_id
 
+    def _remember_share(self, shared_at: float) -> None:
+        if self._last_share_at is None or shared_at > self._last_share_at:
+            self._last_share_at = shared_at
+
+    def _in_share_cooldown(self, now: float) -> bool:
+        if not self._min_interval_seconds:
+            return False
+        latest_delivered_at = getattr(self._delivery_ledger, "latest_delivered_at", None)
+        if callable(latest_delivered_at):
+            try:
+                delivered_at = latest_delivered_at(WAKE_SOURCE_KIND)
+                if delivered_at is not None and delivered_at <= now:
+                    self._remember_share(delivered_at)
+            except Exception as exc:
+                logger.warning("[wake] 最近成功投递读取失败: %s", exc)
+        return (self._last_share_at is not None
+                and 0 <= now - self._last_share_at < self._min_interval_seconds)
+
     async def tick(self, now: float) -> int:
         if self._terminated:
             return 0
@@ -1213,6 +1240,10 @@ class WakePlugin(Plugin):
             gates["quiet"] = True
             _pace_log("quiet")
             logger.info("[wake] 静音窗内，跳过本次评估")
+            return 0
+        if self._in_share_cooldown(now):
+            _pace_log("interval_cooldown")
+            logger.info("[wake] 分享间隔未到，跳过本次评估")
             return 0
         # 2. 每日上限（按注入时钟的本地日期计数；0=不限）。night29
         # pace：effective_cap 读端注入——active 态乘数生效（ceil(base×
@@ -1317,245 +1348,44 @@ class WakePlugin(Plugin):
                     result.pool_mass, result.threshold)
                 self._revisit_shadow(now)
                 return 0
-            # 6. 开口选品（night27-wake-anti-echo）：每 N 次分享 1 次
-            # 随机刷低兴趣匹配"意外发现"——回音壁防御只改"选哪个"，
-            # 不改"何时开口、开口几次"（池阈值/滞留/每日上限/冷却全不
-            # 动）；该批无随机刷条目 → 回退常规 top-1 且配额计数不推
-            # 进（名额顺延）。
+            # Reserve the first candidate for a due serendipity slot.
             slot = (self._serendipity_every > 0
-                    and (self._share_seq + 1) % self._serendipity_every
-                    == 0)
-            slot_used = False
-            source_item = None
+                    and (self._share_seq + 1) % self._serendipity_every == 0)
+            serendipity = None
             if slot:
-                feed_items = [i for i in eligible
-                              if _is_feed_mode(i.get("source_id"))]
-                if feed_items:
-                    source_item = min(
-                        feed_items,
-                        key=lambda i: interest_by_id.get(i["mail_id"],
-                                                         1.0))
-                    slot_used = True
-            if source_item is None:
-                ranked = rank_events(events, now=now_dt)
-                top = ranked[0]
-                source_item = next(
-                    (i for i in eligible if i["mail_id"] == top["id"]),
-                    None)
-            summary = (source_item.get("summary") or "").strip() or "（无摘要）"
-            item_id = source_item["mail_id"]
+                feed_items = [item for item in eligible
+                              if _is_feed_mode(item.get("source_id"))]
+                serendipity = min(
+                    feed_items, key=lambda item: interest_by_id[item["mail_id"]],
+                    default=None)
+            by_id = {item["mail_id"]: item for item in eligible}
+            ranked = [by_id[event["id"]]
+                      for event in rank_events(events, now=now_dt)]
+            if serendipity is not None:
+                ranked = [serendipity] + [item for item in ranked
+                                         if item is not serendipity]
+
             channel, chat_id = self._share_target()
-            # ── P0（PLAN-subjectivity-audit-fix）：ConcernStack 不再
-            # 是发送前硬闸。新模式链路＝候选内容 → 可选候选注意源上下
-            # 文 → reaction → noticed=yes 才 admission → motive 决定表
-            # 达或后台保留。无候选命中仍进入 reaction（候选只供排序/
-            # 上下文/优先级）；reaction=no 只代表没注意到，不创建状态；
-            # noticed=yes + motive=none 创建状态但不发送。沉默槽位说明
-            # ：wake.db outcome CHECK 白名单无细分值——按休眠槽位
-            # model_skip 落地，沉默原因以分型日志显式留痕
-            # （candidate_not_selected / reaction_noticed_no /
-            # motive_none / quality_rejected，可推演锚在 step6 决策日
-            # 志 outcome 字段，jsonl 自由格式）。──
-            if self._expression_v2_enabled:
-                concern = self._concern_gate(source_item)
-                concern_hit = concern is not None
-                gates["concern"] = "hit" if concern_hit \
-                    else "candidate_not_selected"
-                if concern_hit:
-                    # night29 情绪埋点：候选命中 +urge（上下文面，非闸位）
-                    self._record_emotion(
-                        "urge", INCREMENT_CONCERN_HIT_URGE, now)
-                    recall = self._safe_recall(concern.get("text") or "")
-                else:
-                    # P0 要求：旧 no_concern 硬闸日志分型留痕——无候选
-                    # 命中只说明没有上下文，不是沉默理由
-                    logger.info(
-                        "[wake] candidate_not_selected 无候选注意源命中"
-                        "（照常进入 reaction，判断力归反应面）：条目 %s",
-                        item_id)
-                    # 无候选命中：内容本体作召回线索（仍只可用真实
-                    # recall，绝不强行挂记忆）
-                    recall = self._safe_recall(
-                        f"{source_item.get('title') or ''}\n{summary}")
-                reaction, silenced, reaction_reason = \
-                    await self._entry_reaction(source_item, concern, recall)
-                gates["reaction"] = reaction_reason
-                # 反应 admission（noticed=yes 即落自我状态——与动机无
-                # 关：motive=none 也是「想了一下的念头」，keep thinking
-                # 正是状态层语义；noticed=no 不创建状态；fail-open）
-                state_id = self._admit_reaction_state(
-                    source_item,
-                    reaction if (reaction is not None
-                                 and reaction.get("noticed")) else None)
-                if state_id:
-                    gates["state"] = state_id
-                if silenced:
-                    # 反应面沉默（fail-closed 解析失败/noticed=no/
-                    # motive=none/复用缓存 no）——同 model_skip 槽位，
-                    # 沉默原因分型日志显式留痕（P0 要求：不再一刀切
-                    # no_concern）
-                    state.finish_attempt("model_skip", now)
-                    outcome = _REACTION_SILENCE_OUTCOMES.get(
-                        reaction_reason, "no_reaction")
-                    _pace_log(outcome)
-                    self._revisit_shadow(now)
-                    return 0
-                # P0：memory_callback 必须有真实记忆 ID（机械校验——无
-                # ID 强制后台不发送，宁可没有关联不许编造关联；反应阶
-                # 段未激活（reaction=None 兼容形态）无动机可言，跳过）
-                if (reaction is not None
-                        and reaction.get("expression_motive")
-                        == "memory_callback"
-                        and not (reaction.get("related_memory_ids") or [])):
-                    state.finish_attempt("model_skip", now)
-                    _pace_log("memory_callback_no_ids")
-                    logger.info(
-                        "[wake] memory_callback 无真实记忆 ID（强制后台"
-                        "不发送，条目留池）：条目 %s", item_id)
-                    self._revisit_shadow(now)
-                    return 0
-                expression_id = f"wake:{item_id}:{int(now)}"
-                if self._natural_expression_enabled:
-                    # 自然表达器路径：生成 → 机械质量检查；拒绝=沉默
-                    # 不发送不重写（条目留池——念头继续后台）
-                    natural = await self._compose_natural(
-                        source_item=source_item, reaction=reaction,
-                        state_id=state_id, recall=recall,
-                        channel=channel, chat_id=chat_id,
-                        log_extra={"expression_id": expression_id,
-                                   "concern_hit": concern_hit})
-                    if natural is None:
-                        state.finish_attempt("model_skip", now)
-                        _pace_log("quality_rejected")
-                        self._revisit_shadow(now)
-                        return 0
-                    content, retried = natural["content"], False
-                    expr_meta = {
-                        "state_id": natural["state_id"],
-                        "motivation": natural["motivation"],
-                        "relation_strength": natural["relation_strength"],
-                        "used_memory_ids": natural["used_memory_ids"],
-                        "expression_path": PATH_NATURAL,
-                        # P1 final expression：已过质量检查的稿就是最
-                        # 终投递文本——AgentLoop 直投不再二次生成
-                        "final_expression": True,
-                        "fallback_reason": "",
-                    }
-                    gates["expression_path"] = PATH_NATURAL
-                else:
-                    thought = (concern or {}).get("text") or (
-                        (reaction or {}).get("stance")
-                        or (reaction or {}).get("noticed_why") or "")
-                    content, retried = await self._compose_share_v2(
-                        source_item, thought, recall=recall, reaction=reaction)
-                    expr_meta = {
-                        "state_id": state_id,
-                        "motivation": (reaction or {}).get(
-                            "expression_motive") or "",
-                        "relation_strength": (reaction or {}).get(
-                            "memory_link") or "",
-                        "expression_path": "v2",
-                    }
-                    gates["expression_path"] = "v2"
-                    log_expression(self._expression_log_path, dict(
-                        content=content, state_id=state_id,
-                        motivation=expr_meta["motivation"],
-                        relation_strength=expr_meta["relation_strength"],
-                        used_memory_ids=[], ts=_iso(float(self._clock())),
-                        source="wake", expression_path="v2",
-                        expression_id=expression_id,
-                        concern_hit=concern_hit,
-                        summary_style_retry=retried, ok=True,
-                        violations=[], fallback_reason=""))
-                # P1：入队记账（queued）+ 真实投递回执结算——publish_
-                # inbound 返回只代表进入 inbound 队列，mark_expressed/
-                # 治理记账/推送落账/推送计数全部延迟到 delivered 回执
-                # （_on_delivery_receipt）；生成/投递失败不结算不计数。
-                # P2：表达路径随账本 metadata 落账（经 expression_id
-                # 可追踪路径与最终结果）
-                if self.autonomy_delivery_gate is not None:
-                    self.autonomy_delivery_gate.admit(InboundMessage(
-                        channel=channel, sender="wake", chat_id=chat_id, content=content,
-                        metadata=dict(expression_id=expression_id, final_expression=True,
-                                      programmatic=True,source_kind='wake',state_id=state_id,
-                                      expression_path=expr_meta['expression_path'],
-                                      share_title=str(source_item.get('title') or ''),
-                                      share_url=str(source_item.get('url') or ''),
-                                      share_source_ref=item_id, share_summary=summary,
-                                      share_context=dict(noticed_why=(reaction or {}).get("noticed_why") or (reaction or {}).get("stance") or ""))))
-                self.ledger.prepare(expression_id, source=WAKE_SOURCE_KIND,
-                                    state_id=state_id, now=now,
-                                    metadata={
-                                        "expression_path":
-                                            expr_meta["expression_path"],
-                                        "fallback_reason":
-                                            expr_meta.get(
-                                                "fallback_reason", ""),
-                                        # 交付模式显式登记（§五旧模式分
-                                        # 类）：final expression 直投=
-                                        # share 事件权威路径；v2 模板=
-                                        # 旧 programmatic（协调器限定兼
-                                        # 面的唯一证据，无登记不降级）
-                                        "delivery_mode":
-                                            "final_expression"
-                                            if expr_meta.get(
-                                                "final_expression")
-                                            else "programmatic",
-                                    })
-                # step3：分享上下文随 prepare 落账（seq/目标/投递时间
-                # 延迟到 delivered 回执由 AgentLoop 结算——在途/失败记
-                # 录不带 delivered_at，永不冒充已投递）
-                self.ledger.record_share_context(
-                    expression_id, source=WAKE_SOURCE_KIND,
-                    channel=channel, chat_id=chat_id, content=content,
-                    source_ref=item_id,
-                    title=str(source_item.get("title") or ""),
-                    summary=summary,
-                    stance=(reaction or {}).get("stance") or "",
-                    doubt=(reaction or {}).get("doubt") or "",
-                    state_id=state_id, now=now)
-                await self._publish_communication(InboundMessage(
-                    channel=channel, sender="wake", chat_id=chat_id,
-                    content=content,
-                    metadata={"programmatic": True,
-                              "job_id": f"wake:{item_id}",
-                              "concern_ref": (concern or {}).get(
-                                  "concern_id") or "",
-                              "summary_style_retry": retried,
-                              "reaction_ref": (reaction or {}).get(
-                                  "reaction_id") or "",
-                              "expression_id": expression_id,
-                              "source_kind": WAKE_SOURCE_KIND,
-                              # 来源字段（身份收口设计三）：经
-                              # AgentLoop._process_final_expression 与
-                              # 表达事件原子写入 share_sources（与事件
-                              # 同寿命——正文缓存淘汰后标题检索仍有效）
-                              "share_source_ref": item_id,
-                              "share_title": str(
-                                  source_item.get("title") or ""),
-                              "share_summary": str(summary or ""),
-                              "share_context": {
-                                  "noticed_why": (reaction or {}).get("noticed_why") or "",
-                                  "stance": (reaction or {}).get("stance") or "",
-                                  "doubt": (reaction or {}).get("doubt") or "",
-                                  "motivation": expr_meta.get("motivation") or "",
-                                  "relation_strength": expr_meta.get("relation_strength") or "none",
-                                  "used_memory_ids": expr_meta.get("used_memory_ids") or [],
-                                  "recall": recall if (expr_meta.get("used_memory_ids")
-                                                       and expr_meta.get("relation_strength") != "none") else "",
-                              },
-                              **expr_meta},
-                ))
-            else:
-                await self._publish_communication(InboundMessage(
-                    channel=channel, sender="wake", chat_id=chat_id,
-                    content=_WAKE_TEMPLATE.format(
-                        title=source_item.get("title") or item_id,
-                        summary=summary,
-                        source=source_item.get("source_id") or "unknown"),
-                    metadata={"programmatic": True,
-                              "job_id": f"wake:{item_id}"},
-                ))
+            shared_item = None
+            for source_item in ranked[:3]:
+                for key in ("concern", "reaction", "state", "expression_path"):
+                    gates.pop(key, None)
+                outcome = await self._try_share_candidate(
+                    source_item, channel, chat_id, now, gates)
+                if outcome is None:
+                    shared_item = source_item
+                    break
+                _pace_log(outcome)
+                if outcome == "reaction_parse_fail":
+                    break
+            if shared_item is None:
+                state.finish_attempt("model_skip", now)
+                self._revisit_shadow(now)
+                return 0
+            source_item = shared_item
+
+            item_id = source_item["mail_id"]
+            slot_used = source_item is serendipity
             # 7. 去重标记 + 结算 + 反回音序列号（意外发现与常规分享各
             # +1；名额空放不推进）。v2 关（兼容模式）＝旧记账语义逐位
             # 同旧（mark_pushed/record_push/推送计数在发布点即时结算，
@@ -1563,6 +1393,7 @@ class WakePlugin(Plugin):
             # 回执，此处只留内容消费与 attempt 结算
             state.mark_seen(item_id)
             if not self._expression_v2_enabled:
+                self._remember_share(now)
                 self._governance.mark_pushed(now)
                 # night29 推送落账（回应归因的锚，step5 消费）：store
                 # 注入才记（main 装配在 expression_v2 开态注入；关态
@@ -1589,6 +1420,197 @@ class WakePlugin(Plugin):
             state.finish_attempt("failed", now)
             _pace_log("failed")
             raise
+
+    async def _try_share_candidate(self, source_item: dict, channel: str,
+                                   chat_id: str, now: float,
+                                   gates: dict) -> str | None:
+        """Publish one candidate, or return its rejection outcome."""
+        summary = (source_item.get("summary") or "").strip() or "（无摘要）"
+        item_id = source_item["mail_id"]
+        if self._expression_v2_enabled:
+            concern = self._concern_gate(source_item)
+            concern_hit = concern is not None
+            gates["concern"] = "hit" if concern_hit \
+                else "candidate_not_selected"
+            if concern_hit:
+                # night29 情绪埋点：候选命中 +urge（上下文面，非闸位）
+                self._record_emotion(
+                    "urge", INCREMENT_CONCERN_HIT_URGE, now)
+                recall = self._safe_recall(concern.get("text") or "")
+            else:
+                # P0 要求：旧 no_concern 硬闸日志分型留痕——无候选
+                # 命中只说明没有上下文，不是沉默理由
+                logger.info(
+                    "[wake] candidate_not_selected 无候选注意源命中"
+                    "（照常进入 reaction，判断力归反应面）：条目 %s",
+                    item_id)
+                # 无候选命中：内容本体作召回线索（仍只可用真实
+                # recall，绝不强行挂记忆）
+                recall = self._safe_recall(
+                    f"{source_item.get('title') or ''}\n{summary}")
+            reaction, silenced, reaction_reason = \
+                await self._entry_reaction(source_item, concern, recall)
+            gates["reaction"] = reaction_reason
+            # 反应 admission（noticed=yes 即落自我状态——与动机无
+            # 关：motive=none 也是「想了一下的念头」，keep thinking
+            # 正是状态层语义；noticed=no 不创建状态；fail-open）
+            state_id = self._admit_reaction_state(
+                source_item,
+                reaction if (reaction is not None
+                             and reaction.get("noticed")) else None)
+            if state_id:
+                gates["state"] = state_id
+            if silenced:
+                return _REACTION_SILENCE_OUTCOMES.get(reaction_reason, "no_reaction")
+            # P0：memory_callback 必须有真实记忆 ID（机械校验——无
+            # ID 强制后台不发送，宁可没有关联不许编造关联；反应阶
+            # 段未激活（reaction=None 兼容形态）无动机可言，跳过）
+            if (reaction is not None
+                    and reaction.get("expression_motive")
+                    == "memory_callback"
+                    and not (reaction.get("related_memory_ids") or [])):
+                logger.info(
+                    "[wake] memory_callback 无真实记忆 ID（强制后台"
+                    "不发送，条目留池）：条目 %s", item_id)
+                return "memory_callback_no_ids"
+            expression_id = f"wake:{item_id}:{int(now)}"
+            if self._natural_expression_enabled:
+                natural = await self._compose_natural(
+                    source_item=source_item, reaction=reaction,
+                    state_id=state_id, recall=recall,
+                    channel=channel, chat_id=chat_id,
+                    log_extra={"expression_id": expression_id,
+                               "concern_hit": concern_hit})
+                if natural is None:
+                    return "quality_rejected"
+                content, retried = natural["content"], False
+                expr_meta = {
+                    "state_id": natural["state_id"],
+                    "motivation": natural["motivation"],
+                    "relation_strength": natural["relation_strength"],
+                    "used_memory_ids": natural["used_memory_ids"],
+                    "expression_path": PATH_NATURAL,
+                    # P1 final expression：已过质量检查的稿就是最
+                    # 终投递文本——AgentLoop 直投不再二次生成
+                    "final_expression": True,
+                    "fallback_reason": "",
+                }
+                gates["expression_path"] = PATH_NATURAL
+            else:
+                thought = (concern or {}).get("text") or (
+                    (reaction or {}).get("stance")
+                    or (reaction or {}).get("noticed_why") or "")
+                content, retried = await self._compose_share_v2(
+                    source_item, thought, recall=recall, reaction=reaction)
+                expr_meta = {
+                    "state_id": state_id,
+                    "motivation": (reaction or {}).get(
+                        "expression_motive") or "",
+                    "relation_strength": (reaction or {}).get(
+                        "memory_link") or "",
+                    "expression_path": "v2",
+                }
+                gates["expression_path"] = "v2"
+                log_expression(self._expression_log_path, dict(
+                    content=content, state_id=state_id,
+                    motivation=expr_meta["motivation"],
+                    relation_strength=expr_meta["relation_strength"],
+                    used_memory_ids=[], ts=_iso(float(self._clock())),
+                    source="wake", expression_path="v2",
+                    expression_id=expression_id,
+                    concern_hit=concern_hit,
+                    summary_style_retry=retried, ok=True,
+                    violations=[], fallback_reason=""))
+            # P1：入队记账（queued）+ 真实投递回执结算——publish_
+            # inbound 返回只代表进入 inbound 队列，mark_expressed/
+            # 治理记账/推送落账/推送计数全部延迟到 delivered 回执
+            # （_on_delivery_receipt）；生成/投递失败不结算不计数。
+            # P2：表达路径随账本 metadata 落账（经 expression_id
+            # 可追踪路径与最终结果）
+            if self.autonomy_delivery_gate is not None:
+                self.autonomy_delivery_gate.admit(InboundMessage(
+                    channel=channel, sender="wake", chat_id=chat_id, content=content,
+                    metadata=dict(expression_id=expression_id, final_expression=True,
+                                  programmatic=True,source_kind='wake',state_id=state_id,
+                                  expression_path=expr_meta['expression_path'],
+                                  share_title=str(source_item.get('title') or ''),
+                                  share_url=str(source_item.get('url') or ''),
+                                  share_source_ref=item_id, share_summary=summary,
+                                  share_context=dict(noticed_why=(reaction or {}).get("noticed_why") or (reaction or {}).get("stance") or ""))))
+            self.ledger.prepare(expression_id, source=WAKE_SOURCE_KIND,
+                                state_id=state_id, now=now,
+                                metadata={
+                                    "expression_path":
+                                        expr_meta["expression_path"],
+                                    "fallback_reason":
+                                        expr_meta.get(
+                                            "fallback_reason", ""),
+                                    # 交付模式显式登记（§五旧模式分
+                                    # 类）：final expression 直投=
+                                    # share 事件权威路径；v2 模板=
+                                    # 旧 programmatic（协调器限定兼
+                                    # 面的唯一证据，无登记不降级）
+                                    "delivery_mode":
+                                        "final_expression"
+                                        if expr_meta.get(
+                                            "final_expression")
+                                        else "programmatic",
+                                })
+            # step3：分享上下文随 prepare 落账（seq/目标/投递时间
+            # 延迟到 delivered 回执由 AgentLoop 结算——在途/失败记
+            # 录不带 delivered_at，永不冒充已投递）
+            self.ledger.record_share_context(
+                expression_id, source=WAKE_SOURCE_KIND,
+                channel=channel, chat_id=chat_id, content=content,
+                source_ref=item_id,
+                title=str(source_item.get("title") or ""),
+                summary=summary,
+                stance=(reaction or {}).get("stance") or "",
+                doubt=(reaction or {}).get("doubt") or "",
+                state_id=state_id, now=now)
+            await self._publish_communication(InboundMessage(
+                channel=channel, sender="wake", chat_id=chat_id,
+                content=content,
+                metadata={"programmatic": True,
+                          "job_id": f"wake:{item_id}",
+                          "concern_ref": (concern or {}).get(
+                              "concern_id") or "",
+                          "summary_style_retry": retried,
+                          "reaction_ref": (reaction or {}).get(
+                              "reaction_id") or "",
+                          "expression_id": expression_id,
+                          "source_kind": WAKE_SOURCE_KIND,
+                          # 来源字段（身份收口设计三）：经
+                          # AgentLoop._process_final_expression 与
+                          # 表达事件原子写入 share_sources（与事件
+                          # 同寿命——正文缓存淘汰后标题检索仍有效）
+                          "share_source_ref": item_id,
+                          "share_title": str(
+                              source_item.get("title") or ""),
+                          "share_summary": str(summary or ""),
+                          "share_context": {
+                              "noticed_why": (reaction or {}).get("noticed_why") or "",
+                              "stance": (reaction or {}).get("stance") or "",
+                              "doubt": (reaction or {}).get("doubt") or "",
+                              "motivation": expr_meta.get("motivation") or "",
+                              "relation_strength": expr_meta.get("relation_strength") or "none",
+                              "used_memory_ids": expr_meta.get("used_memory_ids") or [],
+                              "recall": recall if (expr_meta.get("used_memory_ids")
+                                                   and expr_meta.get("relation_strength") != "none") else "",
+                          },
+                          **expr_meta},
+            ))
+        else:
+            await self._publish_communication(InboundMessage(
+                channel=channel, sender="wake", chat_id=chat_id,
+                content=_WAKE_TEMPLATE.format(
+                    title=source_item.get("title") or item_id,
+                    summary=summary,
+                    source=source_item.get("source_id") or "unknown"),
+                metadata={"programmatic": True,
+                          "job_id": f"wake:{item_id}"},
+            ))
+        return None
 
     async def _publish_communication(self, msg):
         if self.autonomy_delivery_gate is not None:

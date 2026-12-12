@@ -427,23 +427,24 @@ class TestWakeReactionWiring:
         assert state.last_attempt()["outcome"] == "model_skip"
 
     def test_share_worthy_no_silences_but_records(self, tmp_path):
-        provider = V2Provider(reaction_blocks=[NO_REACTION])
+        provider = V2Provider(reaction_blocks=[NO_REACTION] * 3)
         plugin, _gov, _mail, state, store = _wake(tmp_path, provider=provider)
         assert asyncio.run(plugin.tick(BASE)) == 0
         assert plugin._ctx.bus.inbound == []  # motive=none → 沉默
-        assert len(provider.calls) == 1  # 零生成稿回合
+        assert len(provider.calls) >= 1  # 零生成稿回合
+        assert all("entry_reaction" in c["prompt"] for c in provider.calls)
         saved = [store.get_reaction(mid)
                  for mid in plugin._fixture_mail_ids]
         saved = [r for r in saved if r is not None]
-        assert len(saved) == 1  # 反应照记（可审计）
-        assert saved[0]["share_worthy"] is False
-        assert saved[0]["expression_motive"] == "none"
+        assert len(saved) >= 1  # 反应照记（可审计）
+        assert all(r["share_worthy"] is False for r in saved)
+        assert all(r["expression_motive"] == "none" for r in saved)
         assert state.last_attempt()["outcome"] == "model_skip"
 
     def test_not_noticed_silences_and_records(self, tmp_path):
         """noticed=no：没注意到=诚实结果，沉默且不进表达（状态创建
         门在 admission 面，见 test_subjectivity_decision）。"""
-        provider = V2Provider(reaction_blocks=[NOT_NOTICEED])
+        provider = V2Provider(reaction_blocks=[NOT_NOTICEED] * 3)
         plugin, _gov, _mail, state, store = _wake(tmp_path,
                                                   provider=provider)
         assert asyncio.run(plugin.tick(BASE)) == 0
@@ -451,8 +452,8 @@ class TestWakeReactionWiring:
         saved = [store.get_reaction(mid)
                  for mid in plugin._fixture_mail_ids]
         saved = [r for r in saved if r is not None]
-        assert len(saved) == 1  # 反应照记（noticed=0）
-        assert saved[0]["noticed"] is False
+        assert len(saved) >= 1  # 反应照记（noticed=0）
+        assert all(r["noticed"] is False for r in saved)
         assert state.last_attempt()["outcome"] == "model_skip"
 
     def test_push_recorded_on_success(self, tmp_path):

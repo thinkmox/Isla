@@ -751,7 +751,7 @@ class SelfStateStore:
                 continue
             age_hours = max(
                 0.0, (now_dt - updated).total_seconds() / 3600.0)
-            if status in ("noticed", "simmering", "active") \
+            if status in ("noticed", "simmering", "active", "expressed") \
                     and age_hours >= float(stale_hours):
                 self._conn.execute(
                     "UPDATE self_states SET status = 'fading',"

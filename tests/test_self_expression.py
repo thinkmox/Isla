@@ -9,6 +9,11 @@ SUMMARY_STYLE_PATTERNS 权威表与 wake re-export 同源。
 """
 from __future__ import annotations
 
+import asyncio
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
 import pytest
 
 from agent.self_expression import (
@@ -16,10 +21,12 @@ from agent.self_expression import (
     NATURAL_EXPRESSION_SYSTEM,
     SUMMARY_STYLE_PATTERNS,
     build_expression_prompt,
+    build_rewrite_prompt,
     check_expression,
     compose_expression,
     log_expression,
     parse_expression_text,
+    review_expression,
 )
 
 CLEAN = "刚看到一个说法，跟我想的不太一样，先记着。"
@@ -81,6 +88,8 @@ class TestPrompt:
             recent_shares="「招聘数字」你说过：「不太敢信」")
         assert "对方：在忙啥" in prompt
         assert "不太敢信" in prompt
+        assert "开头结构、转折方式和结尾节奏" in prompt
+        assert "你觉得呢" in prompt and "你看过没" in prompt
 
     def test_no_recall_hard_discipline(self):
         prompt = build_expression_prompt(content="念头", motivation="none",
@@ -105,6 +114,72 @@ class TestPrompt:
         system = build_expression_system("# Veda\n你是 Isla。")
         assert "Isla" in system
         assert "一个角度" in system
+
+    def test_casual_chat_style_gives_a_hook_and_avoids_stock_phrasing(self):
+        for fragment in ("有话题的随手聊天", "QQ", "60–160 字", "一个具体发现",
+                         "刚看到一条", "挺离谱/挺戳人/挺扎心/挺拧巴",
+                         "我有点好奇", "我挺想看"):
+            assert fragment in NATURAL_EXPRESSION_SYSTEM
+
+    def test_rewrite_prompt_includes_draft_violations_and_source(self):
+        prompt = build_rewrite_prompt("那个结论有意思。", ["接收者缺少必要背景"],
+                                      "来源：训练数据的配比实验")
+        assert json.loads(prompt.split("\n", 1)[1]) == {
+            "draft": "那个结论有意思。",
+            "violations": ["接收者缺少必要背景"],
+            "material": "来源：训练数据的配比实验",
+        }
+
+
+class TestSemanticReview:
+    @pytest.mark.parametrize("readability", ["readable", "background_sufficient"])
+    def test_review_uses_one_pass_and_accepts_legacy_shape(self, readability):
+        verdict = {"grounded": True, "recipient_correct": True,
+                   readability: True, "share_worthy": False}
+        provider = SimpleNamespace(
+            review_proactive_expression=AsyncMock(return_value=SimpleNamespace(
+                content=json.dumps(verdict))),
+            review_recipient_context=AsyncMock())
+        candidate = "配比实验里，先减少重复样本反而更稳。你觉得呢？"
+        result = asyncio.run(review_expression(
+            provider, content=candidate, material="实验摘要", model="fake"))
+        assert result == {"ok": True, "violations": []}
+        provider.review_proactive_expression.assert_awaited_once()
+        provider.review_recipient_context.assert_not_awaited()
+        review_input = provider.review_proactive_expression.await_args.kwargs
+        assert review_input["content"] == candidate
+        assert "你觉得呢" in review_input["system"]
+        assert "你看过没" in review_input["system"]
+
+    @pytest.mark.parametrize("guardrail", ["grounded", "recipient_correct", "readable"])
+    def test_each_guardrail_can_reject_and_return_specific_feedback(self, guardrail):
+        verdict = dict(grounded=True, recipient_correct=True, readable=True)
+        verdict[guardrail] = False
+        verdict["violations"] = ["这里缺少依据或必要说明"]
+        provider = SimpleNamespace(review_proactive_expression=AsyncMock(
+            return_value=SimpleNamespace(content=json.dumps(verdict))))
+        result = asyncio.run(review_expression(
+            provider, content=CLEAN, material="source", model="fake"))
+        assert result == {"ok": False, "violations": [
+            f"语义检查:{guardrail}", "这里缺少依据或必要说明",
+        ]}
+
+    def test_recipient_only_review_hook_remains_usable(self):
+        hook = AsyncMock(return_value=SimpleNamespace(
+            content='{"understandable": false, "missing": "实验对象"}'))
+        result = asyncio.run(review_expression(
+            SimpleNamespace(review_recipient_context=hook),
+            content=CLEAN, material="source", model="fake"))
+        assert result == {"ok": False, "violations": ["接收者缺少必要背景", "实验对象"]}
+        hook.assert_awaited_once()
+
+    def test_truncated_review_fails_closed(self):
+        provider = SimpleNamespace(review_proactive_expression=AsyncMock(
+            return_value=SimpleNamespace(finish_reason="length", content=(
+                '{"grounded": true, "recipient_correct": true, "readable": true}'))))
+        result = asyncio.run(review_expression(
+            provider, content=CLEAN, material="source", model="fake"))
+        assert result == {"ok": False, "violations": ["语义检查不可用"]}
 
 
 # ── 文本清洗 ─────────────────────────────────────────────────────

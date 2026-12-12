@@ -218,6 +218,14 @@ class ExpressionDeliveryLedger:
             out[row["status"]] = int(row["n"])
         return out
 
+    def latest_delivered_at(self, source: str) -> float | None:
+        """Return the latest successful settlement time for this source."""
+        settled_at = self._conn.execute(
+            "SELECT MAX(settled_at) FROM expression_deliveries"
+            " WHERE source = ? AND status = ?",
+            (source, STATUS_DELIVERED)).fetchone()[0]
+        return datetime.fromisoformat(settled_at).timestamp() if settled_at else None
+
     def in_flight(self, source: str | None = None,
                   today: str | None = None) -> int:
         """在途表达数（queued/generated 未结算）——日上限占用面；

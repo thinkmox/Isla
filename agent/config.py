@@ -92,6 +92,7 @@ class Config:
     # 兴趣 0.8/未命中 0.3，表空=全部中性 0.5）
     wake_enabled: bool = False
     wake_daily_cap: int = 1
+    wake_min_interval_seconds: int = 0  # 0/负 = 不限制分享间隔
     wake_quiet_hours: str = ""
     wake_interest_keywords: list = field(default_factory=list)
     # 反回音配额（night27-wake-anti-echo）：每 N 次分享强制 1 条随机
@@ -390,6 +391,7 @@ class Config:
             schedule_db_path=data.get("schedule_db_path", "data/schedules.db"),
             wake_enabled=data.get("wake_enabled", False),
             wake_daily_cap=data.get("wake_daily_cap", 1),
+            wake_min_interval_seconds=data.get("wake_min_interval_seconds", 0),
             wake_quiet_hours=data.get("wake_quiet_hours", ""),
             wake_interest_keywords=list(data.get("wake_interest_keywords", [])),
             wake_serendipity_every=data.get("wake_serendipity_every", 3),
@@ -539,7 +541,7 @@ _BOOL_KEYS = (
     "conversation_isolation_enabled", "sidecar_async_enabled",
 )
 # 正整数键（consolidation_every_turns / wake_daily_cap /
-# wake_serendipity_every / schedule_cooldown_seconds /
+# wake_min_interval_seconds / wake_serendipity_every / schedule_cooldown_seconds /
 # schedule_daily_cap / exploration_daily_cap / wake_residence_hours /
 # exploration_search_min_interval_minutes 除外：0/负数 = 不触发/不设
 # 上限/关闭反回音/关闭冷却/探索分享不设上限/不滞留/探索搜索不限速，
@@ -554,7 +556,7 @@ _INT_KEYS = (
     "consolidation_every_turns", "consolidation_max_tokens", "delivery_delta_bytes",
     "schedule_cooldown_seconds", "schedule_daily_cap", "wake_daily_cap",
     "subagent_max_active", "context_pressure_window_tokens",
-    "wake_serendipity_every", "exploration_daily_cap",
+    "wake_min_interval_seconds", "wake_serendipity_every", "exploration_daily_cap",
     "exploration_min_evidence", "wake_residence_hours",
     "exploration_search_min_interval_minutes", "concern_half_life_hours",
     "reaction_ttl_hours", "push_reply_window_hours",
@@ -614,6 +616,7 @@ def _validate(data: dict) -> None:
                 if v < 0:
                     errors.append(f"config.{key} 期望非负整数，实际 {v!r}")
             elif (key not in ("consolidation_every_turns", "wake_daily_cap",
+                              "wake_min_interval_seconds",
                               "wake_serendipity_every",
                               "schedule_cooldown_seconds",
                               "schedule_daily_cap",

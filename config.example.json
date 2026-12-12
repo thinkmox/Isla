@@ -87,6 +87,7 @@
   "schedule_db_path": "data/schedules.db",
   "wake_enabled": false,
   "wake_daily_cap": 1,
+  "wake_min_interval_seconds": 0,
   "wake_quiet_hours": "",
   "wake_interest_keywords": [],
   "wake_serendipity_every": 3,

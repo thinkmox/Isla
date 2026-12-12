@@ -792,6 +792,7 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
                 wake_state=WakeState(WORKSPACE / "data" / "wake.db"),
                 eventmail=eventmail,
                 daily_cap=config.wake_daily_cap,
+                wake_min_interval_seconds=config.wake_min_interval_seconds,
                 quiet_hours=config.wake_quiet_hours,
                 keywords=config.wake_interest_keywords,
                 keywords_provider=keywords_provider,

@@ -27,6 +27,7 @@ from __future__ import annotations
 from agent.autonomy_delivery import CommunicationDeferred
 
 import asyncio
+import json
 import logging
 import re
 import time
@@ -68,6 +69,7 @@ from agent.plugins.builtin.wake_plugin import (
 from agent.proactive_governance import ProactiveGovernance
 from agent.self_expression import (
     FALLBACK_NATURAL_GENERATION_ERROR,
+    MAX_EXPRESSION_CHARS,
     NATURAL_EXPRESSION_SYSTEM,
     PATH_COMPAT_TEMPLATE,
     PATH_NATURAL,
@@ -75,9 +77,8 @@ from agent.self_expression import (
     PATH_TEMPLATE_FALLBACK,
     build_expression_prompt as build_natural_expression_prompt,
     build_expression_system,
-    check_expression,
-    review_expression,
     compose_expression,
+    finalize_expression_draft,
     log_expression,
     parse_expression_text,
 )
@@ -928,7 +929,7 @@ class ExplorationPlugin(Plugin):
         段决策：motivation/relation_strength/opening_angle）。决策照
         记（share=False 后台记录）；memory_callback 无真实记忆 ID 强
         制后台（宁可没有关联不许编造关联）；推送面默认路径=自然表达
-        器（natural_expression_enabled 开态，质量拒绝=不发送不重写），
+        器（natural_expression_enabled 开态，改写后仍拒绝则不发送），
         生成器异常回退 SHARE_TEMPLATE（旧模板只作回退），关态逐位同
         旧模板路径。metadata 必带五键 + 表达溯源键。"""
         store = self.store
@@ -1012,7 +1013,7 @@ class ExplorationPlugin(Plugin):
                 natural_failed = True
             if natural_result is None and not natural_failed:
                 push_allowed = False
-                gate_note = "gated: 自然表达质量拒绝（不重写）"
+                gate_note = "gated: 自然表达质量拒绝"
         if push_allowed:
             channel, chat_id = self._share_target()
             fallback_reason = ""
@@ -1255,7 +1256,7 @@ class ExplorationPlugin(Plugin):
         items = []
         for r in rows:
             title = " ".join(str(r.get("title") or "").split())[:60]
-            text = " ".join(str(r.get("content") or "").split())[:80]
+            text = " ".join(str(r.get("content") or "").split())[:MAX_EXPRESSION_CHARS]
             if title or text:
                 items.append(f"「{title}」你说过：「{text}」")
         return "；".join(items)
@@ -1279,13 +1280,7 @@ class ExplorationPlugin(Plugin):
                                   decision: dict, *,
                                   state_id: str = "", channel: str = "",
                                   chat_id: str = "") -> dict | None:
-        """自然表达生成（默认路径，step4 重构）：核心念头（自我状态
-        或复盘立场）+ 最少事件背景（探索问题/看到的证据——只有薄素材
-        时如实声明）+ 可选素材 + 双方近期对话 + 最近已投递分享 → 一条
-        口语消息（人格=装配同源 VEDA 读端 + 输出纪律，不再要求第一人
-        称/句数/转折骨架）→ 机械质量检查（失败返回 None——不发送不重
-        写）。表达尝试留痕 jsonl。"""
-
+        """Compose and check an exploration share, with one targeted rewrite."""
         state = None
         if state_id and self._self_state_store is not None:
             state = self._self_state_store.get_state(state_id)
@@ -1329,21 +1324,28 @@ class ExplorationPlugin(Plugin):
             user_context=self._dialogue_context(channel, chat_id),
             recent_shares=self._recent_shares_material(channel, chat_id),
             current_time=_iso_weekday(float(self._clock())))
-        response = await self._ctx.provider.chat(
-            messages=[{"role": "user", "content": prompt}],
-            tools=[], model=self._ctx.model,
-            max_tokens=self._ctx.max_tokens,
-            system=build_expression_system(await self._persona_for_recipient(channel, chat_id, prompt)))
-        draft = parse_expression_text(response.content or "")
-        verdict = check_expression(
-            draft, used_memory_ids=used_ids, relation_strength=relation)
-        if verdict["ok"]:
-            review_material=prompt
-            if self.autonomy_persona_managed:
-                import json
-                review_material=json.dumps(dict(question=intent.get('question',''),observed=finalized.get('observed',''),verified_memory=recall_for_prompt,dialogue=self._dialogue_context(channel,chat_id),current_time=_iso_weekday(float(self._clock()))),ensure_ascii=False)
-            verdict = await review_expression(
-                self._ctx.provider, content=draft, material=review_material, model=self._ctx.model)
+        async def generate(message: str) -> str:
+            response = await self._ctx.provider.chat(
+                messages=[{"role": "user", "content": message}],
+                tools=[], model=self._ctx.model,
+                max_tokens=self._ctx.max_tokens,
+                system=build_expression_system(
+                    await self._persona_for_recipient(channel, chat_id, prompt)))
+            return parse_expression_text(response.content or "")
+
+        draft = await generate(prompt)
+        review_material = prompt
+        if self.autonomy_persona_managed:
+            review_material = json.dumps(dict(
+                question=intent.get("question", ""),
+                observed=finalized.get("observed", ""),
+                verified_memory=recall_for_prompt,
+                dialogue=self._dialogue_context(channel, chat_id),
+                current_time=_iso_weekday(float(self._clock()))), ensure_ascii=False)
+        draft, verdict = await finalize_expression_draft(
+            self._ctx.provider, draft=draft, material=prompt,
+            review_material=review_material, model=self._ctx.model,
+            generate=generate, used_memory_ids=used_ids, relation_strength=relation)
         result = compose_expression(
             content=draft, state_id=state_id,
             motivation=decision.get("motivation") or "self_reaction",
@@ -1358,7 +1360,7 @@ class ExplorationPlugin(Plugin):
                              else PATH_QUALITY_REJECTED),
             fallback_reason=""))
         if not verdict["ok"]:
-            logger.info("[exploration] 自然表达质量拒绝（不发送不重写）"
+            logger.info("[exploration] 自然表达质量拒绝"
                         ": %s", verdict["violations"])
             return None
         result["recall"] = recall_for_prompt
