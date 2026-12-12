@@ -387,6 +387,12 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
             defer_to_post_turn=config.sidecar_async_enabled)
         loop.register_plugin(attention_selector)
 
+    eventmail = None
+    if config.schedule_targets or (
+        config.persona_v2_enabled and config.persona_v2_exploration_enabled
+    ):
+        eventmail = EventMailStore(WORKSPACE / "data" / "eventmail.db")
+
     shared_style_bank = None
     if ((config.natural_expression_enabled or config.persona_v2_exploration_share_enabled)
             and config.expression_style_corpus_path
@@ -413,10 +419,20 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
         if config.persona_v2_exploration_enabled:
             from agent.plugins.builtin.persona_exploration_plugin import PersonaExplorationPlugin
 
+            def _persona_feed_provider() -> list[dict]:
+                if eventmail is None:
+                    return []
+                try:
+                    return list(eventmail.unsettled_content())[-30:]
+                except Exception as exc:
+                    logger.warning("Persona exploration feed_provider failed: %s", exc)
+                    return []
+
             loop.register_plugin(PersonaExplorationPlugin(
                 persona_store, embedder=embedder, veda_provider=veda_provider,
                 search_tool=tools._tools.get("web_search"),
                 fetch_tool=tools._tools.get("web_fetch"),
+                feed_provider=_persona_feed_provider,
                 share_targets=config.schedule_targets,
                 daily_search_cap=config.persona_v2_exploration_daily_cap,
                 share_enabled=config.persona_v2_exploration_share_enabled,
@@ -467,7 +483,8 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
     # 共享治理（night14）：ProactiveGovernance 单实例注入 scheduler
     # 与 wake——"两次主动消息最小间隔"全局记账两消费者一致。
     if config.schedule_targets:
-        eventmail = EventMailStore(WORKSPACE / "data" / "eventmail.db")
+        if eventmail is None:
+            eventmail = EventMailStore(WORKSPACE / "data" / "eventmail.db")
         # inbox 内容信箱工具（night21）：随 eventmail 实例注册（与
         # scheduler/wake 共用同一连接）——soft 定时回合到点手里有内
         # 容源（能力而非约定）；targets 空 = 无信箱无工具（零回归）
