@@ -6,6 +6,18 @@ from datetime import datetime,timezone
 from agent.autonomy import token_bound
 
 
+_SECTION_LABELS = {
+    'contract': 'Fixed role contract (highest boundary)',
+    'self': 'SELF',
+    'agreements': 'Applicable user agreements',
+    'overview': 'User overview (background only; use when relevant)',
+}
+
+
+def _render_sections(sections):
+    return '\n\n'.join('# '+_SECTION_LABELS[key]+'\n'+body for key,body in sections if body)
+
+
 class CapacityError(ValueError):
     pass
 
@@ -307,9 +319,7 @@ class UserContext:
         report['applicability']=dict(scope=scope,reason=reason,soft_keys=keys)
         return text,report
 
-    def assemble(self, user, contract, self_text, attention='', scope='global', applicable_keys=()):
-        if token_bound(contract)>600 or token_bound(self_text)>800:
-            raise CapacityError('identity budget exceeded')
+    def _user_sections(self, user, scope, applicable_keys):
         entries=self.read(user)[1]
         agreement=self.agreements(entries,scope)
         hard_keys={e['key'] for e in entries if e['kind']=='agreement' and e.get('strength','hard')=='hard' and e['scope'] in {'global',scope}}
@@ -324,9 +334,18 @@ class UserContext:
             if e['status']=='active' and e['kind']=='fact' and e.get('overview') is True:
                 candidate='\n'.join(overview+[e['body']])
                 if token_bound(candidate)<=200:overview.append(e['body'])
-        sections=[('contract',contract),('self',self_text),('agreements',agreement),('overview','\n'.join(overview))]
-        labels=dict(contract='Fixed role contract (highest boundary)',self='SELF',agreements='Applicable user agreements',overview='User overview (background only; use when relevant)')
-        text='\n\n'.join('# '+labels[k]+'\n'+v for k,v in sections if v)
+        return [('agreements',agreement),('overview','\n'.join(overview))]
+
+    def render_user_only(self, user, *, scope='global', applicable_keys=()) -> tuple[str, dict]:
+        sections=self._user_sections(user,scope,applicable_keys)
+        text=_render_sections(sections)
+        return text, dict(total=token_bound(text), **{k:token_bound(v) for k,v in sections})
+
+    def assemble(self, user, contract, self_text, attention='', scope='global', applicable_keys=()):
+        if token_bound(contract)>600 or token_bound(self_text)>800:
+            raise CapacityError('identity budget exceeded')
+        sections=[('contract',contract),('self',self_text),*self._user_sections(user,scope,applicable_keys)]
+        text=_render_sections(sections)
         # Attention entries are optional; only include whole lines that fit.
         attention_started=False
         for line in attention.splitlines():

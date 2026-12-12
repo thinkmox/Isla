@@ -44,8 +44,10 @@ from agent.prompting import (
     behavior_rules_block,
     long_term_memory_block,
     memory_block,
+    persona_v2_block,
     recent_shares_block,
     session_context_block,
+    user_context_block,
 )
 from agent.provider import LLMProvider
 from agent.session_store import SessionStore
@@ -134,15 +136,20 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
     read_veda(WORKSPACE)
 
     # system prompt 组装块：按 priority 升序拼接
-    if config.autonomy_update_enabled and not (
+    if not config.persona_v2_enabled and config.autonomy_update_enabled and not (
         config.autonomy_profile_enabled and config.autonomy_review_enabled
     ):
         raise ValueError("autonomy updates require profile ownership and review enabled")
-    render_persona = lambda ctx: read_veda(WORKSPACE)
+    def veda_provider():
+        return read_veda(WORKSPACE)
+
+    render_persona = lambda ctx: veda_provider()
     prompts = PromptAssembler()
     prompts.add(PromptBlock(
         "veda", 10, lambda ctx: render_persona(ctx),
     ))                                                       # priority 10：人格（最高）
+    prompts.add(persona_v2_block())
+    prompts.add(user_context_block())
     prompts.add(PromptBlock("user_context_notice", 31,
                             lambda ctx: ctx.get("user_context_notice", ""),
                             request_local=True))
@@ -169,6 +176,7 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
     # 图记忆读写闭环：配置了 embedding_api_key 才装配——留空 = 停用
     # 记忆（对话/人格/档案/压缩不受影响），否则每轮召回都会报错拖垮回合
     memory = None
+    embedder = None
     if config.embedding_api_key:
         # memory 小节接入（opt9-memory-config）：坏键/非法值让
         # memory_config_from_dict 的 ValueError 冒泡 fail-loud
@@ -187,6 +195,8 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
         memory = MemoryEngine(memory_store, embedder, memory_config)
     else:
         logger.info("未配置 embedding_api_key，图记忆闭环停用（对话不受影响）")
+    if config.persona_v2_enabled and embedder is None:
+        raise ValueError("persona_v2_enabled requires embedding_api_key configured")
 
     # subagent 子代理（night25-subagent-kernel）：subagent_enabled 显式
     # 开启才装配（默认关——零工具零 prompt 面，enable_shell_tool 先例：
@@ -230,6 +240,7 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
     if config.user_context_mode not in {'off', 'shadow', 'active'}:
         raise ValueError('invalid user_context_mode')
     user_context_runtime_mode = config.user_context_mode
+    user_context_service = None
     if config.autonomy_profile_enabled:
         from agent.user_context import UserContext
         profile_store.user_context = UserContext(profile_store.authority)
@@ -238,19 +249,29 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
                 if db.execute('SELECT 1 FROM user_context_activation LIMIT 1').fetchone():
                     user_context_runtime_mode = 'compat'
     if config.user_context_mode != 'off':
-        if not config.autonomy_profile_enabled:
-            raise ValueError('user context requires versioned profile')
         from agent.user_context import UserContext
-        profile_store.user_context = UserContext(profile_store.authority)
-        profile_store.user_context_mode = config.user_context_mode
-        if config.user_context_mode == "active":
-            profile_store.user_context.assert_legacy_migrated()
+
+        if config.persona_v2_enabled:
+            from agent.autonomy import AutonomyStore
+
+            user_context_service = UserContext(AutonomyStore(WORKSPACE / "data" / "autonomy.db"))
+        else:
+            if not config.autonomy_profile_enabled:
+                raise ValueError('user context requires versioned profile')
+            profile_store.user_context = UserContext(profile_store.authority)
+            profile_store.user_context_mode = config.user_context_mode
+            if config.user_context_mode == "active":
+                profile_store.user_context.assert_legacy_migrated()
 
     if user_context_runtime_mode == 'compat':
         profile_store.user_context_mode = 'compat'
 
+    if config.persona_v2_enabled:
+        profile_store.managed_self = True
+        profile_store.user_context_mode = config.user_context_mode
+
     attention_states = None
-    if config.autonomy_attention_enabled:
+    if not config.persona_v2_enabled and config.autonomy_attention_enabled:
         if not config.autonomy_profile_enabled:
             raise ValueError("autonomy attention requires profile ownership")
         from agent.self_state import SelfStateStore
@@ -293,7 +314,7 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
             ),
         ),
         consolidation=profile_store,
-        consolidation_every_turns=config.consolidation_every_turns,
+        consolidation_every_turns=0 if config.persona_v2_enabled else config.consolidation_every_turns,
         # /stop 中断控制器（opt9-stop，开箱行为；渠道经 loop.interrupt 取用）
         interrupt=InterruptController(),
         # fallback 模型（night11 r11-empty-retry-fallback）：空串=不启用
@@ -330,7 +351,7 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
     # 漂移测量 canary（night26-drift-canary）：独立于演化开关、只测不
     # 改；log 路径 SELF 同目录（gitignore 的 memory/ 下）；VEDA 读端
     # 经闭包注入（read_veda 每测现读，与 prompt 组装块同源语义）。
-    if config.autonomy_communication_enabled:
+    if not config.persona_v2_enabled and config.autonomy_communication_enabled:
         from agent.autonomy import AutonomyStore
         from agent.autonomy_boundary import AutonomyBoundaryPlugin
         loop.register_plugin(AutonomyBoundaryPlugin(AutonomyStore(WORKSPACE / 'data' / 'autonomy.db')))
@@ -338,14 +359,17 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
     for _plugin in loop._plugins.plugins:
         if isinstance(_plugin, ConsolidationPlugin):
             _plugin.consolidation_max_tokens = config.consolidation_max_tokens
-            _plugin.persona_evolution_enabled = config.persona_evolution_enabled
-            _plugin.persona_drift_watch_enabled = config.persona_drift_watch_enabled
-            _plugin.drift_log_path = (
-                WORKSPACE / "memory" / "persona_drift.jsonl")
-            _plugin.veda_text_provider = lambda: read_veda(WORKSPACE)
+            if config.persona_v2_enabled:
+                _plugin.archive_age_watch_enabled = False
+            else:
+                _plugin.persona_evolution_enabled = config.persona_evolution_enabled
+                _plugin.persona_drift_watch_enabled = config.persona_drift_watch_enabled
+                _plugin.drift_log_path = (
+                    WORKSPACE / "memory" / "persona_drift.jsonl")
+                _plugin.veda_text_provider = veda_provider
 
     # 装配会话事件存储（append-only，路径可由 config.db_path 覆盖）
-    if config.autonomy_review_enabled:
+    if not config.persona_v2_enabled and config.autonomy_review_enabled:
         from agent.autonomy import AutonomyStore
         from agent.plugins.builtin.autonomy_plugin import AutonomyReviewPlugin
         loop.register_plugin(AutonomyReviewPlugin(
@@ -363,14 +387,47 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
             defer_to_post_turn=config.sidecar_async_enabled)
         loop.register_plugin(attention_selector)
 
+    if config.persona_v2_enabled:
+        from agent.persona_store import PersonaStore
+        from agent.plugins.builtin.persona_v2_plugin import PersonaV2Plugin
+
+        persona_store = PersonaStore(WORKSPACE / config.persona_v2_db_path)
+        loop.register_plugin(PersonaV2Plugin(
+            persona_store, embedder=embedder, veda_provider=veda_provider,
+            defer_to_post_turn=config.sidecar_async_enabled,
+        ))
+        if config.persona_v2_exploration_enabled:
+            from agent.plugins.builtin.persona_exploration_plugin import PersonaExplorationPlugin
+
+            loop.register_plugin(PersonaExplorationPlugin(
+                persona_store, embedder=embedder, veda_provider=veda_provider,
+                search_tool=tools._tools.get("web_search"),
+                fetch_tool=tools._tools.get("web_fetch"),
+                share_targets=config.schedule_targets,
+                daily_search_cap=config.persona_v2_exploration_daily_cap,
+                share_enabled=config.persona_v2_exploration_share_enabled,
+                share_daily_cap=config.persona_v2_exploration_share_daily_cap,
+                share_cooldown_seconds=config.persona_v2_exploration_share_cooldown_seconds,
+                quiet_hours=config.persona_v2_exploration_quiet_hours,
+            ))
+
     if user_context_runtime_mode != 'off':
         from agent.plugins.builtin.user_context_plugin import UserContextPlugin
-        loop.register_plugin(UserContextPlugin(
-            profile_store.user_context, profile_store, user_context_runtime_mode,
-            fast_gate_enabled=config.sidecar_async_enabled))
         from agent.tools.user_background import UserBackgroundTool
-        if user_context_runtime_mode in {"active","compat"}:
-            tools.register(UserBackgroundTool(profile_store.user_context))
+
+        if config.persona_v2_enabled:
+            loop.register_plugin(UserContextPlugin(
+                user_context_service, mode=user_context_runtime_mode,
+                fast_gate_enabled=config.sidecar_async_enabled,
+                standalone=True, contract_provider=veda_provider,
+            ))
+            tools.register(UserBackgroundTool(user_context_service))
+        else:
+            loop.register_plugin(UserContextPlugin(
+                profile_store.user_context, profile_store, user_context_runtime_mode,
+                fast_gate_enabled=config.sidecar_async_enabled))
+            if user_context_runtime_mode in {"active","compat"}:
+                tools.register(UserBackgroundTool(profile_store.user_context))
 
     store = SessionStore(config.db_path)
     loop.session_store = store
@@ -428,8 +485,7 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
         # agent/memory 与 loop 零触碰）；会话事件库只读（SELECT
         # 零写入红线）。
         v2_expression_enabled = bool(config.expression_v2_enabled)
-        affect_on = bool(config.affect_enabled)
-        self_state_on = bool(config.self_state_enabled)
+        affect_on = not config.persona_v2_enabled and bool(config.affect_enabled)
         natural_on = bool(config.natural_expression_enabled)
         v2_concern_readend = None
         v2_recall_readend = None
@@ -449,16 +505,10 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
         # fail-open）。SelfStateStore 与探索同库（计划指定 self_
         # states 表入 data/exploration.db），self_state/natural 任一
         # 开启才构造。
-        if v2_expression_enabled or affect_on or self_state_on \
-                or natural_on:
+        if not config.persona_v2_enabled and (
+            v2_expression_enabled or affect_on or config.self_state_enabled or natural_on
+        ):
             from agent.affect import AffectStore, AdaptivePace
-            # ConcernStack 读端装配（PLAN-proactive-continuity-expression
-            # step1 修复）：v2_concern_readend 闭包引用 ConcernStack，此前
-            # 只导入 AffectStore/AdaptivePace——读端每次调用 NameError 被
-            # _concern_gate 的 fail-open 吞成「无候选」，五条线上分享
-            # concern_hit 全 false 的直接根因之一。与 affect 同作用域导入
-            # （函数局部名，闭包可见）。
-            from agent.concern import ConcernStack
 
             v2_affect_store = AffectStore(WORKSPACE / "data" / "affect.db")
 
@@ -494,7 +544,7 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
                 shadow=config.pace_shadow,
                 affect_enabled=affect_on,
                 log_path=WORKSPACE / "data" / "affect.jsonl")
-        if self_state_on or natural_on:
+        if not config.persona_v2_enabled and (config.self_state_enabled or natural_on):
             from agent.self_state import SelfStateStore
 
             v2_self_state_store = attention_states or SelfStateStore(
@@ -629,6 +679,10 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
         _persona_readend = lambda: render_persona({})  # noqa: E731
         def _recipient_persona_readend(channel, chat_id):
             if user_context_runtime_mode in {'active','compat'}:
+                if config.persona_v2_enabled:
+                    user = user_context_service.resolve_target(channel, chat_id)
+                    text, _ = user_context_service.render_user_only(user)
+                    return "\n\n".join(filter(None, (veda_provider(), text)))
                 user=profile_store.user_context.resolve_target(channel,chat_id)
                 attention=''
                 if profile_store.attention_store is not None:
@@ -637,6 +691,8 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
                 return profile_store.user_context.assemble(user,profile_store.read_contract(),profile_store.read_self(),attention)[0]
             return _persona_readend()
         async def _recipient_persona_async_readend(channel, chat_id, topic, attention_override=None):
+            if config.persona_v2_enabled:
+                return _recipient_persona_readend(channel, chat_id)
             if user_context_runtime_mode not in {'active','compat'}:
                 return _persona_readend()
             user=profile_store.user_context.resolve_target(channel,chat_id)
@@ -700,7 +756,7 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
 
         if config.wake_enabled:
             keywords_provider = None
-            if config.persona_evolution_enabled:
+            if not config.persona_v2_enabled and config.persona_evolution_enabled:
                 seed_keywords = [str(k) for k in config.wake_interest_keywords]
 
                 def keywords_provider() -> list:
@@ -712,6 +768,8 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
                     return merge_keywords(seed_keywords, parsed)
 
             if v2_expression_enabled:
+                from agent.concern import ConcernStack
+
                 _exploration_read_store = None
 
                 def _v2_exploration_readend() -> list:
@@ -791,8 +849,8 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
                         if v2_self_state_store is not None else None),
                     exploration_readend=(
                         _v2_exploration_readend
-                        if config.exploration_enabled else None),
-                    interests_readend=_v2_interests_readend,
+                        if config.exploration_enabled and not config.persona_v2_enabled else None),
+                    interests_readend=None if config.persona_v2_enabled else _v2_interests_readend,
                     recents_readend=_v2_recents_readend,
                     half_life_hours=config.concern_half_life_hours,
                 )
@@ -842,7 +900,7 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
         # 触碰）；查询历史与 feeds 定时抓取同一账本文件；feeds 服务
         # 复用现有 eventmail 实例进料。静音窗复用 wake_quiet_hours
         # 同值（装配点传递，不加新键）。
-        if config.exploration_enabled:
+        if not config.persona_v2_enabled and config.exploration_enabled:
             from agent.exploration import ExplorationStore
             from agent.plugins.builtin.exploration_plugin import (
                 ExplorationPlugin,
@@ -968,13 +1026,13 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
     if config.plugins_dir:
         loop.load_external_plugins(config.plugins_dir)
 
-    if config.autonomy_lookup_enabled:
+    if not config.persona_v2_enabled and config.autonomy_lookup_enabled:
         from agent.autonomy import AutonomyStore
         for plugin in loop._plugins.plugins:
             if plugin.name == "exploration":
                 plugin.autonomy_store = AutonomyStore(WORKSPACE / "data" / "autonomy.db")
 
-    if config.autonomy_communication_enabled:
+    if not config.persona_v2_enabled and config.autonomy_communication_enabled:
         if not (config.expression_v2_enabled and config.natural_expression_enabled and config.schedule_targets):
             raise ValueError("unified communication requires v2 natural expression, targets and authoritative settlement")
         from agent.autonomy import AutonomyStore
@@ -1029,7 +1087,8 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
         if plugin.name=='exploration':
             plugin.autonomy_persona_managed=config.autonomy_profile_enabled
             plugin.autonomy_lookup_permitted=not config.autonomy_profile_enabled or config.autonomy_lookup_enabled
-        if hasattr(plugin, "_persona_readend") and user_context_runtime_mode != "off":
+        if (config.schedule_targets and hasattr(plugin, "_persona_readend")
+                and user_context_runtime_mode != "off"):
             plugin._recipient_persona_readend = _recipient_persona_readend
             plugin._recipient_persona_async_readend = _recipient_persona_async_readend
 

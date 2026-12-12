@@ -142,6 +142,20 @@ def veda_slot_block(priority: int = 10) -> PromptBlock:
     return PromptBlock("veda", priority, lambda ctx: "")
 
 
+def persona_v2_block(priority: int = 15) -> PromptBlock:
+    return PromptBlock(
+        "persona_v2", priority, lambda ctx: ctx.get("persona_v2") or "",
+        request_local=True,
+    )
+
+
+def user_context_block(priority: int = 25) -> PromptBlock:
+    return PromptBlock(
+        "user_context", priority, lambda ctx: ctx.get("user_context_block") or "",
+        request_local=True,
+    )
+
+
 def memory_block(priority: int = 50) -> PromptBlock:
     """图记忆注入位（priority 介于 veda=10 与 behavior_rules=100 之间）。
 

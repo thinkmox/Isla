@@ -45,14 +45,6 @@ import time
 from datetime import datetime
 from typing import Callable, Optional, Tuple
 
-from agent.affect import (
-    INCREMENT_CONCERN_HIT_URGE,
-    INCREMENT_POOL_ARRIVAL_URGE,
-    INCREMENT_STATE_ADMIT_URGE,
-    REACTION_SYSTEM,
-    build_reaction_prompt,
-    parse_entry_reaction,
-)
 from agent.eventmail import EventMailStore
 from agent.expression_delivery import (
     STATUS_DELIVERED,
@@ -636,6 +628,8 @@ class WakePlugin(Plugin):
             if not allowed:
                 return None, True, "cache_no"  # motive=none → 沉默
             return cached, False, "cache_yes"  # 未过期复用：零 LLM 零重写
+        from agent.affect import REACTION_SYSTEM, build_reaction_prompt, parse_entry_reaction
+
         prompt = build_reaction_prompt(
             title=str(source_item.get("title") or ""),
             summary=str(source_item.get("summary") or ""),
@@ -768,6 +762,8 @@ class WakePlugin(Plugin):
                 related_memory_ids=reaction.get("related_memory_ids")
                 or [], now=now)
             if self._affect_enabled and self._affect_store is not None:
+                from agent.affect import INCREMENT_STATE_ADMIT_URGE
+
                 self._affect_store.record_emotion(
                     "urge", INCREMENT_STATE_ADMIT_URGE, now=now)
             return state["state_id"]
@@ -1337,7 +1333,10 @@ class WakePlugin(Plugin):
                 return 0
             # night29 情绪埋点：池到货 +urge（有新料入池即记；增量常
             # 数=显式假设非真理，affect.py 模块声明+NOTES 登记）
-            self._record_emotion("urge", INCREMENT_POOL_ARRIVAL_URGE, now)
+            if self._affect_enabled and self._affect_store is not None:
+                from agent.affect import INCREMENT_POOL_ARRIVAL_URGE
+
+                self._record_emotion("urge", INCREMENT_POOL_ARRIVAL_URGE, now)
             if self.autonomy_attention_selector is not None:
                 eligible=await self._screen_managed_pool(eligible,now)
                 if not eligible:
@@ -1461,8 +1460,10 @@ class WakePlugin(Plugin):
                 else "candidate_not_selected"
             if concern_hit:
                 # night29 情绪埋点：候选命中 +urge（上下文面，非闸位）
-                self._record_emotion(
-                    "urge", INCREMENT_CONCERN_HIT_URGE, now)
+                if self._affect_enabled and self._affect_store is not None:
+                    from agent.affect import INCREMENT_CONCERN_HIT_URGE
+
+                    self._record_emotion("urge", INCREMENT_CONCERN_HIT_URGE, now)
                 recall = self._safe_recall(concern.get("text") or "")
             else:
                 # P0 要求：旧 no_concern 硬闸日志分型留痕——无候选

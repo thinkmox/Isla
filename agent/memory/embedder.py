@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import math
 import time
@@ -149,6 +150,19 @@ class CachedEmbedder:
 
     def embed(self, text: str) -> tuple[float, ...]:
         return self.embed_batch([text])[0]
+
+    async def embed_async(self, text: str) -> tuple[float, ...]:
+        """Keep SQLite cache access on its owning thread."""
+        key = content_hash(text)
+        cached = self._store.get_cached_embedding(key, self._model)
+        if cached is not None:
+            return cached
+        vectors = await asyncio.to_thread(self._inner.embed_batch, [text])
+        if len(vectors) != 1:
+            raise RuntimeError("embedding 返回数量与输入不一致")
+        vector = vectors[0]
+        self._store.put_cached_embedding(key, self._model, vector)
+        return vector
 
     def embed_batch(self, texts: list[str]) -> list[tuple[float, ...]]:
         results: list[tuple[float, ...] | None] = [None] * len(texts)

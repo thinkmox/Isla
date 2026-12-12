@@ -345,6 +345,14 @@ class Config:
     # [-2,2]（OpenAI 兼容域）
     llm_temperature: float | None = None
     llm_frequency_penalty: float | None = None
+    persona_v2_enabled: bool = False
+    persona_v2_db_path: str = "data/persona.db"
+    persona_v2_exploration_enabled: bool = False
+    persona_v2_exploration_daily_cap: int = 2
+    persona_v2_exploration_share_enabled: bool = False
+    persona_v2_exploration_share_daily_cap: int = 1
+    persona_v2_exploration_share_cooldown_seconds: int = 14400
+    persona_v2_exploration_quiet_hours: str = ""
 
     @classmethod
     def load(cls, path: str | Path = "config.json") -> Config:
@@ -481,6 +489,14 @@ class Config:
             autonomy_review_enabled=data.get("autonomy_review_enabled", False),
             persona_evolution_enabled=data.get("persona_evolution_enabled", False),
             persona_drift_watch_enabled=data.get("persona_drift_watch_enabled", False),
+            persona_v2_enabled=data.get("persona_v2_enabled", False),
+            persona_v2_db_path=data.get("persona_v2_db_path", "data/persona.db"),
+            persona_v2_exploration_enabled=data.get("persona_v2_exploration_enabled", False),
+            persona_v2_exploration_daily_cap=data.get("persona_v2_exploration_daily_cap", 2),
+            persona_v2_exploration_share_enabled=data.get("persona_v2_exploration_share_enabled", False),
+            persona_v2_exploration_share_daily_cap=data.get("persona_v2_exploration_share_daily_cap", 1),
+            persona_v2_exploration_share_cooldown_seconds=data.get("persona_v2_exploration_share_cooldown_seconds", 14400),
+            persona_v2_exploration_quiet_hours=data.get("persona_v2_exploration_quiet_hours", ""),
             exploration_enabled=data.get("exploration_enabled", False),
             exploration_db_path=data.get("exploration_db_path", "data/exploration.db"),
             exploration_daily_cap=data.get("exploration_daily_cap", 2),
@@ -540,6 +556,8 @@ _BOOL_KEYS = (
     "subagent_enabled", "context_pressure_enabled", "meme_enabled",
     "autonomy_communication_enabled", "autonomy_send_enabled", "autonomy_attention_enabled", "autonomy_update_enabled", "autonomy_profile_enabled", "autonomy_lookup_enabled", "autonomy_review_enabled", "persona_evolution_enabled", "persona_drift_watch_enabled",
     "exploration_enabled", "exploration_independent_interest_enabled",
+    "persona_v2_enabled", "persona_v2_exploration_enabled",
+    "persona_v2_exploration_share_enabled",
     "expression_v2_enabled", "affect_enabled", "pace_shadow",
     "self_state_enabled", "natural_expression_enabled",
     "history_time_markers_enabled",
@@ -568,6 +586,8 @@ _INT_KEYS = (
     "reaction_ttl_hours", "push_reply_window_hours",
     "self_state_stale_hours", "self_state_drop_hours",
     "expression_style_sample_count",
+    "persona_v2_exploration_daily_cap", "persona_v2_exploration_share_daily_cap",
+    "persona_v2_exploration_share_cooldown_seconds",
 )
 _LIST_KEYS = (
     "telegram_allow_from", "telegram_allow_groups", "qq_allow_from",
@@ -584,6 +604,7 @@ _STR_KEYS = (
     "wake_quiet_hours", "shell_restore_dir", "memes_dir",
     "exploration_db_path", "exploration_share_mode",
     "expression_style_corpus_path",
+    "persona_v2_db_path", "persona_v2_exploration_quiet_hours",
 )
 _FLOAT_KEYS = ("telegram_send_interval_s", "concern_match_threshold")
 
@@ -595,7 +616,13 @@ def _validate(data: dict) -> None:
     errors: list[str] = []
     if data.get('user_context_mode', 'off') not in ('off','shadow','active'):
         errors.append('user_context_mode must be off, shadow or active')
-    if data.get('user_context_mode', 'off') != 'off' and not data.get('autonomy_profile_enabled'):
+    if data.get("persona_v2_enabled") and data.get("autonomy_profile_enabled"):
+        errors.append("persona_v2_enabled cannot be combined with legacy autonomy_profile_enabled")
+    if data.get("persona_v2_exploration_enabled") and not data.get("persona_v2_enabled"):
+        errors.append("persona_v2_exploration_enabled requires persona_v2_enabled")
+    if data.get('user_context_mode', 'off') != 'off' and not (
+        data.get('autonomy_profile_enabled') or data.get('persona_v2_enabled')
+    ):
         errors.append('user context requires autonomy_profile_enabled')
     if data.get('autonomy_update_enabled') and not (data.get('autonomy_profile_enabled') and data.get('autonomy_review_enabled')):
         errors.append('autonomy_update_enabled requires autonomy_profile_enabled and autonomy_review_enabled')
@@ -620,7 +647,9 @@ def _validate(data: dict) -> None:
             if isinstance(v, bool) or not isinstance(v, int):
                 errors.append(
                     f"config.{key} 期望 int，实际 {type(v).__name__}")
-            elif key == "compaction_min_saving_tokens":
+            elif key in ("compaction_min_saving_tokens", "persona_v2_exploration_daily_cap",
+                         "persona_v2_exploration_share_daily_cap",
+                         "persona_v2_exploration_share_cooldown_seconds"):
                 if v < 0:
                     errors.append(f"config.{key} 期望非负整数，实际 {v!r}")
             elif (key not in ("consolidation_every_turns", "wake_daily_cap",

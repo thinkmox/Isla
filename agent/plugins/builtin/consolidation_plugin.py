@@ -24,7 +24,6 @@ from agent.consolidation import (
     parse_consolidation_draft,
     short_sha256,
 )
-from agent.persona_drift import run_drift_check
 from agent.persona import atomic_write_text
 from agent.plugins.base import Plugin, PluginContext, TurnHandle
 
@@ -66,6 +65,7 @@ class ConsolidationPlugin(Plugin):
         self._every = every_turns
         self._ctx: PluginContext | None = None
         self.consolidation_max_tokens = consolidation_max_tokens
+        self.archive_age_watch_enabled = True
         self._health_path = self._store.self_path.parent / "consolidation-health.json"
         self._health = {"consecutive_failures": 0, "last_success": None}
         try:
@@ -138,7 +138,8 @@ class ConsolidationPlugin(Plugin):
         self._ctx = ctx
 
     async def before_turn(self, turn: TurnHandle) -> None:
-        self._check_archive_age()
+        if self.archive_age_watch_enabled:
+            self._check_archive_age()
         # 长期档案预取（缺文件为空，读取失败本轮不注入）
         try:
             text = long_term_memory_text(self._store)
@@ -279,6 +280,8 @@ class ConsolidationPlugin(Plugin):
         （VEDA 读取/provider/解析/IO）全吞只 warning——观察点不拦截
         回合，不改变整理结果。"""
         try:
+            from agent.persona_drift import run_drift_check
+
             veda_text = ""
             if self._veda_text_provider is not None:
                 try:
