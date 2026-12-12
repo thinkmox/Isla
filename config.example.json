@@ -121,6 +121,8 @@
   "pace_shadow": true,
   "self_state_enabled": false,
   "natural_expression_enabled": false,
+  "expression_style_corpus_path": "data/expression_corpus.json",
+  "expression_style_sample_count": 2,
   "self_state_stale_hours": 72,
   "self_state_drop_hours": 168,
   "history_time_markers_enabled": true,

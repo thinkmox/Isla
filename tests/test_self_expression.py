@@ -117,9 +117,10 @@ class TestPrompt:
 
     def test_casual_chat_style_gives_a_hook_and_avoids_stock_phrasing(self):
         for fragment in ("有话题的随手聊天", "QQ", "60–160 字", "一个具体发现",
-                         "刚看到一条", "挺离谱/挺戳人/挺扎心/挺拧巴",
-                         "我有点好奇", "我挺想看"):
+                         "新闻播报", "自言自语"):
             assert fragment in NATURAL_EXPRESSION_SYSTEM
+        # 长尾显式禁用句式已交由动态风格范本正向引导，不再堆砌黑名单
+        assert "挺离谱/挺戳人/挺扎心/挺拧巴" not in NATURAL_EXPRESSION_SYSTEM
 
     def test_rewrite_prompt_includes_draft_violations_and_source(self):
         prompt = build_rewrite_prompt("那个结论有意思。", ["接收者缺少必要背景"],

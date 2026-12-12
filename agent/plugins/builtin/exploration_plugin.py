@@ -235,6 +235,7 @@ class ExplorationPlugin(Plugin):
                  settlement_coordinator=None,
                  interest_search=None,
                  defer_to_post_turn: bool = False,
+                 style_bank=None,
                  ) -> None:
         if share_mode not in ("active", "passive"):
             raise ValueError(
@@ -253,6 +254,7 @@ class ExplorationPlugin(Plugin):
         self._store_path = "data/exploration.db"  # 惰性缺省路径
         self._service = service
         self._interest_search = interest_search
+        self._style_bank = style_bank
         self.defer_to_post_turn = defer_to_post_turn
         self._clock = clock
         self._loop_interval_s = float(loop_interval_s)
@@ -1312,6 +1314,7 @@ class ExplorationPlugin(Plugin):
             used_ids=[]
             relation='none'
             if decision.get('motivation')=='memory_callback':return None
+        style_bundle = self._style_bank.sample() if self._style_bank is not None else None
         prompt = build_natural_expression_prompt(
             content=content, stance=str(stance or ""),
             unresolved_question=str(unresolved or "") if decision.get('motivation') in {'curiosity','unfinished_thought'} else "",
@@ -1323,7 +1326,8 @@ class ExplorationPlugin(Plugin):
             recall=recall_for_prompt,
             user_context=self._dialogue_context(channel, chat_id),
             recent_shares=self._recent_shares_material(channel, chat_id),
-            current_time=_iso_weekday(float(self._clock())))
+            current_time=_iso_weekday(float(self._clock())),
+            style_examples=(style_bundle.rendered if style_bundle else ""))
         async def generate(message: str) -> str:
             response = await self._ctx.provider.chat(
                 messages=[{"role": "user", "content": message}],
@@ -1354,6 +1358,9 @@ class ExplorationPlugin(Plugin):
             result, ts=_iso(float(self._clock())), source="exploration",
             intent_id=intent.get("intent_id") or "", ok=verdict["ok"],
             violations=verdict["violations"],
+            **({"style_example_ids": style_bundle.example_ids,
+                "style_categories": style_bundle.categories}
+               if (style_bundle and style_bundle.example_ids) else {}),
             # P2 四路径：成功=natural，质量拒绝=quality_rejected（不
             # 发送不回退——拒绝稿零投递零账本）
             expression_path=(PATH_NATURAL if verdict["ok"]

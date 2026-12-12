@@ -48,9 +48,7 @@ def parse_communication_decision(text):
 EXPRESSION_CHAT_STYLE = (
     "写成有话题的随手聊天，像在 QQ 给朋友发一两条消息（60–160 字）。"
     "直接跟朋友聊一个角度，抓住一个具体发现、反差或有意思的细节。"
-    "可以从干货切入、问个具体问题、短吐槽，或顺着近期聊天接下去。"
-    "避免‘刚看到一条……细节挺离谱/挺戳人/挺扎心/挺拧巴’这样的播报开场，"
-    "也别用‘我有点好奇……/我挺想看……’自言自语式收尾。"
+    "自然带出对象和关键背景，让没看过来源的朋友立刻能接上，不要写成新闻播报或自言自语。"
 )
 RECENT_SHARES_GUIDANCE = "避开近期分享的开头结构、转折方式和结尾节奏。"
 
@@ -82,6 +80,7 @@ _EXPRESSION_TEMPLATE = (
     "{recall_line}"
     "{dialogue_line}"
     "{shares_line}"
+    "{style_examples_line}"
     "素材供选用。围绕一个细节，随口带出具体对象和必要背景，让没看过来源的朋友也能接上。"
     "可以直接问‘你觉得呢’或‘你看过没’，问题贴着话题就好。"
     "事实、数字和原因以来源为准，反应和联想保留为个人看法。"
@@ -173,6 +172,7 @@ def build_expression_prompt(*, content: str, stance: str = "",
                             recent_shares: str = "",
                             current_time: str = "",
                             noticed_why: str = "",
+                            style_examples: str = "",
                             ) -> str:
     """自然表达 prompt（纯函数，step4 重构；REVIEW P2 修订）：核心念
     头 + 最少事件背景（标题/摘要——只有标题时如实声明）+ 可选素材（
@@ -216,6 +216,9 @@ def build_expression_prompt(*, content: str, stance: str = "",
         shares_line=(
             _SHARES_LINE.format(shares=str(recent_shares).strip())
             if str(recent_shares or "").strip() else ""),
+        style_examples_line=(
+            str(style_examples).strip() + "\n"
+            if str(style_examples or "").strip() else ""),
         memory_discipline=(
             "若提到过去必须真实且有记忆 ID 支撑；"
             if recall_text else ""))

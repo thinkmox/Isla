@@ -323,6 +323,8 @@ class Config:
     # （拒绝=不发送不重写，生成异常回退旧模板）；默认关=既有模板路
     # 径逐位同旧（SHARE_TEMPLATE 降级为关态路径/开态回退）。
     natural_expression_enabled: bool = False
+    expression_style_corpus_path: str = "data/expression_corpus.json"
+    expression_style_sample_count: int = 2
     # 状态衰减窗口（PLAN-subjectivity-audit-fix P1）：self_state_
     # stale_hours 为 active/simmering 久置转 fading 的窗口（小时）；
     # self_state_drop_hours 为 fading 久置转 dropped 的窗口（小时）。
@@ -499,6 +501,10 @@ class Config:
             self_state_enabled=data.get("self_state_enabled", False),
             natural_expression_enabled=data.get(
                 "natural_expression_enabled", False),
+            expression_style_corpus_path=data.get(
+                "expression_style_corpus_path", "data/expression_corpus.json"),
+            expression_style_sample_count=data.get(
+                "expression_style_sample_count", 2),
             self_state_stale_hours=data.get("self_state_stale_hours", 72),
             self_state_drop_hours=data.get("self_state_drop_hours", 168),
             history_time_markers_enabled=data.get(
@@ -561,6 +567,7 @@ _INT_KEYS = (
     "exploration_search_min_interval_minutes", "concern_half_life_hours",
     "reaction_ttl_hours", "push_reply_window_hours",
     "self_state_stale_hours", "self_state_drop_hours",
+    "expression_style_sample_count",
 )
 _LIST_KEYS = (
     "telegram_allow_from", "telegram_allow_groups", "qq_allow_from",
@@ -576,6 +583,7 @@ _STR_KEYS = (
     "alarm_chat_id", "plugins_dir", "schedule_db_path",
     "wake_quiet_hours", "shell_restore_dir", "memes_dir",
     "exploration_db_path", "exploration_share_mode",
+    "expression_style_corpus_path",
 )
 _FLOAT_KEYS = ("telegram_send_interval_s", "concern_match_threshold")
 
@@ -622,7 +630,8 @@ def _validate(data: dict) -> None:
                               "schedule_daily_cap",
                               "exploration_daily_cap",
                               "wake_residence_hours",
-                              "exploration_search_min_interval_minutes")
+                              "exploration_search_min_interval_minutes",
+                              "expression_style_sample_count")
                   and v <= 0):
                 errors.append(f"config.{key} 期望正整数，实际 {v!r}")
 

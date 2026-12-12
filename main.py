@@ -686,6 +686,18 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
                                  f"你说过：{assistant_text}")
             return "；".join(parts)
 
+        style_bank = None
+        if (natural_on and config.expression_style_corpus_path
+                and config.expression_style_sample_count > 0):
+            from agent.expression_style_bank import ExpressionStyleBank
+            corpus_path = Path(config.expression_style_corpus_path)
+            if not corpus_path.is_absolute():
+                corpus_path = WORKSPACE / corpus_path
+            style_bank = ExpressionStyleBank(
+                corpus_path,
+                sample_count=config.expression_style_sample_count,
+            )
+
         if config.wake_enabled:
             keywords_provider = None
             if config.persona_evolution_enabled:
@@ -819,6 +831,7 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
                 self_state_stale_hours=config.self_state_stale_hours,
                 self_state_drop_hours=config.self_state_drop_hours,
                 settlement_coordinator=settlement_coordinator,
+                style_bank=style_bank,
             ))
 
         # 探索闭环（night28-exploration-plugin）：exploration_enabled
@@ -886,6 +899,7 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
                 dialogue_readend=_dialogue_readend,
                 recall_readend=_exploration_recall_readend,
                 settlement_coordinator=settlement_coordinator,
+                style_bank=style_bank,
             ))
 
     # 技能目录（night23-skills-loader）：skills.enabled 显式开启才装配

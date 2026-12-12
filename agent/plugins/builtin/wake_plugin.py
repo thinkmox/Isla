@@ -295,7 +295,8 @@ class WakePlugin(Plugin):
                  persona_readend: Optional[Callable[[], str]] = None,
                  dialogue_readend: Optional[Callable] = None,
                  settlement_coordinator=None,
-                 wake_min_interval_seconds: int = 0) -> None:
+                 wake_min_interval_seconds: int = 0,
+                 style_bank=None) -> None:
         # 共享治理（night14 wake14-governance）：与 SchedulerPlugin
         # 注入同一实例；未注入时自建（targets 白名单，冷却默认 3600s）
         self._governance = (
@@ -312,6 +313,7 @@ class WakePlugin(Plugin):
         self._daily_cap = max(0, int(daily_cap))  # 0 = 不设上限
         self._min_interval_seconds = max(0, int(wake_min_interval_seconds))
         self._last_share_at: float | None = None
+        self._style_bank = style_bank
         self._quiet = self._parse_quiet_hours(quiet_hours)
         self._keywords = [str(k) for k in (keywords or [])]
         # night26-interest-wake：兴趣画像读端（SELF 兴趣节实时提取）。
@@ -640,6 +642,7 @@ class WakePlugin(Plugin):
             concern=(concern or {}).get("text") or "", recall=recall)
         reaction_system=REACTION_SYSTEM
         trusted_recipient_context=""
+        style_bundle=None
         if self.autonomy_attention_selector is not None:
             from agent.autonomy_attention import bounded_selection_context
             selector=self.autonomy_attention_selector
@@ -657,6 +660,8 @@ class WakePlugin(Plugin):
                 trusted_recipient_context=await self._persona_for_recipient(channel,chat_id,str(source_item.get('summary','')),selected_attention)
                 prompt=''
             prompt+='\nDecide whether there is something to tell the recipient now.\n'+json.dumps(dict(access=dict(modality='text_excerpt',at_source_scene=False,image_attached=False),recipient_context=dict(source_familiarity='not_established',shared_source_reference=None),title=source_item.get('title',''),source_excerpt=source_item.get('summary',''),memory_candidates=recall,dialogue=self._dialogue_context(channel,chat_id),recent_shares=self._recent_shares_material(channel,chat_id),current_time=_iso_weekday(float(self._clock()))),ensure_ascii=False)
+            style_bundle = self._style_bank.sample() if self._style_bank is not None else None
+            style_suffix = ("\n\n" + style_bundle.rendered) if (style_bundle and style_bundle.rendered) else ""
             reaction_system=(
                 '已有关注在输入中。现在只决定有没有一个此刻想告诉对方的点，不再做选材或来源审阅。'
                 '你实际在做的是阅读摘录、理解其中的对象并与对方交流；来源里的现场和生活动作属于别人。'
@@ -681,7 +686,7 @@ class WakePlugin(Plugin):
                 'reason（内部交流来由，不是消息的一部分）、memory_ids（消息确实依赖的真实记忆ID数组，无则空）、'
                 'motivation（self_reaction/curiosity/complaint/discovery/practical_relevance/memory_callback/unfinished_thought）。'
                 'message通过接收者、事实与归属检查后直接使用。'
-                + EXPRESSION_CHAT_STYLE + RECENT_SHARES_GUIDANCE)
+                + EXPRESSION_CHAT_STYLE + RECENT_SHARES_GUIDANCE + style_suffix)
         response = await self._ctx.provider.chat(
             messages=[{"role": "user", "content": prompt}],
             tools=[], model=self._ctx.model,
@@ -710,6 +715,9 @@ class WakePlugin(Plugin):
             now=float(self._clock()))
         if 'draft_message' in parsed:
             reaction['draft_message']=parsed['draft_message']
+            if style_bundle and style_bundle.example_ids:
+                reaction['style_example_ids'] = style_bundle.example_ids
+                reaction['style_categories'] = style_bundle.categories
         if not parsed["noticed"]:
             logger.info(
                 "[wake] reaction_noticed_no 反应判没注意到（沉默，不创建"
@@ -1065,6 +1073,22 @@ class WakePlugin(Plugin):
         # 编造关联——反应选择机械传递到表达面）
         recall_for_prompt = recall if (relation != "none" and used_ids) \
             else ""
+        direct = self.autonomy_attention_selector is not None and "draft_message" in reaction
+        style_bundle = (
+            self._style_bank.sample()
+            if (not direct and self._style_bank is not None)
+            else None
+        )
+        style_example_ids = (
+            list(reaction.get("style_example_ids") or [])
+            if direct
+            else (style_bundle.example_ids if style_bundle else [])
+        )
+        style_categories = (
+            list(reaction.get("style_categories") or [])
+            if direct
+            else (style_bundle.categories if style_bundle else [])
+        )
         prompt = build_natural_expression_prompt(
             content=(reaction.get("stance") or "").strip(),
             stance="",
@@ -1078,6 +1102,7 @@ class WakePlugin(Plugin):
             user_context=self._dialogue_context(channel, chat_id),
             recent_shares=self._recent_shares_material(channel, chat_id),
             current_time=_iso_weekday(float(self._clock())),
+            style_examples=(style_bundle.rendered if style_bundle else ""),
         )
         async def generate(message: str) -> str:
             response = await self._ctx.provider.chat(
@@ -1088,7 +1113,6 @@ class WakePlugin(Plugin):
                     await self._persona_for_recipient(channel, chat_id, prompt)))
             return parse_expression_text(response.content or "")
 
-        direct = self.autonomy_attention_selector is not None and "draft_message" in reaction
         if direct:
             draft = parse_expression_text(reaction["draft_message"])
             review_material = json.dumps(dict(
@@ -1113,6 +1137,9 @@ class WakePlugin(Plugin):
         log_expression(self._expression_log_path, dict(
             result, ts=_iso(float(self._clock())), source="wake",
             ok=verdict["ok"], violations=verdict["violations"],
+            **({"style_example_ids": style_example_ids,
+                "style_categories": style_categories}
+               if style_example_ids else {}),
             # P2 四路径：成功=natural，质量拒绝=quality_rejected（不
             # 发送不回退——拒绝稿零投递零账本）
             expression_path=(PATH_NATURAL if verdict["ok"]
