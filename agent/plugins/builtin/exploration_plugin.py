@@ -1315,6 +1315,7 @@ class ExplorationPlugin(Plugin):
             relation='none'
             if decision.get('motivation')=='memory_callback':return None
         style_bundle = self._style_bank.sample() if self._style_bank is not None else None
+        fewshot_msgs = style_bundle.to_fewshot_messages() if style_bundle else []
         prompt = build_natural_expression_prompt(
             content=content, stance=str(stance or ""),
             unresolved_question=str(unresolved or "") if decision.get('motivation') in {'curiosity','unfinished_thought'} else "",
@@ -1326,11 +1327,11 @@ class ExplorationPlugin(Plugin):
             recall=recall_for_prompt,
             user_context=self._dialogue_context(channel, chat_id),
             recent_shares=self._recent_shares_material(channel, chat_id),
-            current_time=_iso_weekday(float(self._clock())),
-            style_examples=(style_bundle.rendered if style_bundle else ""))
+            current_time=_iso_weekday(float(self._clock())))
         async def generate(message: str) -> str:
+            msgs = [*fewshot_msgs, {"role": "user", "content": message}] if message == prompt else [{"role": "user", "content": message}]
             response = await self._ctx.provider.chat(
-                messages=[{"role": "user", "content": message}],
+                messages=msgs,
                 tools=[], model=self._ctx.model,
                 max_tokens=self._ctx.max_tokens,
                 system=build_expression_system(

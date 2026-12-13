@@ -241,16 +241,16 @@ class PersonaExplorationPlugin(Plugin):
             f"{m.get('title', '')}：{m.get('summary', '')[:160]}".strip("：")
             for m in materials[:2] if m.get("title") or m.get("summary")
         )[:360]
+        fewshot_msgs = bundle.to_fewshot_messages() if bundle else []
         prompt = build_expression_prompt(
             content=note,
             title=topic,
             summary=summary,
             current_time=datetime.fromtimestamp(now).strftime("%Y-%m-%d %H:%M"),
-            style_examples=bundle.rendered,
         )
         try:
             resp = await self._ctx.provider.chat(
-                messages=[{"role": "user", "content": prompt}],
+                messages=[*fewshot_msgs, {"role": "user", "content": prompt}],
                 tools=[], model=self._ctx.model,
                 max_tokens=self._ctx.max_tokens,
                 system=build_expression_system(persona),

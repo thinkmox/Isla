@@ -115,7 +115,7 @@ class TestPrompt:
         assert "一个角度" in system
 
     def test_casual_chat_style_gives_a_hook_and_avoids_stock_phrasing(self):
-        for fragment in ("有话题的随手聊天", "QQ", "60–160 字", "一个具体发现",
+        for fragment in ("有话题的随手聊天", "QQ", "25–80 字", "一个具体发现",
                          "新闻播报", "自言自语"):
             assert fragment in NATURAL_EXPRESSION_SYSTEM
         # 长尾显式禁用句式已交由动态风格范本正向引导，不再堆砌黑名单

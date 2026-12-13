@@ -1086,6 +1086,7 @@ class WakePlugin(Plugin):
             if direct
             else (style_bundle.categories if style_bundle else [])
         )
+        fewshot_msgs = style_bundle.to_fewshot_messages() if style_bundle else []
         prompt = build_natural_expression_prompt(
             content=(reaction.get("stance") or "").strip(),
             stance="",
@@ -1099,11 +1100,11 @@ class WakePlugin(Plugin):
             user_context=self._dialogue_context(channel, chat_id),
             recent_shares=self._recent_shares_material(channel, chat_id),
             current_time=_iso_weekday(float(self._clock())),
-            style_examples=(style_bundle.rendered if style_bundle else ""),
         )
         async def generate(message: str) -> str:
+            msgs = [*fewshot_msgs, {"role": "user", "content": message}] if message == prompt else [{"role": "user", "content": message}]
             response = await self._ctx.provider.chat(
-                messages=[{"role": "user", "content": message}],
+                messages=msgs,
                 tools=[], model=self._ctx.model,
                 max_tokens=self._ctx.max_tokens,
                 system=build_expression_system(

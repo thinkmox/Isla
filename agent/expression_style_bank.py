@@ -51,7 +51,7 @@ class StyleExample:
 
 @dataclass(frozen=True)
 class StyleSampleBundle:
-    """一次抽样结果：已渲染的 prompt 范本块 + 观测留痕元数据。"""
+    """一次抽样结果：多轮对话 few-shot 消息 + 文本回退块 + 观测留痕元数据。"""
 
     examples: tuple[StyleExample, ...]
     rendered: str
@@ -63,6 +63,20 @@ class StyleSampleBundle:
     @property
     def categories(self) -> list[str]:
         return [ex.category for ex in self.examples]
+
+    def to_fewshot_messages(self) -> list[dict[str, str]]:
+        """构造真正的 user/assistant 多轮语调示范消息（零原帖话题注入，纯锚定声线与短句节奏）。"""
+        msgs: list[dict[str, str]] = []
+        for idx, ex in enumerate(self.examples, 1):
+            msgs.append({
+                "role": "user",
+                "content": f"（语调示例 {idx} · {ex.category_label}，仅参考口吻与短句节奏，与当前话题无关）随口说一句。",
+            })
+            msgs.append({
+                "role": "assistant",
+                "content": ex.text,
+            })
+        return msgs
 
 
 def parse_corpus_examples(data: dict) -> dict[str, list[StyleExample]]:
@@ -103,21 +117,14 @@ def parse_corpus_examples(data: dict) -> dict[str, list[StyleExample]]:
 
 
 def format_style_examples_block(examples: Sequence[StyleExample]) -> str:
-    """将抽样出的 Isla 语调范本渲染为「语境桥接 + 长度锚定 + 防串味」的参考块。"""
+    """将抽样出的 Isla 语调范本渲染为极简文本参考块（用于单轮回退或预览）。"""
     if not examples:
         return ""
     lines = [
-        "以下是你平时跟熟人随口聊天时的自然语调参考（部分偏短且省去了前情背景）。",
-        "只借鉴这种口吻、断句节奏和切入/反应方式，绝不要借用里面的具体话题、事实、人名或用词梗。",
-        "面对没看过来源的朋友，先用半句到一句自然口语带出具体对象和关键背景（不写成新闻播报），"
-        "再顺着你自己的这种口吻，把想说的发现、吐槽或问题展开成 60–160 字的随手聊天：",
+        "以下是你平时跟熟人随口聊天的语调参考（只借口吻、断句和切入方式，绝不借里面的话题）："
     ]
     for idx, ex in enumerate(examples, 1):
-        if ex.is_expanded:
-            role = f"展开节奏参考 · {ex.category_label}"
-        else:
-            role = f"短反应/切口参考 · {ex.category_label}，省去了前情"
-        lines.append(f"{idx}. [{role}] {ex.text}")
+        lines.append(f"{idx}. [{ex.category_label}] {ex.text}")
     return "\n".join(lines)
 
 

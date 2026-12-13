@@ -123,13 +123,13 @@ def test_length_stratified_pairing_and_anti_repetition(tmp_path: Path):
     assert len(first.examples[0].text) >= EXPANDED_MIN_CHARS
     assert len(first.examples[1].text) < EXPANDED_MIN_CHARS
 
-    # 验证渲染文本显式解决「省去前情」「偏短」和「防串味」
-    assert "省去了前情" in first.rendered
-    assert "带出具体对象和关键背景" in first.rendered
-    assert "60–160 字" in first.rendered
-    assert "绝不要借用里面的具体话题" in first.rendered
-    assert "展开节奏参考" in first.rendered
-    assert "短反应/切口参考" in first.rendered
+    # 验证渲染文本防串味与多轮 few-shot 消息构造
+    assert "只借口吻、断句和切入方式，绝不借里面的话题" in first.rendered
+    fewshot = first.to_fewshot_messages()
+    assert len(fewshot) == 4
+    assert [m["role"] for m in fewshot] == ["user", "assistant", "user", "assistant"]
+    assert fewshot[1]["content"] == first.examples[0].text
+    assert fewshot[3]["content"] == first.examples[1].text
 
     # 第二次抽样应避开第一次刚用过的两个分类
     second = bank.sample()
@@ -162,7 +162,7 @@ def test_build_expression_prompt_includes_style_examples_when_provided():
         summary="要求年底前全量切换",
         style_examples=block,
     )
-    assert "以下是你平时跟熟人随口聊天时的自然语调参考" in prompt
+    assert "以下是你平时跟熟人随口聊天的语调参考" in prompt
     assert "智能水杯" in prompt
 
 
@@ -244,7 +244,7 @@ def test_wake_plugin_injects_style_examples_and_logs_metadata(tmp_path: Path):
 
         async def chat(self, *, messages, tools, model, max_tokens, system, **kwargs):
             prompt = messages[-1]["content"]
-            self.calls.append({"prompt": prompt, "system": system})
+            self.calls.append({"prompt": prompt, "messages": list(messages), "system": system})
             if system == NATURAL_EXPRESSION_SYSTEM:
                 return SimpleNamespace(
                     tool_calls=None,
@@ -277,7 +277,11 @@ def test_wake_plugin_injects_style_examples_and_logs_metadata(tmp_path: Path):
     assert asyncio.run(plugin.tick(base_ts)) == 1
     natural_calls = [c for c in provider.calls if c["system"] == NATURAL_EXPRESSION_SYSTEM]
     assert len(natural_calls) == 1
-    assert "以下是你平时跟熟人随口聊天时的自然语调参考" in natural_calls[0]["prompt"]
+    # 风格范本以真实 user/assistant 多轮 few-shot 注入，不再拼在 user prompt 里
+    msgs = natural_calls[0]["messages"]
+    assert len(msgs) == 5
+    assert [m["role"] for m in msgs] == ["user", "assistant", "user", "assistant", "user"]
+    assert "语调示例" in msgs[0]["content"] and msgs[1]["content"].strip()
 
     logged = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     assert len(logged) == 1
@@ -335,7 +339,7 @@ def test_persona_exploration_plugin_uses_style_bank_and_logs(tmp_path: Path):
         streams_deltas = False
 
         async def chat(self, *, messages, tools, model, max_tokens, system, **kwargs):
-            calls.append({"system": system, "prompt": messages[-1]["content"]})
+            calls.append({"system": system, "prompt": messages[-1]["content"], "messages": list(messages)})
             if "SETTLE" in system or '"want_to_share"' in system:
                 return SimpleNamespace(
                     tool_calls=None,
@@ -383,10 +387,11 @@ def test_persona_exploration_plugin_uses_style_bank_and_logs(tmp_path: Path):
     assert res["status"] == "done" and res["shared"] is True
     assert len(sent) == 1
     assert "实体按键" in sent[0].text
-    # 第二次 LLM 调用应注入了 Persona V2 热层 + 风格范本
+    # 第二次 LLM 调用应注入了 Persona V2 热层 + 多轮 few-shot 风格范本
     assert len(calls) == 2
     assert "老设计偏好" in calls[1]["system"]
-    assert "以下是你平时跟熟人随口聊天时的自然语调参考" in calls[1]["prompt"]
+    assert len(calls[1]["messages"]) == 5
+    assert [m["role"] for m in calls[1]["messages"]] == ["user", "assistant", "user", "assistant", "user"]
     logged = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     assert len(logged) == 1 and logged[0]["source"] == "persona_exploration"
     assert len(logged[0]["style_example_ids"]) == 2

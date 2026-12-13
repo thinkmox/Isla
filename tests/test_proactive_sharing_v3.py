@@ -235,5 +235,5 @@ def test_m4_prompt_includes_casual_topic_and_anti_repetition_guidance():
         recent_shares="「旧话题」你说过：「刚看到一条离职纠纷，细节挺离谱的」",
         current_time="2026-12-12 16:00 周六",
     )
-    assert "60–160" in NATURAL_EXPRESSION_SYSTEM and "QQ" in NATURAL_EXPRESSION_SYSTEM
+    assert "25–80" in NATURAL_EXPRESSION_SYSTEM and "QQ" in NATURAL_EXPRESSION_SYSTEM
     assert "避开" in prompt or "重复" in prompt
