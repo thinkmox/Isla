@@ -65,12 +65,12 @@ class StyleSampleBundle:
         return [ex.category for ex in self.examples]
 
     def to_fewshot_messages(self) -> list[dict[str, str]]:
-        """构造真正的 user/assistant 多轮语调示范消息（零原帖话题注入，纯锚定声线与短句节奏）。"""
+        """构造真正的 user/assistant 多轮起话题示范消息（零原帖话题注入，纯锚定熟人搭话与抛球节奏）。"""
         msgs: list[dict[str, str]] = []
         for idx, ex in enumerate(self.examples, 1):
             msgs.append({
                 "role": "user",
-                "content": f"（语调示例 {idx} · {ex.category_label}，仅参考口吻与短句节奏，与当前话题无关）随口说一句。",
+                "content": f"（起话题示例 {idx} · {ex.category_label}，仅参考跟熟人搭话、留口子抛球的语感，与当前话题无关）刚刷到个事，随口给熟人发一条开场。",
             })
             msgs.append({
                 "role": "assistant",
@@ -205,10 +205,10 @@ class ExpressionStyleBank:
             chosen: list[StyleExample] = []
             used_cats: set[str] = set()
 
-            # 第 1 条：优先选有展开档（≥55 字）的分类，锚定 60–160 字聊天气场
+            # 第 1 条：优先在未近期使用的分类里抽样；若其中存在展开档（≥55 字）则优先配对，
+            # 绝不为了凑展开档而绕过 fresh_cats 滑窗导致单一分类反复霸屏
             expanded_fresh = [c for c in fresh_cats if any(ex.is_expanded for ex in by_cat[c])]
-            expanded_any = [c for c in all_cats if any(ex.is_expanded for ex in by_cat[c])]
-            first_cat_pool = expanded_fresh or expanded_any or fresh_cats or all_cats
+            first_cat_pool = expanded_fresh or fresh_cats or all_cats
             first_cat = self._rng.choice(first_cat_pool)
             chosen.append(self._pick_from_pool(by_cat[first_cat], prefer_expanded=True))
             used_cats.add(first_cat)

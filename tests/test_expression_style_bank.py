@@ -281,7 +281,7 @@ def test_wake_plugin_injects_style_examples_and_logs_metadata(tmp_path: Path):
     msgs = natural_calls[0]["messages"]
     assert len(msgs) == 5
     assert [m["role"] for m in msgs] == ["user", "assistant", "user", "assistant", "user"]
-    assert "语调示例" in msgs[0]["content"] and msgs[1]["content"].strip()
+    assert "起话题示例" in msgs[0]["content"] and msgs[1]["content"].strip()
 
     logged = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     assert len(logged) == 1
