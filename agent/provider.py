@@ -9,12 +9,26 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 
 import openai
 from openai import AsyncOpenAI
 
 logger = logging.getLogger(__name__)
+
+# DeepSeek 等模型在工具 schema 缺失/协议错配时可能将内部工具调用标记作为纯文本吐出
+_DSML_LEAK_RE = re.compile(
+    r"</?(?:[｜|]{1,2})\s*DSML\s*(?:[｜|]{1,2})\s*(?:function_calls|calls|invoke|parameter)\b",
+    re.IGNORECASE,
+)
+
+
+def has_protocol_tool_leak(text: str | None) -> bool:
+    """检测回复文本中是否泄漏了原始工具调用协议标记（如 DeepSeek DSML）。"""
+    if not isinstance(text, str) or "DSML" not in text.upper():
+        return False
+    return bool(_DSML_LEAK_RE.search(text))
 
 # night11 r11-provider-retry：请求建立阶段瞬态错误重试（无开关内建韧性，
 # 修复性质——429/5xx/网络抖动此前一律整轮报错）。退避为指数：第 n 次
@@ -59,6 +73,9 @@ class LLMProvider:
     #: 能力开关：chat 支持 keyword-only on_delta 流式回调（loop 以
     #: getattr(provider, "streams_deltas", False) 判定后传参）
     streams_deltas = True
+    #: 能力开关：chat 支持 keyword-only tool_choice 参数（用于压力收尾轮
+    #: 保留 tools schema 同时传 tool_choice="none"，避免协议退化吐 DSML）
+    supports_tool_choice = True
 
     def __init__(
         self,
@@ -111,6 +128,7 @@ class LLMProvider:
         on_delta=None,
         on_thinking=None,
         thinking_enabled: bool | None = None,
+        tool_choice: str | dict | None = None,
         sleep=asyncio.sleep,
         max_attempts=_RETRY_MAX_ATTEMPTS,
     ) -> LLMResponse:
@@ -127,6 +145,8 @@ class LLMProvider:
             kwargs["frequency_penalty"] = self._frequency_penalty
         if tools:
             kwargs["tools"] = tools  # 已是 OpenAI function calling 格式，直接传
+            if tool_choice is not None:
+                kwargs["tool_choice"] = tool_choice
         # night16-usage：usage 恒请求（标准 OpenAI stream_options 参数，
         # 流末回一个 choices 为空的 usage 分片）。恒附加而非可选项：
         # 成本与异常可见属常驻可观测面，不留 config 开关。
@@ -200,8 +220,8 @@ class LLMProvider:
                 continue
             if delta.content:
                 content_parts.append(delta.content)
-                # 仅正文分片走 on_delta（tool_calls 增量不发）
-                if on_delta is not None:
+                # 仅正文分片走 on_delta（tool_calls 增量与协议泄漏标记不发）
+                if on_delta is not None and not has_protocol_tool_leak("".join(content_parts)):
                     await on_delta(delta.content)
             # 思考分片（night15-cot，语义锚点=常规设计 driver 的
             # reasoning_content/reasoning 双字段回退）：逐片回调 + 累积，

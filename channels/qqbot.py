@@ -60,6 +60,9 @@ class _LiveStreamState:
     next_at: float = 0.0
     failures: int = 0
     disabled: bool = False
+    # 已成功下发给 QQ 的最近一帧正文：用于本地校验 QQ 流式只追加前缀契约
+    # （40111001），避免跨工具轮次或 Markdown 闭合改写已发前缀时触发 400
+    last_sent_text: str = ""
     # night35-stream-final-race：帧级互斥——官方 index 需严格递增，在途
     # 帧 POST（真机 RTT 2-3s）返回前 state.index 未推进，此时终帧/下一
     # 帧并发取同一 index → 404「请求参数index需要递增」→ 回退普通发送
@@ -306,6 +309,15 @@ class QQBotChannel:
         帧（含终帧）阻塞等待，index 严格递增不并发；锁内推进 index。"""
         msg_seq = self._next_msg_seq()
         async with state.lock:
+            if state.last_sent_text and not text.startswith(state.last_sent_text):
+                if is_final:
+                    state.disabled = True
+                    logger.warning(
+                        "[qqbot] stream preview 终帧前缀与已下发预览不一致，跳过 40111001 直接回退普通发送",
+                    )
+                else:
+                    logger.debug("[qqbot] stream preview 中间帧前缀变化，跳过本帧以保只追加契约")
+                return False
             try:
                 result = await self.api.send_stream_message(
                     state.openid, text, msg_seq, state.msg_id,
@@ -325,6 +337,7 @@ class QQBotChannel:
             new_id = str(result.get("id") or "")
             if new_id:
                 state.stream_msg_id = new_id
+            state.last_sent_text = text
             state.index += 1
             return True
 
@@ -338,7 +351,18 @@ class QQBotChannel:
         """
         if getattr(delta, "channel", None) != CHANNEL:
             return
-        if getattr(delta, "kind", "content") == "thinking":
+        kind = getattr(delta, "kind", "content")
+        if kind == "thinking":
+            return
+        if kind == "reset":
+            state = self._live
+            if state is not None and not state.completed:
+                if state.stream_msg_id:
+                    # 已有预览帧落到 QQ，无法重置前缀，禁用后续预览避免 40111001
+                    state.disabled = True
+                else:
+                    state.buffer = ""
+                    state.last_len = 0
             return
         if not self._stream_preview or self._response_ready.is_set():
             return  # 回合外的迟到 delta 忽略
@@ -439,16 +463,23 @@ class QQBotChannel:
             state.completed = True
             if not state.disabled:
                 text = self._out_text(msg.text)
-                if await self._send_live_frame(state, text, is_final=True):
-                    await self._send_media(msg, target=state.openid)
-                    return
-                # 终帧失败重试一次：index 竞态已由帧级互斥消除，重试兜
-                # 残余瞬态——成功则同一条流式消息原位收尾，不产生第二条
-                # 完整消息；首次失败未推进 index，重试同 index 合法
-                await asyncio.sleep(_FINAL_RETRY_BACKOFF_S)
-                if await self._send_live_frame(state, text, is_final=True):
-                    await self._send_media(msg, target=state.openid)
-                    return
+                prefix_ok = (not state.last_sent_text) or text.startswith(state.last_sent_text)
+                if prefix_ok:
+                    if await self._send_live_frame(state, text, is_final=True):
+                        await self._send_media(msg, target=state.openid)
+                        return
+                    # 终帧失败重试一次：index 竞态已由帧级互斥消除，重试兜
+                    # 残余瞬态——成功则同一条流式消息原位收尾，不产生第二条
+                    # 完整消息；首次失败未推进 index，重试同值合法
+                    await asyncio.sleep(_FINAL_RETRY_BACKOFF_S)
+                    if await self._send_live_frame(state, text, is_final=True):
+                        await self._send_media(msg, target=state.openid)
+                        return
+                else:
+                    state.disabled = True
+                    logger.warning(
+                        "[qqbot] stream preview 终帧前缀与已下发预览不一致，跳过 40111001 直接回退普通发送",
+                    )
             # 走不到终帧（重试仍失败，或预览中途已熔断）：撤回已发的半
             # 截预览（尽力而为）再普通发送。撤回可能被平台拒绝——未终
             # 帧的流式消息实测 400——失败仅告警不阻塞回退，完整消息必须

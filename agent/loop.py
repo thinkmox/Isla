@@ -45,10 +45,11 @@ from agent.context_dehydration import (
     ReadToolArtifactTool,
     ToolArtifactStore,
     estimate_wire_tokens,
+    fold_consumed_tool_output,
 )
 from agent.multimodal import build_user_content
 from agent.prompting import PromptAssembler
-from agent.provider import LLMProvider
+from agent.provider import LLMProvider, has_protocol_tool_leak
 from agent.session_store import SessionStore
 from agent.tools.registry import ToolRegistry
 from agent.tools.share_recall import ShareRecallTool
@@ -77,6 +78,7 @@ _EMPTY_REPLY_PLACEHOLDER = "（无响应）"
 # plugins/context_pressure：步循环内压力超阈值即请求阶段性收尾）。
 # 以 system 侧追加实现（不伪造 user 消息，不污染记忆/历史语义）。
 _PRESSURE_WRAPUP_PROMPT = "上下文压力较高，请立即停止调用工具并给出最终答复"
+_DSML_REPAIR_PROMPT = "你刚才输出了原始工具调用标记，请不要调用任何工具，直接用自然语言回复用户。"
 
 # 会话 LRU 上限（night11 r11-history-hygiene）：_history/_seqs/
 # _turn_counts 三平行字典统一上限，访问移末尾、插入超限淘汰最旧。
@@ -152,9 +154,11 @@ def _iso_now() -> str:
 
 def _is_failed_generation(reply: str) -> bool:
     """表达生成失败判定（P1：provider 异常、空回复、中断截断、迭代
-    耗尽——这些正文不是真实表达，不得进入投递结算）。"""
+    耗尽、原始工具调用协议标记泄漏——这些正文不是真实表达，不得进入投递结算）。"""
     text = str(reply or "").strip()
     if text in _FAILED_GENERATION_TEXTS:
+        return True
+    if has_protocol_tool_leak(text):
         return True
     return text.endswith(INTERRUPT_MARK)
 
@@ -1599,19 +1603,38 @@ class AgentLoop:
                 window = (self.compaction.config.context_window_tokens if self.compaction is not None
                           else self._pressure_window_tokens)
                 input_limit = window - self.max_tokens
+                # 第一层防线：回合前为本轮多步工具循环预留跑道，避免起手贴顶
+                turn_tool_reserve = (
+                    min(6000, max(0, input_limit // 4))
+                    if (self._pressure_enabled and tool_schemas and input_limit >= 12000)
+                    else 0
+                )
                 projected = self._project_history(
                     turn, active_start, request_overhead=estimate_wire_tokens(
-                        local, system=system, tools=tool_schemas),
+                        local, system=system, tools=tool_schemas) + turn_tool_reserve,
                     input_limit=input_limit,
                 )
             prefix = projected[:active_start] + local
 
+        folded_turn_tools: dict[int, str] = {}
+
+        def _apply_turn_folds(msgs: list[dict]) -> list[dict]:
+            if not folded_turn_tools:
+                return [dict(m) for m in msgs]
+            out: list[dict] = []
+            for m in msgs:
+                folded = folded_turn_tools.get(id(m))
+                out.append(dict(m, content=folded) if folded is not None else dict(m))
+            return out
+
         def request_messages() -> list[dict]:
             if prefix is None:
                 # Isolated history shares message dictionaries with the source.
+                if folded_turn_tools:
+                    return _apply_turn_folds(history)
                 return [dict(m) for m in history] if turn is not None and turn.isolated else history
             start = next((i for i, m in enumerate(history) if m is active_message), len(history))
-            return [dict(m) for m in (*prefix, *history[start:])]
+            return [dict(m) for m in prefix] + _apply_turn_folds(history[start:])
         # 关键约束：仅当 provider 声明流式能力时才传 on_delta kwarg——
         # 非流式 provider（含既有全部 FakeProvider）不收到新参数，零改动
         chat_kwargs: dict = {}
@@ -1642,20 +1665,114 @@ class AgentLoop:
         # 以 role=tool 错误串返回。跨回合不累计（局部变量，回合结束即
         # 弃），programmatic 回合同样生效；不改变 max_iterations 语义。
         tool_call_counts: dict = {}
+        def _decompress_midturn(
+            eff_sys: str | None, eff_t: list[dict], latest_exchange_len: int,
+        ) -> int:
+            """第二层防线：回合中撞门槛时先回收可释放空间，再决定是否强制收尾。
+            2a. 折叠本轮更早迭代已消费的 role=tool 大输出（保留刚执行完的最新一轮）；
+            2b. 二次收缩并按旧回合裁剪 prefix（仅作用于本轮请求视图，不改持久历史）。
+            """
+            nonlocal prefix
+            tokens = estimate_wire_tokens(request_messages(), system=eff_sys, tools=eff_t)
+            if tokens <= pressure_threshold:
+                return tokens
+
+            # 2a. 折叠本轮更早轮次已消费的工具输出
+            start = (
+                next((i for i, m in enumerate(history) if m is active_message), len(history))
+                if active_message is not None else 0
+            )
+            consumed_end = max(start, len(history) - latest_exchange_len)
+            folded_any = False
+            for m in history[start:consumed_end]:
+                if m.get("role") != "tool" or id(m) in folded_turn_tools:
+                    continue
+                body = m.get("content")
+                if not isinstance(body, str) or len(body) <= 200:
+                    continue
+                folded = fold_consumed_tool_output(body)
+                if len(folded) < len(body):
+                    folded_turn_tools[id(m)] = folded
+                    folded_any = True
+            if folded_any:
+                tokens = estimate_wire_tokens(request_messages(), system=eff_sys, tools=eff_t)
+                if tokens <= pressure_threshold:
+                    logger.info(
+                        "context_pressure: 回合内折叠已消费工具输出后恢复 tokens=%s <= threshold=%s",
+                        tokens, pressure_threshold,
+                    )
+                    return tokens
+
+            # 2b. 二次紧缩 prefix（先非持久重投影，再按旧回合逐轮裁剪非摘要前缀）
+            if prefix is not None:
+                local_count = 1 if local_text else 0
+                hist_prefix = prefix[:-local_count] if local_count else list(prefix)
+                local_tail = prefix[-local_count:] if local_count else []
+                if self._dehydrator is not None and turn is not None:
+                    active_now = _apply_turn_folds(history[start:])
+                    tight_overhead = estimate_wire_tokens(
+                        [*local_tail, *active_now], system=eff_sys, tools=eff_t,
+                    )
+                    reprojected = self._project_history(
+                        turn, active_start, request_overhead=tight_overhead,
+                        input_limit=pressure_threshold, persist=False,
+                    )
+                    hist_prefix = reprojected[:active_start]
+                    prefix = hist_prefix + local_tail
+                    tokens = estimate_wire_tokens(request_messages(), system=eff_sys, tools=eff_t)
+                    if tokens <= pressure_threshold:
+                        logger.info(
+                            "context_pressure: 回合内二次脱水前缀后恢复 tokens=%s <= threshold=%s",
+                            tokens, pressure_threshold,
+                        )
+                        return tokens
+                # 保留首条摘要（若有），从最旧的非摘要前缀开始逐条/逐轮裁剪
+                keep_head = (
+                    1 if hist_prefix and hist_prefix[0].get("role") == "user"
+                    and isinstance(hist_prefix[0].get("content"), str)
+                    and hist_prefix[0]["content"].startswith("[对话摘要]\n")
+                    else 0
+                )
+                head = hist_prefix[:keep_head]
+                body_prefix = hist_prefix[keep_head:]
+                while body_prefix and tokens > pressure_threshold:
+                    # 找下一条 user 消息作为下一回合起点，整回合丢弃以保持配对完整
+                    next_user = next(
+                        (idx for idx in range(1, len(body_prefix))
+                         if body_prefix[idx].get("role") == "user"),
+                        len(body_prefix),
+                    )
+                    body_prefix = body_prefix[next_user:]
+                    prefix = head + body_prefix + local_tail
+                    tokens = estimate_wire_tokens(request_messages(), system=eff_sys, tools=eff_t)
+                if tokens <= pressure_threshold:
+                    logger.info(
+                        "context_pressure: 回合内裁剪旧历史前缀后恢复 tokens=%s <= threshold=%s",
+                        tokens, pressure_threshold,
+                    )
+            return tokens
+
         for _ in range(self.max_iterations):
             if self._interrupt_hit(session_key):
                 broke = True
                 break
             eff_system = system
             eff_tools = tool_schemas
+            iter_chat_kwargs = dict(chat_kwargs)
             if under_pressure:
                 eff_system = (
                     f"{system}\n\n{_PRESSURE_WRAPUP_PROMPT}"
                     if system else _PRESSURE_WRAPUP_PROMPT
                 )
-                eff_tools = []  # 收尾轮不再提供工具
+                # 第三层防线：支持 tool_choice 时保留 tools schema 并传 tool_choice="none"，
+                # 避免历史含 tool_calls 但 schema 消失导致 DeepSeek 吐 DSML 乱码
+                if getattr(self.provider, "supports_tool_choice", False) and tool_schemas:
+                    eff_tools = tool_schemas
+                    iter_chat_kwargs["tool_choice"] = "none"
+                else:
+                    eff_tools = []  # 兼容不支持 tool_choice 的离线假 provider
             response = await self._chat_with_fallback(
-                request_messages(), eff_system, chat_kwargs, tools=eff_tools)
+                request_messages(), eff_system, iter_chat_kwargs, tools=eff_tools)
             if (
                 not response.tool_calls
                 and not _nonempty_content(response.content)
@@ -1669,11 +1786,37 @@ class AgentLoop:
                     "role": "user", "content": _EMPTY_REPLY_REPAIR_PROMPT,
                 })
                 response = await self._chat_with_fallback(
-                    request_messages(), eff_system, chat_kwargs, tools=eff_tools)
+                    request_messages(), eff_system, iter_chat_kwargs, tools=eff_tools)
+            elif not response.tool_calls and has_protocol_tool_leak(response.content):
+                # 协议泄漏闸门：拦截原始 DSML 工具调用文本，不入历史、不流式推渠道，
+                # 显式禁工具重试纯文本收尾一次
+                logger.warning("检测到原始工具调用协议标记泄漏（DSML），拦截并重试纯文本收尾")
+                repair_kwargs = {
+                    k: v for k, v in iter_chat_kwargs.items() if k != "on_delta"
+                }
+                if getattr(self.provider, "supports_tool_choice", False) and tool_schemas:
+                    repair_tools = tool_schemas
+                    repair_kwargs["tool_choice"] = "none"
+                else:
+                    repair_tools = []
+                repair_messages = [
+                    *request_messages(),
+                    {"role": "user", "content": _DSML_REPAIR_PROMPT},
+                ]
+                response = await self._chat_with_fallback(
+                    repair_messages, eff_system, repair_kwargs, tools=repair_tools)
 
             if response.tool_calls and not under_pressure:
                 # assistant 消息（含 tool_calls 字段）
                 accumulated += response.content or ""
+                if (
+                    response.content
+                    and on_delta is not None
+                    and turn is not None
+                    and getattr(self.provider, "streams_deltas", False)
+                ):
+                    # 本轮最终走工具分支而非终局正文，通知流式渠道清空未刷出的中间文本缓冲
+                    await self.bus.publish_delta(turn.channel, "", kind="reset")
                 tool_exchange = [{
                     "role": "assistant",
                     "content": response.content,
@@ -1728,10 +1871,12 @@ class AgentLoop:
                 # 每步后压力估算（night25-context-pressure）：仅在本步
                 # 工具执行完毕后判定；开态才估算（关态路径零新增调用）
                 if self._pressure_enabled:
-                    pressure_tokens = (
-                        estimate_wire_tokens(request_messages(), system=eff_system, tools=eff_tools)
-                        if self._dehydrator is not None else estimate_messages_tokens(history)
-                    )
+                    if self._dehydrator is not None:
+                        pressure_tokens = _decompress_midturn(
+                            eff_system, eff_tools, len(tool_exchange),
+                        )
+                    else:
+                        pressure_tokens = estimate_messages_tokens(history)
                     if pressure_tokens > pressure_threshold:
                         under_pressure = True
                         logger.info(
@@ -1742,12 +1887,13 @@ class AgentLoop:
             else:
                 # 压力收尾轮（或正常无工具轮）：压力模式下 provider 仍
                 # 返回 tool_calls 也一律不再执行（确定性围栏），取其文
-                # 本（空则占位）收尾
+                # 本（空或协议泄漏则占位）收尾
                 # 空回复归一化：与发送前终闸互为冗余（追加点单点清洗 +
                 # 出口终闸，冗余是确定性防线的一部分）
                 content = (
                     response.content
-                    if _nonempty_content(response.content)
+                    if (_nonempty_content(response.content)
+                        and not has_protocol_tool_leak(response.content))
                     else _EMPTY_REPLY_PLACEHOLDER
                 )
                 is_digest = (

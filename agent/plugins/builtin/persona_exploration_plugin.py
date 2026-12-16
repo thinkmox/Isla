@@ -9,9 +9,11 @@ import random
 import time
 from collections.abc import Callable
 from datetime import datetime
+from uuid import uuid4
 
 from agent.interest_search import tool_data
 from agent.outbound import OutboundMessage
+from bus.events import InboundMessage
 from agent.persona_store import NOTE_MAX_CHARS, PersonaStore, cosine_similarity
 from agent.plugins.base import Plugin, PluginContext
 from agent.plugins.builtin.persona_v2_plugin import (
@@ -121,6 +123,7 @@ class PersonaExplorationPlugin(Plugin):
         quiet_hours: str = "", loop_interval_s: float = 3600, max_steps: int = 3,
         clock: Callable[[], float] = time.time, rng=None,
         style_bank=None, expression_log_path=None,
+        expression_ledger=None, use_final_expression: bool | None = None,
     ) -> None:
         self.store = store
         self.embedder = embedder
@@ -141,6 +144,8 @@ class PersonaExplorationPlugin(Plugin):
         self._rng = random.Random() if rng is None else rng
         self.style_bank = style_bank
         self._expression_log_path = expression_log_path
+        self.expression_ledger = expression_ledger
+        self.use_final_expression = use_final_expression
         self._cycle_lock = asyncio.Lock()
         self._task: asyncio.Task | None = None
 
@@ -227,7 +232,10 @@ class PersonaExplorationPlugin(Plugin):
                     materials=materials,
                     now=now,
                 )
-            shared = await self._share(share_text, day, now)
+            shared = await self._share(
+                share_text, day, now,
+                topic=topic or question, note=note, materials=materials,
+            )
         return {"status": "done", "shared": shared}
 
     async def _compose_styled_share(
@@ -342,7 +350,10 @@ class PersonaExplorationPlugin(Plugin):
                 self.store.record_exploration_log(day, "read", url=url, outcome=outcome, now=now)
         return list(unique.values())
 
-    async def _share(self, text: str, day: str, now: float) -> bool:
+    async def _share(
+        self, text: str, day: str, now: float, *,
+        topic: str = "", note: str = "", materials: list[dict] | None = None,
+    ) -> bool:
         if not (self.share_enabled and text and self.share_targets):
             return False
         target = self.share_targets[0]
@@ -355,11 +366,76 @@ class PersonaExplorationPlugin(Plugin):
         ):
             return False
 
-        sender = self.share_sender if self.share_sender is not None else self._ctx.bus.publish_outbound
+        route_final = (
+            self.share_sender is None
+            and (
+                self.use_final_expression is True
+                or (self.use_final_expression is None and self.expression_ledger is not None)
+            )
+        )
         try:
-            sent = sender(OutboundMessage(channel=channel, chat_id=chat_id, text=text))
-            if inspect.isawaitable(sent):
-                sent = await sent
+            if route_final:
+                mats = list(materials or ())
+                expression_id = f"exploration:persona:{uuid4().hex[:12]}:{int(now)}"
+                first_url = next((str(m.get("url") or "") for m in mats if m.get("url")), "")
+                source_ref = first_url or (topic or text)[:80]
+                title = (topic or (str(mats[0].get("title") or "") if mats else "") or text[:40])[:200]
+                mat_summary = "；".join(
+                    f"{m.get('title', '')}：{str(m.get('summary', ''))[:160]}".strip("：")
+                    for m in mats[:2] if m.get("title") or m.get("summary")
+                )
+                summary = (note or mat_summary)[:500]
+                if self.expression_ledger is not None:
+                    self.expression_ledger.prepare(
+                        expression_id,
+                        source="exploration",
+                        metadata={
+                            "expression_path": PATH_NATURAL,
+                            "delivery_mode": "final_expression",
+                            "origin": "persona_exploration",
+                        },
+                        now=now,
+                    )
+                    self.expression_ledger.record_share_context(
+                        expression_id,
+                        source="exploration",
+                        channel=channel,
+                        chat_id=chat_id,
+                        content=text,
+                        source_ref=source_ref,
+                        title=title,
+                        summary=summary,
+                        stance=note,
+                        now=now,
+                    )
+                inbound = InboundMessage(
+                    channel=channel,
+                    sender="persona_exploration",
+                    chat_id=chat_id,
+                    content=text,
+                    metadata={
+                        "programmatic": True,
+                        "final_expression": True,
+                        "expression_id": expression_id,
+                        "source_kind": "exploration",
+                        "share_source_ref": source_ref,
+                        "share_title": title,
+                        "share_summary": summary,
+                        "share_context": {
+                            "topic": topic,
+                            "note": note,
+                            "urls": [str(m.get("url") or "") for m in mats if m.get("url")][:3],
+                        },
+                    },
+                )
+                sent = self._ctx.bus.publish_inbound(inbound)
+                if inspect.isawaitable(sent):
+                    sent = await sent
+            else:
+                sender = self.share_sender if self.share_sender is not None else self._ctx.bus.publish_outbound
+                sent = sender(OutboundMessage(channel=channel, chat_id=chat_id, text=text))
+                if inspect.isawaitable(sent):
+                    sent = await sent
         except Exception:
             logger.warning("Persona exploration share failed", exc_info=True)
             return False

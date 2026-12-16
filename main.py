@@ -407,6 +407,7 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
         )
 
     persona_store = None
+    persona_exploration_plugin = None
     if config.persona_v2_enabled:
         from agent.persona_store import PersonaStore
         from agent.plugins.builtin.persona_v2_plugin import PersonaV2Plugin
@@ -428,7 +429,7 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
                     logger.warning("Persona exploration feed_provider failed: %s", exc)
                     return []
 
-            loop.register_plugin(PersonaExplorationPlugin(
+            persona_exploration_plugin = PersonaExplorationPlugin(
                 persona_store, embedder=embedder, veda_provider=veda_provider,
                 search_tool=tools._tools.get("web_search"),
                 fetch_tool=tools._tools.get("web_fetch"),
@@ -441,7 +442,9 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
                 quiet_hours=config.persona_v2_exploration_quiet_hours,
                 style_bank=shared_style_bank,
                 expression_log_path=WORKSPACE / "data" / "self_expression.jsonl",
-            ))
+                use_final_expression=True,
+            )
+            loop.register_plugin(persona_exploration_plugin)
 
     if user_context_runtime_mode != 'off':
         from agent.plugins.builtin.user_context_plugin import UserContextPlugin
@@ -597,6 +600,8 @@ def build_agent(config_path: str = "config.json") -> tuple[AgentLoop, MessageBus
             # loop 构造时完成，账本后到不影响）。与 loop.session_store
             # 同款装配点后设先例。
             loop._expression_ledger = v2_delivery_ledger
+            if persona_exploration_plugin is not None:
+                persona_exploration_plugin.expression_ledger = v2_delivery_ledger
             # 权威结算协调器（PLAN-proactive-authoritative-settlement
             # §一/§二）：绑定事件库 + 表达账本 + bus——新 share 路径唯
             # 一的原始回执终态消费者。装配后 loop 历史注入与 wake/
