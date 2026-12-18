@@ -26,7 +26,11 @@ from agent.outbound import OutboundMessage, SCHEDULER_DIGEST
 from bus.events import InboundMessage
 from bus.queue import MessageBus
 from channels.qqbot_api import QQBotApi, QQBotApiError
-from channels.qqbot_utils import markdown_to_plain
+from channels.qqbot_utils import (
+    markdown_to_plain,
+    safe_stream_prefix,
+    sanitize_qq_markdown,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -395,18 +399,21 @@ class QQBotChannel:
             or len(state.buffer) - state.last_len < _LIVE_STREAM_MIN_CHARS
         ):
             return
+        safe_raw = safe_stream_prefix(state.buffer, plain_text=self._plain_text)
+        preview_text = self._out_text(safe_raw).rstrip() if safe_raw else ""
+        if not preview_text or preview_text == state.last_sent_text:
+            return
         state.next_at = now + _LIVE_STREAM_MIN_INTERVAL_S
         state.last_len = len(state.buffer)
-        # 每帧发整段 buffer 的转换结果（input_mode=replace 全文替换，
-        # 逐帧自愈——半截标记在终帧收敛）
-        await self._send_live_frame(state, self._out_text(state.buffer),
-                                    is_final=False)
+        # 仅冲刷前缀稳定段（扣留未闭合行内/块级 Markdown 与 <meme: 尾标），
+        # 保证后续帧与终帧严格满足 QQ 40111001 只追加前缀契约
+        await self._send_live_frame(state, preview_text, is_final=False)
 
     def _out_text(self, text: str) -> str:
-        """出站文本规整（night30-markdown-plain）：plain_text 开时受控
-        Markdown → 纯文本；关 = 原样直发（旧行为）。"""
+        """出站文本规整：plain_text 开时受控 Markdown → 结构化纯文本；
+        关时走轻量 QQ Markdown 清洗（保留原生 MD，仅修真机渲染坑）。"""
         if not self._plain_text:
-            return text
+            return sanitize_qq_markdown(text)
         return markdown_to_plain(text)
 
     async def _send_media(self, msg: OutboundMessage,
@@ -463,6 +470,12 @@ class QQBotChannel:
             state.completed = True
             if not state.disabled:
                 text = self._out_text(msg.text)
+                if (
+                    state.last_sent_text
+                    and not text.startswith(state.last_sent_text)
+                    and text.lstrip().startswith(state.last_sent_text)
+                ):
+                    text = text.lstrip()
                 prefix_ok = (not state.last_sent_text) or text.startswith(state.last_sent_text)
                 if prefix_ok:
                     if await self._send_live_frame(state, text, is_final=True):

@@ -355,21 +355,35 @@ def test_qqbot_preview_resets_unflushed_tool_text_and_guards_prefix(monkeypatch)
         ch = QQBotChannel(bus=MessageBus(), api=api, stream_preview=True, plain_text=True)
         ch._reply_chat_id = "c2c:U1"
         ch._last_c2c_msg_id["U1"] = "MSG1"
-        # 首帧发包含未闭合链接前缀的文本（[论文] 尚未闭合为 论文（url））
+        # 首帧发包含未闭合链接前缀的文本（[论文] 尚未闭合为 论文（url））：
+        # safe_stream_prefix 会扣留 [论文]，只刷出稳定前缀 "X"*125
         part1 = "X" * 125 + "[论文]"
         await ch._on_delta(SimpleNamespace(channel="qqbot", kind="content", text=part1))
         assert len(api.streams) == 1
-        # 第二帧补全 (https://a.b)，markdown_to_plain 会把 [论文](https://a.b) 改成 论文（https://a.b），
-        # 导致前缀从 "...[论文]" 变成 "...论文（https://a.b）"
+        assert api.streams[0]["content"] == "X" * 125
+        # 第二帧补全 (https://a.b)，markdown_to_plain 变为 "...论文（https://a.b）..."，
+        # 仍严格以 "X"*125 为前缀，原位推进零回退、零 40111001
         part2 = "(https://a.b)" + "Y" * 125
         await ch._on_delta(SimpleNamespace(channel="qqbot", kind="content", text=part2))
-        # 中间帧被本地前缀守卫跳过，绝不会撞 StrictPrefixApi 40111001
-        assert len(api.streams) == 1
+        assert len(api.streams) == 2
         await ch._send_now(OutboundMessage(channel="qqbot", text=part1 + part2))
-        # 终帧也被本地前缀守卫直接回退普通发送，零 40111001
+        assert api.streams[-1]["is_final"] is True
+        assert "论文（https://a.b）" in api.streams[-1]["content"]
+        assert api.sent == []
+
+    async def run_forced_prefix_divergence_guard_case():
+        api = StrictPrefixApi()
+        ch = QQBotChannel(bus=MessageBus(), api=api, stream_preview=True, plain_text=False)
+        ch._reply_chat_id = "c2c:U1"
+        ch._last_c2c_msg_id["U1"] = "MSG1"
+        await ch._on_delta(SimpleNamespace(channel="qqbot", kind="content", text="A" * 130))
+        assert len(api.streams) == 1
+        # 终帧正文被外部改写（不再以已发前缀开头）时，本地守卫拦截不撞 40111001，回退普通发送
+        await ch._send_now(OutboundMessage(channel="qqbot", text="完全改写的终帧"))
         assert len(api.streams) == 1
         assert len(api.sent) == 1
-        assert "论文（https://a.b）" in api.sent[0]["content"]
+        assert api.sent[0]["content"] == "完全改写的终帧"
 
     asyncio.run(run_reset_case())
     asyncio.run(run_markdown_prefix_guard_case())
+    asyncio.run(run_forced_prefix_divergence_guard_case())

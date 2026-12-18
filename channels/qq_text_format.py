@@ -40,6 +40,21 @@ _STRIKE_RE = re.compile(r"~~(.+?)~~")
 _ITALIC_RE = re.compile(r"(?<![\w*])\*([^*\s](?:[^*]*[^*\s])?)\*")
 # 围栏代码块首行的语言标注（单 token，如 python / c++ / json5）
 _FENCE_INFO_RE = re.compile(r"^[\w+#.\-]{1,20}$")
+# QQ 原生 Markdown 清洗：宽表列数阈值、中文/标点贴星边界、游离成对标记、meme 标记
+_WIDE_TABLE_MIN_COLS = 4
+_WORD_OR_CJK = r"[\w\u4e00-\u9fff\u3400-\u4dbf]"
+_OPEN_PUNCT = r"[「『“‘（(【《<\"'\[{]"
+_CLOSE_PUNCT = r"[」』”’）)】》>\"'\]}：:，,。！!？?；;、]"
+_BOLD_CJK_OPEN_RE = re.compile(
+    rf"(?<={_WORD_OR_CJK})(\*\*(?={_OPEN_PUNCT}[^\n*]+?\*\*))"
+)
+_BOLD_CJK_CLOSE_RE = re.compile(
+    rf"(\*\*[^\n*]*?{_CLOSE_PUNCT}\*\*)(?={_WORD_OR_CJK})"
+)
+_MEME_TAG_START_RE = re.compile(r"<meme:", re.IGNORECASE)
+_BLOCK_LINE_START_RE = re.compile(
+    r"^\s*(?:#|>|\||`|[-*+]\s+|[-*_+]+\s*$)"
+)
 
 _HR_DIVIDER = "———"
 
@@ -185,3 +200,270 @@ def _emphasis(part: str) -> str:
     part = part.replace("~~", "")
     part = _ITALIC_RE.sub(r"\1", part)
     return part
+
+
+# ── QQ 原生 Markdown 轻量清洗（保留 MD，仅修真机渲染坑）────────────
+
+
+def sanitize_qq_markdown(text: str) -> str:
+    """面向具备原生 Markdown 渲染能力的 QQBot 出站清洗器。
+
+    与 markdown_to_plain（全量剥成纯文本）相反，本函数尽量保持干净
+    Markdown 逐字符原样，仅修复 QQ 客户端已知的显示问题：
+    1. 围栏代码块内容原样不动；
+    2. 宽表格（>=4 列）在手机端会挤成单字竖条，自动降级为紧凑列表卡片；
+       2-3 列短表保留原生 Markdown 表格；
+    3. 行内（非行内码）修复中文/字母紧贴标点包裹的 ** 边界（CommonMark
+       flanking 规则导致 QQ 漏星），并清除行内游离不配对的 ** / ~~。
+    """
+    if not text:
+        return ""
+    parts = text.replace("\r\n", "\n").split("```")
+    out: list[str] = []
+    for i, part in enumerate(parts):
+        is_code = bool(i % 2) or (
+            len(parts) % 2 == 0 and i == len(parts) - 1
+        )
+        out.append(part if is_code else _sanitize_md_block(part))
+    return "```".join(out)
+
+
+def _sanitize_md_block(block: str) -> str:
+    lines = block.split("\n")
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if _is_table_line(line):
+            tbl_lines, i = _sanitize_table(lines, i)
+            out.extend(tbl_lines)
+            continue
+        if _HR_RE.fullmatch(line):
+            out.append(line)
+            i += 1
+            continue
+        out.append(_sanitize_md_inline(line))
+        i += 1
+    return "\n".join(out)
+
+
+def _sanitize_table(lines: list[str], start: int) -> "tuple[list[str], int]":
+    """仅把 >=4 列的宽表格转为手机端易读的列表卡片；<=3 列短表保留原样。"""
+    raw_lines: list[str] = []
+    rows: list[list[str]] = []
+    j = start
+    while j < len(lines) and _is_table_line(lines[j]):
+        raw_lines.append(lines[j])
+        stripped = lines[j].strip()
+        rows.append([c.strip() for c in stripped[1:-1].split("|")])
+        j += 1
+    if (
+        len(rows) >= 2
+        and len(rows[0]) >= _WIDE_TABLE_MIN_COLS
+        and all(_TABLE_SEP_RE.fullmatch(c) for c in rows[1])
+    ):
+        header, data_rows = rows[0], rows[2:]
+        out: list[str] = []
+        for idx, cells in enumerate(data_rows):
+            if idx > 0:
+                out.append("")
+            first_val = _sanitize_md_inline(cells[0]) if cells else ""
+            if first_val:
+                out.append(f"- **{first_val}**")
+                start_col = 1
+            else:
+                start_col = 0
+            for k in range(start_col, min(len(header), len(cells))):
+                val = _sanitize_md_inline(cells[k])
+                if val:
+                    out.append(f"  - {header[k]}：{val}")
+        return out, j
+    return [_sanitize_md_inline(r) for r in raw_lines], j
+
+
+def _sanitize_md_inline(line: str) -> str:
+    """行内码原样保留；其余段修复中文标点贴星 + 清理游离不配对 ** / ~~。"""
+    if "`" not in line:
+        return _sanitize_md_text_segment(line)
+    parts = line.split("`")
+    out: list[str] = []
+    for i, part in enumerate(parts):
+        out.append(part if i % 2 else _sanitize_md_text_segment(part))
+    return "`".join(out)
+
+
+def _strip_unpaired_marker(segment: str, marker: str) -> str:
+    if segment.count(marker) % 2 == 1:
+        idx = segment.rfind(marker)
+        if idx != -1:
+            segment = segment[:idx] + segment[idx + len(marker):]
+    return segment
+
+
+def _sanitize_md_text_segment(segment: str) -> str:
+    segment = _strip_unpaired_marker(segment, "**")
+    segment = _strip_unpaired_marker(segment, "~~")
+    segment = _BOLD_CJK_OPEN_RE.sub(r" \1", segment)
+    segment = _BOLD_CJK_CLOSE_RE.sub(r"\1 ", segment)
+    return segment
+
+
+# ── 流式预览安全前缀裁切（保证 QQ 40111001 只追加契约）──────────
+
+
+def _strip_trailing_meme_candidate(text: str) -> str:
+    """扣留尾部完整或半截 <meme:...> 标记，避免终帧剥标记后破坏流式前缀。"""
+    m = _MEME_TAG_START_RE.search(text)
+    if m is not None:
+        return text[:m.start()]
+    lt = text.rfind("<")
+    if lt != -1 and ">" not in text[lt:]:
+        tail = text[lt:].lower()
+        if "<meme:".startswith(tail):
+            return text[:lt]
+    return text
+
+
+def _find_safe_inline_cut(line: str) -> int:
+    """返回单行内可安全冲刷的前缀长度，扣留未闭合行内 Markdown 构造。"""
+    n = len(line)
+    in_code = False
+    code_start = -1
+    bold_start = -1
+    under_start = -1
+    strike_start = -1
+    italic_start = -1
+    link_start = -1
+    i = 0
+    while i < n:
+        ch = line[i]
+        if ch == "`":
+            if in_code:
+                in_code = False
+                code_start = -1
+            else:
+                in_code = True
+                code_start = i
+            i += 1
+            continue
+        if in_code:
+            i += 1
+            continue
+        if line.startswith("**", i):
+            bold_start = -1 if bold_start != -1 else i
+            i += 2
+            continue
+        if line.startswith("__", i):
+            under_start = -1 if under_start != -1 else i
+            i += 2
+            continue
+        if line.startswith("~~", i):
+            strike_start = -1 if strike_start != -1 else i
+            i += 2
+            continue
+        if ch == "*":
+            if italic_start != -1:
+                if i > 0 and not line[i - 1].isspace():
+                    italic_start = -1
+            else:
+                prev_ok = (i == 0) or (not line[i - 1].isalnum())
+                next_ok = (i + 1 < n) and (not line[i + 1].isspace())
+                if prev_ok and next_ok:
+                    italic_start = i
+            i += 1
+            continue
+        if ch == "[" and link_start == -1:
+            link_start = i - 1 if (i > 0 and line[i - 1] == "!") else i
+            i += 1
+            continue
+        if ch == "]" and link_start != -1:
+            if i + 1 == n:
+                # 末尾的 [文本] 可能紧跟 (url)，先扣留
+                i += 1
+                continue
+            if line[i + 1] == "(":
+                close_paren = line.find(")", i + 2)
+                if close_paren == -1:
+                    break
+                link_start = -1
+                i = close_paren + 1
+                continue
+            link_start = -1
+            i += 1
+            continue
+        i += 1
+
+    cut = n
+    for pos in (code_start, bold_start, under_start, strike_start,
+                italic_start, link_start):
+        if pos != -1 and pos < cut:
+            cut = pos
+    # 若行尾落在单个游离的 * / _ / ~ / ! / \ / <（非已闭合 **/__/~~），扣留该尾字符
+    if cut == n and n > 0:
+        last = line[n - 1]
+        if last in "!\\<":
+            cut = n - 1
+        elif last in "*_~" and not (n >= 2 and line[n - 2] == last):
+            cut = n - 1
+    return cut
+
+
+def safe_stream_prefix(buffer: str, *, plain_text: bool = False) -> str:
+    """从流式累积 buffer 中裁出前缀稳定段，保证后续帧/终帧转换后恒以此段为前缀。
+
+    处理四类会改写已下发前缀的边界：
+    1. 开头空白（与 extract_meme_tag().strip() 对齐）；
+    2. 尾部完整或半截 <meme:...> 标记；
+    3. 未闭合围栏代码块首行、未结束的 Markdown 表格块；
+    4. 末尾未换行行：结构化行首（#/>/|/-/*/+/_/`）整行扣留，普通段落扣留
+       未闭合行内标记（** / __ / ~~ / * / ` / [text](url)）。
+    """
+    raw = buffer.replace("\r\n", "\n").lstrip()
+    if not raw:
+        return ""
+    raw = _strip_trailing_meme_candidate(raw)
+    if not raw:
+        return ""
+
+    lines = raw.split("\n")
+    # 判断是否处于未闭合围栏代码块内
+    fence_count = sum(1 for ln in lines if ln.lstrip().startswith("```"))
+    in_open_fence = (fence_count % 2 == 1)
+
+    if in_open_fence:
+        # 围栏内只冲刷到最后一个完整换行前，且若只有开围栏这一行（还在吐语言名）则先不发
+        if len(lines) <= 1:
+            return ""
+        # 如果上一行本身就是开围栏行且 plain_text=True，至少等到代码首行完整再发
+        safe_lines = lines[:-1]
+        if plain_text and safe_lines and safe_lines[-1].lstrip().startswith("```"):
+            safe_lines = safe_lines[:-1]
+        return "\n".join(safe_lines)
+
+    # 尾部正在输出表格（所有连续以 | 开头的行）时整块扣留，等表格后出现非表格行再冲刷
+    if lines and lines[-1].lstrip().startswith("|"):
+        k = len(lines) - 1
+        while k >= 0 and lines[k].lstrip().startswith("|"):
+            k -= 1
+        return "\n".join(lines[: k + 1])
+
+    # 若最后一行已换行结束（即 raw 以 \n 结尾，lines[-1] == ""），前面各行均已完整
+    if lines[-1] == "":
+        # 若紧邻空尾行之前仍是表格行，表格可能还没结束，继续扣留该表格块
+        k = len(lines) - 2
+        if k >= 0 and lines[k].lstrip().startswith("|"):
+            while k >= 0 and lines[k].lstrip().startswith("|"):
+                k -= 1
+            return "\n".join(lines[: k + 1])
+        return "\n".join(lines[:-1])
+
+    # 最后一行尚未换行：结构化行首（标题/引用/列表/分隔线/表格/围栏）整行扣留
+    tail = lines[-1]
+    if _BLOCK_LINE_START_RE.match(tail):
+        return "\n".join(lines[:-1])
+
+    cut = _find_safe_inline_cut(tail)
+    prefix_lines = lines[:-1]
+    if cut > 0:
+        prefix_lines.append(tail[:cut])
+    return "\n".join(prefix_lines)

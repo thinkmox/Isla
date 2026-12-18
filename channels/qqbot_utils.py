@@ -7,6 +7,10 @@ night32 起排版内核迁驻 channels/qq_text_format.py（qqbot 与 qq 两渠
 """
 from __future__ import annotations
 
-from channels.qq_text_format import markdown_to_plain
+from channels.qq_text_format import (
+    markdown_to_plain,
+    safe_stream_prefix,
+    sanitize_qq_markdown,
+)
 
-__all__ = ["markdown_to_plain"]
+__all__ = ["markdown_to_plain", "safe_stream_prefix", "sanitize_qq_markdown"]

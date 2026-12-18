@@ -65,12 +65,12 @@ class StyleSampleBundle:
         return [ex.category for ex in self.examples]
 
     def to_fewshot_messages(self) -> list[dict[str, str]]:
-        """构造真正的 user/assistant 多轮起话题示范消息（零原帖话题注入，纯锚定熟人搭话与抛球节奏）。"""
+        """构造真正的 user/assistant 多轮起话题示范消息（零原帖话题注入，纯锚定熟人随口搭话的语感）。"""
         msgs: list[dict[str, str]] = []
         for idx, ex in enumerate(self.examples, 1):
             msgs.append({
                 "role": "user",
-                "content": f"（起话题示例 {idx} · {ex.category_label}，仅参考跟熟人搭话、留口子抛球的语感，与当前话题无关）刚刷到个事，随口给熟人发一条开场。",
+                "content": f"（起话题示例 {idx} · {ex.category_label}，仅参考跟熟人随口聊天的语感与短句节奏，与当前话题无关）刚刷到个事，随口发一句。",
             })
             msgs.append({
                 "role": "assistant",

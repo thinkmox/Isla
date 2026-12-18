@@ -6,7 +6,11 @@ markdown_to_plain 纯函数断言：无 Markdown 构造逐字符恒等（渠道�
 """
 from __future__ import annotations
 
-from channels.qqbot_utils import markdown_to_plain
+from channels.qqbot_utils import (
+    markdown_to_plain,
+    safe_stream_prefix,
+    sanitize_qq_markdown,
+)
 
 
 # ── 恒等：无 Markdown 构造的文本逐字符不变 ──────────────────────
@@ -161,3 +165,87 @@ def test_full_llm_reply_shape():
 
 def test_crlf_normalized():
     assert markdown_to_plain("**a**\r\n**b**") == "a\nb"
+
+
+# ── QQ 原生 Markdown 轻量清洗 ─────────────────────────────────────
+
+def test_sanitize_qq_markdown_keeps_clean_md_verbatim():
+    text = (
+        "### 小结\n\n"
+        "这是**重点**内容，以及 `pip install` 和 [链接](https://a.b)。\n\n"
+        "> 引用一句\n\n"
+        "- 第一项\n"
+        "- 第二项\n\n"
+        "| 指标 | 数值 |\n"
+        "|---|---|\n"
+        "| 耗时 | 1s |\n\n"
+        "```python\nx = '**原样**'\n```"
+    )
+    assert sanitize_qq_markdown(text) == text
+
+
+def test_sanitize_qq_markdown_fixes_cjk_punct_bold_flanking_and_unpaired():
+    assert sanitize_qq_markdown("这是**“重点”**测试") == "这是 **“重点”** 测试"
+    assert sanitize_qq_markdown("结论：**做不到。**然后退档") == "结论：**做不到。** 然后退档"
+    assert sanitize_qq_markdown("前面**配对**后面**游离") == "前面**配对**后面游离"
+    assert sanitize_qq_markdown("游离~~删除线") == "游离删除线"
+
+
+def test_sanitize_qq_markdown_converts_wide_table_to_mobile_list():
+    wide = (
+        "| 方案 | 重量 | 次数 | 备注 |\n"
+        "|---|---|---|---|\n"
+        "| 双进阶 | 45kg | 3x12 | 稳妥 |\n"
+        "| 重轻交替 | 52.5kg | 3x5 | 练力量 |"
+    )
+    out = sanitize_qq_markdown(wide)
+    assert "| 方案 |" not in out
+    assert "- **双进阶**" in out
+    assert "  - 重量：45kg" in out
+    assert "- **重轻交替**" in out
+    assert "  - 备注：练力量" in out
+
+
+# ── 流式安全前缀单调性（含 2026-12-17 22:37 真实消息全切点回归）───
+
+def test_safe_stream_prefix_monotonic_across_all_cut_points():
+    """把真实触发 40111001 回退的消息（含列表/加粗/标题/引用/链接/表格/
+    代码块/开头换行/结尾 <meme:happy>）在每一个字符切点上验证：
+    safe_stream_prefix 渲染结果恒为终帧渲染结果的严格前缀。"""
+    raw_reply = (
+        "\n\n那 52.5×6 目前还不算真正完成3×6。\n\n"
+        "### 双进阶方案\n\n"
+        "- **先在 45 做到 3×8 干净，再做到 3×10**\n"
+        "- **再去 52.5 试 3×5**\n"
+        "- 参考 [训练指南](https://example.com/guide)\n\n"
+        "> 最后 1 次微微后仰算正常，第 4 次开始借力就是超重了。\n\n"
+        "| 阶段 | 重量 | 组数 | 说明 |\n"
+        "|---|---|---|---|\n"
+        "| 巩固 | 45kg | 3x10 | 全程干净 |\n\n"
+        "```python\nvol = 52.5 * 6 * 3\n```\n\n"
+        "收尾一句。<meme:happy>"
+    )
+    from agent.meme import extract_meme_tag
+
+    final_clean, tag = extract_meme_tag(raw_reply)
+    assert tag == "happy"
+
+    for plain_text in (True, False):
+        render = markdown_to_plain if plain_text else sanitize_qq_markdown
+        final_rendered = render(final_clean)
+        last_sent = ""
+        for cut in range(1, len(raw_reply) + 1):
+            safe_raw = safe_stream_prefix(raw_reply[:cut], plain_text=plain_text)
+            preview = render(safe_raw).rstrip() if safe_raw else ""
+            if not preview or preview == last_sent:
+                continue
+            assert preview.startswith(last_sent), (
+                f"plain_text={plain_text} cut={cut}: preview broke monotonicity\n"
+                f"prev={last_sent!r}\ncurr={preview!r}"
+            )
+            assert final_rendered.startswith(preview), (
+                f"plain_text={plain_text} cut={cut}: preview not prefix of final\n"
+                f"preview={preview!r}\nfinal={final_rendered!r}"
+            )
+            last_sent = preview
+        assert last_sent, f"plain_text={plain_text} should have emitted at least one preview"
