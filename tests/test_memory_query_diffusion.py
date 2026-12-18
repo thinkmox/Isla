@@ -1,11 +1,10 @@
-"""night19-query-diffusion：查询期扩散进写路径的离线测试。
+"""查询期扩散进写路径的离线测试。
 
-原版语义（isla-core graph.py，只读参照）：learn() 的
 _event_activity 把 DiffusionResult.reserve 峰值归一后逐节点 max 融合
 进活动场（top reserve 节点活动值=1.0）；observed = event ∪ seed 节
-点，扩散到达节点不进 observed（信用走 recurrent 面）。Isla：commit_
-turn 增可选 reserve 入参（None 时与现行为逐位一致）；MemoryPlugin
-把 pre-turn 召回窗口内 hit.score 作为 reserve 分布传入。全部离线：
+点，扩散到达节点不进 observed（信用走 recurrent 面）。commit_turn
+接收可选 reserve 入参（None 时与现行为一致）；MemoryPlugin 把
+pre-turn 召回窗口内 hit.score 作为 reserve 分布传入。全部离线：
 确定性正交 embedder + 显式 started_at。
 """
 from __future__ import annotations

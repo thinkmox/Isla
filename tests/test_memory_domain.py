@@ -34,8 +34,8 @@ def _make_turn(node_id: int, text: str = "你好") -> Turn:
     )
 
 
-def test_memory_config_defaults_match_upstream():
-    """默认值照搬 plugins/memory/domain/model.py。"""
+def test_memory_config_defaults():
+    """验证 MemoryConfig 默认动力学参数。"""
 
     config = MemoryConfig()
     assert config.restart == 0.25

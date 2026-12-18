@@ -16,8 +16,8 @@ import agent.skills as skills_mod
 from agent.config import _validate
 from agent.skills import SkillsLoader, skills_config_from_dict
 
-# 与常规设计 skills/weather/SKILL.md 同格式的样例（含 emoji/JSON 一行式
-# metadata/isla 包装/URL 冒号值）——解析器兼容性主张的测试锚
+# 与 skills/weather/SKILL.md 同格式的样例（含 emoji/JSON 一行式
+# metadata/isla 包装/URL 冒号值）——解析器兼容性测试锚
 WEATHER_LIKE = """---
 name: weather
 description: Get current weather and forecasts (no API key required).

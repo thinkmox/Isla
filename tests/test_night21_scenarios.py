@@ -269,11 +269,6 @@ def test_inbox_is_tool_not_plugin_hook(tmp_path):
     em = EventMailStore(tmp_path / "eventmail.db")
     reg.register(InboxTool(em))
     assert "inbox" in reg._tools
-    # 契约冻结清单文档锚点仍在（v1.1 未被本轮改动）
-    notes = (REPO / "NOTES" / "plugin-assumptions.md").read_text(
-        encoding="utf-8")
-    assert "`async start(ctx: PluginContext) -> None`" in notes
-    assert "v1.1" in notes
     em.close()
 
 

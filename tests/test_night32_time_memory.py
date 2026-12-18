@@ -1,4 +1,4 @@
-"""night32-time-memory：memory 注入时间升级（绝对+相对）+ compaction 日期纪律。
+"""记忆注入时间升级（绝对+相对）+ compaction 日期纪律。
 
 context_block 头部 now= 升级 %Y-%m-%d %H:%M；hit/事件卡 t= 三档
 （<48h 带时刻+小时前 / <60 天 带天数 / 更老典型跨年带完整年）；span

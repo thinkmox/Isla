@@ -1,7 +1,7 @@
 """night32-time-anchor：历史时间锚（跨日日期锚 + 间隔标记）。
 
 锚判定在 user 消息进史前完成，标记写进 content 字符串本体（compaction
-摘要输入与 memory commit 的 user_text 自动继承）；基准 = 本会话上一
+摘要输入与图记忆 commit 的 user_text 自动继承）；基准 = 本会话上一
 次 user append wall-clock，内存无基准时从 events created_at 恢复
 （load_history 读路径顺手带回）。开关关逐字节同旧。全部离线
 （CapturingProvider + tmp 事件库，时间基准直接操纵 _last_user_append）。

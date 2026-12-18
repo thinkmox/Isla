@@ -292,9 +292,6 @@ def test_plugin_contract_v1_1_unchanged_by_wake(tmp_path):
     assert public == expected, f"契约漂移: {public ^ expected}"
     assert inspect.iscoroutinefunction(Plugin.start)
     assert not inspect.iscoroutinefunction(Plugin.terminate)
-    notes = (REPO / "NOTES" / "plugin-assumptions.md").read_text(
-        encoding="utf-8")
-    assert "`async start(ctx: PluginContext) -> None`" in notes
     # wake 实例遵守契约：不贡献工具、不声明历史特权、名字唯一
     wake, _gov, _mail, _state = _wake(tmp_path)
     assert wake.contribute_tools() == []

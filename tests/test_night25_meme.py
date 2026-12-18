@@ -1,8 +1,6 @@
-"""night25-meme-kernel：catalog/decorator + 协议块 + media 字段 + 装饰点。
+"""表情包内核测试：catalog/decorator + 协议块 + media 字段 + 装饰点。
 
-协议块防漂移：测试内嵌原版（isla-core plugins/meme HEAD+runtime
-baseline）文本常量，逐字节断言（night24 判分面同法）。manifest/图片
-一律 tmp 注入。
+协议块防漂移：测试内嵌协议文本常量，逐字节断言。manifest/图片一律 tmp 注入。
 """
 from __future__ import annotations
 
@@ -38,8 +36,7 @@ class FakeProvider:
         return SimpleNamespace(tool_calls=None, content=self.reply)
 
 
-# ── 原版协议块常量（逐字节，自 isla-core plugins/meme 移植源抄录，
-#    类别行由 manifest 数据决定，单独拼接） ─────────────────────────
+# ── 表情协议块常量（逐字节，类别行由 manifest 数据决定，单独拼接） ───
 
 _ORIG_HEAD = (
     '【表情协议】`<meme:tag>` 是系统内置回复格式标记，不是 emoji'
@@ -60,7 +57,7 @@ _ORIG_TAIL = (
     "<example>\n"
     "对方说：最喜欢你了 → 回复结尾加 <meme:shy>\n"
     "对方说：我好喜欢你 → 回复结尾加 <meme:shy>\n"
-    "对方说：isla你真好 → 回复结尾加 <meme:shy>\n"
+    "对方说：Isla你真好 → 回复结尾加 <meme:shy>\n"
     "对方说：你真好 → 回复结尾加 <meme:shy>\n"
     "对方说：你今天好棒 → 回复结尾加 <meme:shy>\n"
     "对方说：谢谢你今天帮了我好多 → 回复结尾加 <meme:shy> 或 <meme:happy>\n"

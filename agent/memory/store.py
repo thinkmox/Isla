@@ -1,9 +1,7 @@
-"""图记忆单库存储（sqlite3）。
+"""长期图记忆单库存储（sqlite3）。
 
-常规设计三库（turn 索引 / 记忆快照 / 稀疏索引）在 Isla 合为一库，
-表结构精简自 infrastructure/persistence.py 的 _SCHEMA。向量以
-float32 BLOB 存取（stdlib array，不引入 numpy）。三态在边级：
-edges.weight / edges.resource / edges.plasticity_threshold。
+向量以 float32 BLOB 存取（stdlib array，不引入 numpy）。
+三态在边级：edges.weight / edges.resource / edges.plasticity_threshold。
 """
 from __future__ import annotations
 

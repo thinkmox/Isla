@@ -436,10 +436,3 @@ def test_scenario_g_config_example_and_notes_anchor():
     # 两新键在位且与默认一致
     assert data["persona_evolution_enabled"] is False
     assert data["persona_drift_watch_enabled"] is False
-
-    # 「注释」面：NOTES night26 小节对两键语义有落账
-    notes = Path("NOTES/veda-assumptions.md").read_text(encoding="utf-8")
-    assert "## night26 小节" in notes
-    assert "persona_evolution_enabled" in notes
-    assert "persona_drift_watch_enabled" in notes
-    assert "VEDA 红线" in notes

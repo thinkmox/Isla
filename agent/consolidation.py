@@ -1,12 +1,7 @@
 """Markdown 整理内核：MEMORY/SELF 校验 + preserved-bullets + 档案存储。
 
-参照 isla-core@baseline 的 plugins/markdown_memory/plugin.py 移植
-（照搬 _validate_memory/_validate_self/_validate_preserved_bullets 与
-标题常量语义；SELF 标题原名 Isla 改为 Isla，转记假设清单）。
-
-偏离与假设（详见 NOTES/long-context-assumptions.md，E3 收尾落盘）：
-- 无 fcntl 文件锁（Windows；单进程使用，不做跨进程互斥）；
-- 无 pending/draft 落盘中间态：校验失败即整体弃稿，盘上内容不变。
+单进程原子写与校验：
+- 校验失败即整体弃稿，盘上内容不变。
 """
 from __future__ import annotations
 
@@ -21,7 +16,7 @@ from agent.persona import atomic_write_text
 
 logger = logging.getLogger(__name__)
 
-# 标题常量参考（SELF 首行 Isla → Isla）
+# 长期档案固定标题常量
 MEMORY_HEADINGS = (
     "# 用户长期记忆",
     "## 用户事实",

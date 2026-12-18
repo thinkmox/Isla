@@ -1,11 +1,9 @@
 """BM25 稀疏通道与中英混合文本的检索分词。
 
-语义照搬 isla-core plugins/memory/domain/features.py（只读参照）：
-- bm25_scores（L135-166）：idf=log1p((N−df+0.5)/(df+0.5))、saturation=
+- bm25_scores：idf=log1p((N−df+0.5)/(df+0.5))、saturation=
   tf·2.2/(tf+1.2·(0.25+0.75·len/avg))（k1=1.2、b=0.75）、查询词频归一
   Σ=1 后逐词累加；
-- tail_surprisal（L750-755 _tail_surprisal）：每元素 −ln(#严格更大/N)，
-  全零（或空）输入返回全零——排名对比面，最小值恒 0。
+- tail_surprisal：每元素 −ln(#严格更大/N)，全零（或空）输入返回全零。
 
 中文查询用 Jieba 精确模式，文档用搜索模式扩展子词。英文、数字和
 下划线组成的连续块作为完整词项。

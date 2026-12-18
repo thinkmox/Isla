@@ -1,9 +1,7 @@
-"""night17-entmax15：entmax15 自适应支持集移植的离线测试。
+"""entmax15 自适应支持集的离线测试。
 
-黄金对照值由常规设计实现（isla-core graph.py _entmax15，numpy）预
-计算，round(·,9) 比较；稀疏残差 ~1e-32 是原实现的正常数值形态（不
-是 bug），断言 <1e-6。全部离线：确定性 TopicEmbedder + 显式
-started_at（无真实时钟/网络）。
+黄金对照值预计算，round(·,9) 比较；稀疏残差 ~1e-32 断言 <1e-6。
+全部离线：确定性 TopicEmbedder + 显式 started_at（无真实时钟/网络）。
 """
 from __future__ import annotations
 

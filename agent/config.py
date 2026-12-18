@@ -32,12 +32,12 @@ class Config:
     fallback_model: str = ""
     fallback_base_url: str = ""
     db_path: str = "./data/isla.db"  # 会话事件存储（sqlite）路径
-    # embedding（图记忆）：均有默认，api_key 留空则真正调用时才报错
+    # embedding（长期图记忆）：均有默认，api_key 留空则真正调用时才报错
     embedding_model: str = "text-embedding-v4"
     embedding_dimensions: int = 1024
     embedding_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     embedding_api_key: str = ""
-    # 图记忆小节（opt9-memory-config）：json 原样存取，缺省 = 全默认
+    # 图记忆配置小节：json 原样存取，缺省 = 全默认
     memory: dict = field(default_factory=dict)
     # 技能目录小节（night23-skills-loader）：{enabled, builtin_dir,
     # workspace_dir}——enabled 默认 False 不装配（零回归，enable_shell_tool

@@ -110,7 +110,7 @@ def parse_frontmatter(content: str) -> tuple[dict[str, str], str]:
 
 
 def _parse_skill_config(meta: dict[str, str], skill_file: Path) -> dict[str, Any]:
-    """metadata 值（JSON 字符串）→ dict；isla/skill 包装层剥开（原版语义）。"""
+    """metadata 值（JSON 字符串）→ dict；isla/skill 包装层剥开。"""
     raw = meta.get("metadata", "")
     if not raw:
         return {}

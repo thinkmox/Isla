@@ -1,11 +1,8 @@
-"""night19-hub-id：hub 节点 id 撞号修复的离线测试。
+"""hub 节点 id 分段分配的离线测试。
 
-分配规则（偏离记 docs/memory.md）：hub id 一律从
-[HUB_NODE_BASE,∞) 按 max(现有 hub node_id)+1 单调续接（确定性、重启
-续接，只依赖 store 内已存 hub 集合）；turn id 连续轨道 [0,HUB_NODE_
-BASE) 结构性无撞。原式 turn_count+event 把 hub id 落进后续 turn 的
-连续 id 轨道（night18 调优层实测奇数位撞号污染种子扩散区）。存量老
-hub id 原样保留不迁移（迁移工具留 night20 评估）。
+分配规则：hub id 一律从 [HUB_NODE_BASE,∞) 按 max(现有 hub node_id)+1
+单调续接（确定性、重启续接，只依赖 store 内已存 hub 集合）；turn id
+连续轨道 [0,HUB_NODE_BASE) 结构性无撞。
 """
 from __future__ import annotations
 

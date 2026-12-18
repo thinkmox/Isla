@@ -1,16 +1,42 @@
+# Python & virtualenvs
 __pycache__/
-*.pyc
+*.py[cod]
 .venv/
+.venv-*/
 venv/
-# night24 mem0 基线对照 harness 独立 venv（路径以 .venv 开头，verify 门 2.5 豁免）
-.venv-mem0/
+.pytest_cache/
+
+# Local runtime state & credentials (NEVER commit)
+config.json
+config-backup-*.json
+config.json.*
+.env
+.env.*
 logs/
 data/
+/memory/
 *.sqlite3
 *.db
+qr-*.png
+deployment-backups/
+
+# Local experiment / temp directories
+/.*/
+!/.github/
+harness_dsh/
+meme/
+
+# Local meme assets (keep README and example manifest)
+/memes/*
+!/memes/README.md
+!/memes/manifest.example.json
+
+# Benchmark run outputs (keep synthetic evaluation datasets)
+/benchmarks/*
+!/benchmarks/esmem-zh.json
+!/benchmarks/companion-zh.json
+
+# Automation logs
 automation/night_log.md
 automation/failures.md
 automation/prompt.txt
-config.json
-# 仅忽略仓库根的 VEDA live 目录；不得误伤 agent/memory/ 代码包
-/memory/

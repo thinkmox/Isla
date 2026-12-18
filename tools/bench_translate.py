@@ -13,8 +13,7 @@
 3. 翻译：逐场对话 + 分批问题/参考答案，经 config.json 的 LLM 配置调
    provider（不 cat/不打印凭据）；人名轻本地化（固定音译表）；心理咨
    询语境忠实翻译不改写；证据指针保留原结构（事件 id 与 conv:idx 不变）；
-4. 产出 benchmarks/esmem-zh.json（schema esmem-zh-v1）+ 指纹写
-   NOTES/benchmark-assumptions.md（由执行者登记）。
+4. 产出 benchmarks/esmem-zh.json（schema esmem-zh-v1）。
 
 用法示例：
   python tools/bench_translate.py --dry-run            # 只看抽样量
@@ -44,7 +43,7 @@ from agent.provider import LLMProvider  # noqa: E402
 SCHEMA_VERSION = "esmem-zh-v1"
 TRANSLATION_PROMPT_VERSION = "bench-translate-v1"
 SOURCE_REPO = "https://github.com/slptongji/ES-MemEval"
-DEFAULT_SOURCE = Path(r".tmp-esmemeval/data/evo_emo.json")
+DEFAULT_SOURCE = Path(".tmp-esmemeval/data/evo_emo.json")
 DEFAULT_OUT = Path("benchmarks/esmem-zh.json")
 
 # 五能力（源标签 → 基准层 schema id，内容全中文、能力 id 为 schema 标识）

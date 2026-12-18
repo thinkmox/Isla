@@ -1,7 +1,7 @@
 """挂账残留定向清除工具（night32b-md-fix，owner 2026-10-12 授权）。
 
 night32-ledger 销掉了挂账源头（MEMORY.md + 整理纪律），但残留还在
-两个载体里被模型复读：①memory 图的账目节点（ssh-keygen/allow_from/
+两个载体里被模型复读：①图记忆的账目节点（ssh-keygen/allow_from/
 待整改类 turn，recall 注入回流）；②会话事件库里 bot 自己带「⏱ 账」
 脚尾的历史消息（历史回放模仿源）。本工具对两库做确定性定向清除：
 
@@ -42,7 +42,7 @@ LEDGER_RE = re.compile(
 
 
 def select_ledger_turns(conn: sqlite3.Connection) -> list[tuple]:
-    """memory：命中账目词表的 turn 节点行。"""
+    """图记忆：命中账目词表的 turn 节点行。"""
     rows = conn.execute(
         "SELECT node_id, user_text, assistant_text FROM turn_nodes"
     ).fetchall()
@@ -107,7 +107,7 @@ def prune_events(conn: sqlite3.Connection, *, apply: bool) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="挂账残留定向清除（memory 账目节点 + 事件库账目行）")
+        description="挂账残留定向清除（图记忆账目节点 + 事件库账目行）")
     parser.add_argument("--memory-db", default="data/memory.db")
     parser.add_argument("--events-db", default="data/isla.db")
     parser.add_argument("--apply", action="store_true",

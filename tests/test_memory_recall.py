@@ -223,7 +223,7 @@ def test_loop_read_write_closure(tmp_path):
 
     # 第二轮 pre-turn 召回注入：system prompt 出现记忆块与第一轮内容
     system2 = provider.calls[1]["system"] or ""
-    assert "Memory now=" in system2
+    assert "# Memory now=" in system2
     assert "苹果富含维生素" in system2
 
     # commit 复用了 pre-turn 召回证据（外部种子登记）

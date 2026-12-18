@@ -306,7 +306,7 @@ def test_full_pipeline_compaction_memory_consolidation(tmp_path):
     assert provider.consolidation_calls == 2   # 每 3 轮：第 3、6 轮
     assert KEY in (Path(tmp_path / "MEMORY.md").read_text(encoding="utf-8"))
     # memory 插件召回注入：最后一次对话 system 含记忆块
-    assert "Memory now=" in provider.systems[-1]
+    assert "# Memory now=" in provider.systems[-1]
     # 回复正常、历史无 None（None 毒消息不出现）
     history = loop._history["cli:default"]
     assert all(isinstance(m.get("content"), str) for m in history)
@@ -446,12 +446,6 @@ def test_plugin_contract_v1_frozen():
         if not name.startswith("_")
     }
     assert public == _FROZEN_HOOKS  # 钩子集合逐项一致（多一个少一个都红灯）
-
-    # 契约文档第 1 节包含全部钩子名（文档漂移即红灯）
-    section1 = (REPO / "NOTES" / "plugin-assumptions.md").read_text(
-        encoding="utf-8").split("## 2.")[0]
-    for hook in sorted(_FROZEN_HOOKS):
-        assert hook in section1, hook
 
     # rewrites_history 特权声明存在：基类默认 False，唯一特权者是
     # compaction

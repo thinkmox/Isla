@@ -5,8 +5,8 @@ rem (git HEAD) to the server and restart isla-qqbot.
 rem Wraps automation/deploy.sh. bash is resolved from the Git for
 rem Windows installation (via where git), NOT from PATH - PATH
 rem "bash" can be WSL (System32\bash.exe), whose ssh has no key.
-rem Targets (optional env overrides):
-rem   ISLA_DEPLOY_HOST  (default user@your-server)
+rem Targets (env vars):
+rem   ISLA_DEPLOY_HOST  (required, e.g. user@your-server)
 rem   ISLA_DEPLOY_DIR   (default /opt/isla)
 rem 6 stages: remote backup -> git archive push -> VERSION ->
 rem remote smoke+quick tests -> restart isla-qqbot -> health check.
@@ -43,7 +43,12 @@ for %%b in ("%BASH_EXE%") do set "BASH_DIR=%%~dpb"
 set "PATH=%BASH_DIR%;%PATH%"
 echo [deploy] bash: %BASH_EXE%
 
-if defined ISLA_DEPLOY_HOST (set "TARGET_HOST=%ISLA_DEPLOY_HOST%") else set "TARGET_HOST=user@your-server (default)"
+if not defined ISLA_DEPLOY_HOST (
+  echo [deploy] ISLA_DEPLOY_HOST is not set ^(e.g. set ISLA_DEPLOY_HOST=user@your-server^).
+  pause
+  exit /b 1
+)
+set "TARGET_HOST=%ISLA_DEPLOY_HOST%"
 if defined ISLA_DEPLOY_DIR (set "TARGET_DIR=%ISLA_DEPLOY_DIR%") else set "TARGET_DIR=/opt/isla (default)"
 echo [deploy] host : %TARGET_HOST%
 echo [deploy] dir  : %TARGET_DIR%

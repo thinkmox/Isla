@@ -1,7 +1,6 @@
 """存量 hub id 迁移工具（night20-hub-migration）。
 
-背景（docs/memory.md #13 night19 附加偏离）：night19 起
-hub id 一律从 [HUB_NODE_BASE=1e6,∞) 单调续接；night19 之前的存量库
+背景：hub id 从 [HUB_NODE_BASE=1e6,∞) 单调续接；旧存量库
 用旧公式（turn_count+event）分配 hub id，落在 [0,1e6) turn 连续轨
 道上，turn 增长会结构性追平撞号（night18 调优层实测奇数位撞号污染
 种子扩散区）。本工具把存量老 hub 一次性迁移到分段墙之后。

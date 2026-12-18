@@ -18,7 +18,7 @@ import tempfile
 import time
 
 
-HOST = "user@your-server"
+HOST = os.environ.get("ISLA_DEPLOY_HOST", "user@your-server")
 ROOT = Path("/opt/isla")
 PYTHON = "/opt/isla/.venv/bin/python"
 STAGE_PREFIX = "/tmp/isla-context-dehydration-"
@@ -444,8 +444,6 @@ def preflight(manifest):
 def create_backup(backup, manifest):
     for name in (*MODIFIED_FILES, "VERSION"):
         copy_preserving(ROOT / name, backup / name)
-    if path_present(ROOT / "CHANGELOG.md"):
-        copy_preserving(ROOT / "CHANGELOG.md", backup / "CHANGELOG.md")
     atomic_write(backup / "config.json", regular_file(ROOT / "config.json").read_bytes())
     source_memory = plain_path(ROOT / "memory")
     if source_memory.is_dir():

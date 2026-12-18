@@ -117,7 +117,7 @@ def test_recall_survives_restart(tmp_path):
     asyncio.run(loop2.handle_message(_msg(f"再说说{KEY1}")))
     assert store2.turn_count() == 3
     system3 = provider2.systems[-1]
-    assert "Memory now=" in system3
+    assert "# Memory now=" in system3
     # 召回注入文本必须包含第一轮关键词所在内容
     assert f"{KEY1}是什么颜色" in system3
     # 记忆块在 veda 与 behavior_rules 之间由 priority 保证；两段式文案存在

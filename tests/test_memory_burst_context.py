@@ -1,14 +1,11 @@
-"""night19-burst-context：continuation 上下文 burst 融合与双通道证据。
+"""continuation 上下文 burst 融合与双通道证据的离线测试。
 
-原版语义（isla-core features.py，只读参照）：build_context
-L223-249（成员 Σ=1 归一、dense=unit(Σw·dense)、terms=Σw·terms）、
-continuation_belief L176-196（dense 证据 + bm25_document_score 证据
-项相加进 log_evidence，背景 = 全库 per-turn bm25_scores）。Isla 规
-则（偏离记 docs/memory.md #11）：burst 边界 = 自末
-turn 起向前连续扩展，相邻 turn 对的 dense-only continuation 低于
-BURST_CONTINUATION_THRESHOLD(0.5) 截断；成员等权。完整 burst 推理
-（context_dependence）留 night20 评估。全部离线：确定性正交向量
-embedder + 显式 started_at。
+build_context（成员 Σ=1 归一、dense=unit(Σw·dense)、terms=Σw·terms）与
+continuation_belief（dense 证据 + bm25_document_score 证据项相加进
+log_evidence，背景 = 全库 per-turn bm25_scores）；burst 边界自末 turn 起
+向前连续扩展，相邻 turn 对的 dense-only continuation 低于
+BURST_CONTINUATION_THRESHOLD(0.5) 截断；成员等权。全部离线：确定性正交
+向量 embedder + 显式 started_at。
 """
 from __future__ import annotations
 

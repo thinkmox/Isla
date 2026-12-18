@@ -163,7 +163,7 @@ def select_balanced_sources(corpus: dict, *, per_category: int = 8) -> list[tupl
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="用 Gemini API 将外部评论语料转译为 Veda/Isla 原生范本")
+    parser = argparse.ArgumentParser(description="用 Gemini API 将外部评论语料转译为 Isla 原生范本")
     parser.add_argument("--src", type=Path, default=DEFAULT_SRC, help="源语料库路径")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT, help="转译产物语料库路径（进 staging 待人工终筛）")
     parser.add_argument("--model", default=DEFAULT_MODEL, help=f"Gemini 模型名（默认 {DEFAULT_MODEL}）")

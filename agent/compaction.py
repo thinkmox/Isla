@@ -1,13 +1,9 @@
 """简化 compaction 内核：水位估算 + 摘要 + checkpoint 落盘。
 
-参照 isla-core@baseline 的 plugins/compaction/engine.py 移植
-（照搬常量 SOFT_LIMIT_RATIO=0.74、KEEP_RECENT_TOKENS=20_000、
-SUMMARY_MAX_TOKENS=8192 与 checkpoint 载荷字段 generation/summary/
-source_from_seq/threshold_tokens）。
-
-偏离原实现之处（详见 NOTES/long-context-assumptions.md，E3 收尾落盘）：
-- estimate_tokens 为字符启发式，原实现委托 provider 精确估算与 usage 回填；
-- checkpoint 只保留每渠道最新一代，原实现为 generation 链 + receipts 逐代确认。
+核心设计：
+- SOFT_LIMIT_RATIO=0.74、KEEP_RECENT_TOKENS=20_000、SUMMARY_MAX_TOKENS=8192；
+- estimate_tokens 为字符启发式；
+- checkpoint 保留每渠道最新一代（generation/summary/source_from_seq/threshold_tokens）。
 """
 from __future__ import annotations
 
@@ -21,14 +17,13 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Callable
 
-# 以下三个常量参考 plugins/compaction/engine.py
+# compaction 水位与预算默认常量
 SOFT_LIMIT_RATIO = 0.74
 KEEP_RECENT_TOKENS = 20_000
 SUMMARY_MAX_TOKENS = 8192
 
-# 摘要固定标题（对话版四节）。常规设计为任务版九节（SUMMARY_HEADINGS），
-# 照搬其摘要纪律：只记录已出现的事实、不补充猜测、保留数值/名称/承诺、
-# 省略寒暄。标题不得增删。
+# 摘要固定标题（对话版四节）。摘要纪律：只记录已出现的事实、不补充猜测、
+# 保留数值/名称/承诺、省略寒暄。标题不得增删。
 SUMMARY_HEADINGS = (
     "## 用户画像",
     "## 关键事实",

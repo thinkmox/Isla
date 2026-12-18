@@ -4,7 +4,7 @@
 # 用法：bash automation/rollback.sh [备份文件名]（缺省取按名排序最新）
 set -euo pipefail
 
-HOST=${ISLA_DEPLOY_HOST:-user@your-server}
+HOST=${ISLA_DEPLOY_HOST:?请先设置环境变量 ISLA_DEPLOY_HOST，例如 user@your-server}
 DIR=${ISLA_DEPLOY_DIR:-/opt/isla}
 
 echo "[rollback 1/4] 选定远程备份"

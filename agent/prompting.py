@@ -1,12 +1,10 @@
 """system prompt 的有序组装块机制。
 
-参照常规设计 prompt_block.py 的 priority 思路做简化实现：
 每个块声明 label 与 priority（数值越小越靠前），渲染时按 priority
 升序拼接所有非空块，得到最终 system prompt。
 
 预置块：
-- behavior_rules      基本行为规范（自拟简短版）+ 安全边界条款
-                      （SECURITY_RULES，无条件追加，night10 安全轮）
+- behavior_rules      基本行为规范（自拟简短版）+ 安全边界条款（SECURITY_RULES，无条件追加）
 - session_context     当前渠道与时间
 - veda                为 VEDA 人格预留的空位（未接入时渲染为空）
 - memory              图记忆注入位（priority 50）
@@ -167,7 +165,7 @@ def memory_block(priority: int = 50) -> PromptBlock:
 
 
 def long_term_memory_block(priority: int = 30) -> PromptBlock:
-    """长期档案注入位（priority 位于 veda=10 与 memory memory=50 之间）。
+    """长期档案注入位（priority 位于 veda=10 与 memory=50 之间）。
 
     ctx['long_term_memory'] 由 AgentLoop 预取放入（MEMORY/SELF 拼接文本，
     首行 '# 长期档案'）；键缺失或为空时本块渲染为空。

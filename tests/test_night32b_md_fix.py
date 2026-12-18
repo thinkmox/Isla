@@ -4,7 +4,7 @@
 markdown 漏星）三面治理：prompt 格式纪律（受控子集/整句级加粗/禁模
 仿历史格式花样）、采样护栏（llm_temperature/llm_frequency_penalty
 可选键——缺省不发送零回归，显式配置才透传）、挂账残留定向清除
-（tools/prune_ledger_nodes.py：memory 账目节点 + 事件库账目行，默认
+（tools/prune_ledger_nodes.py：图记忆账目节点 + 事件库账目行，默认
 dry-run）。全部离线（假 client 流 / tmp sqlite）。
 """
 from __future__ import annotations

@@ -1,8 +1,6 @@
 """VEDA 人格：读取、校验与恢复链。
 
-移植自 isla-core@baseline 的 agent/persona.py（照搬，仅路径与平台适配）。
-原实现依赖 infra.persistence.json_store.atomic_write_text；此处按原行为
-内联等价实现（同目录临时文件 + os.replace 原子发布），未连带移植 infra/。
+使用同目录临时文件 + os.replace 实现原子写入。
 
 路径约定：
 - live 人格：  <workspace>/memory/VEDA.md（Isla 的 workspace 即仓库根）

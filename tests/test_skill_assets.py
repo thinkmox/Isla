@@ -46,7 +46,7 @@ def test_repo_scan_finds_both_skills():
                loader.list_skill_records(filter_unavailable=False)}
     assert {"weather", "song-share"} <= set(records)
     assert records["weather"].source == "builtin"
-    # 原版格式兼容性主张：weather 的 metadata JSON（isla 包装 + emoji）
+    # weather 的 metadata JSON（isla 包装 + emoji）
     assert records["weather"].requires_bins == ("curl",)
     assert records["song-share"].when_to_use != ""
 

@@ -248,10 +248,8 @@ def test_interference_axis_sparse_on_flattens_curve():
 
 
 def test_sparse_fallback_on_degenerate_uniform_corpus(tmp_path):
-    """回退偏离（NOTES/memory-assumptions #7）：全语料同分的退化均匀
-    语料（同 embedder 向量、同文档词频）下融合面恒零 → 回退 night18
-    dense 种子面，召回不空（原版有 basin/completion 兜底，Isla 种子是
-    唯一检索驱动）。"""
+    """退化均匀语料（同 embedder 向量、同文档词频）下融合面恒零 → 回退
+    dense 种子面，召回不空。"""
 
     class UniformEmbedder:
         """KEY 文本全部同向量（构造退化语料）。"""

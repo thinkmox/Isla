@@ -1,7 +1,7 @@
-"""memory V2 记忆域模型（语义照搬 plugins/memory/domain/model.py，单库适配）。
+"""长期图记忆域模型（单库适配）。
 
-Isla 偏离：无 numpy，向量以 float32 序列（tuple[float, ...]）表示，
-存储层负责与 BLOB 互转；MemoryConfig 追加 memory_db_path 字段定位单库。
+无 numpy 依赖，向量以 float32 序列（tuple[float, ...]）表示，
+存储层负责与 BLOB 互转；MemoryConfig 通过 memory_db_path 字段定位单库。
 """
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ EDGE_KIND_NAMES = {
     TEMPORAL_BACKWARD: "temporal_backward",
 }
 
-# 默认单库路径：Isla 把常规设计三库（会话索引/记忆快照/稀疏索引）合为一库
+# 默认单库路径
 MEMORY_DB_PATH = "data/memory.db"
 
 
@@ -210,7 +210,7 @@ class Turn:
 @dataclass
 class Edge:
     """一条关系边。三态（weight/resource/plasticity_threshold）在边级，
-    不是节点级 TTL——这是 memory 的核心语义，不得简化。"""
+    不是节点级 TTL——这是图记忆的核心语义。"""
 
     source: int
     target: int

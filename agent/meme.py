@@ -1,18 +1,14 @@
-"""night25-meme：表情包内核（常规设计 plugins/meme 保真移植）。
+"""表情包内核：manifest mtime 缓存、随机选图与 <meme:tag> 协议提取。
 
-- MemeCatalog/MemeDecorator 自历史版 baseline:plugins/meme/runtime.py
-  **逐字移植**（manifest mtime 缓存/pick_image 随机/协议块文本逐字节）；
-- 首标记提取 _extract_meme_tag 自 HEAD plugins/meme/plugin.py 逐字
-  （_MEME_RE=<meme:([a-zA-Z0-9_-]+)> IGNORECASE → 全文剥除 → strip）；
+- 首标记提取 _extract_meme_tag（_MEME_RE=<meme:([a-zA-Z0-9_-]+)> IGNORECASE → 全文剥除 → strip）；
 - 协议块经 PromptAssembler priority=60 注入（memory=50 与
   behavior_rules=100 之间）；catalog 空或 meme_enabled=False 不注入；
 - 装饰点在 loop._process 回复产出后、_log_event 前——剥标记后净文本
   进落库/记忆 commit/consolidation/回放全下游；media 附
-  OutboundMessage.media 出站（不入库，同 night15 入站先例）；
-  programmatic 回合与命令回执不装饰。
+  OutboundMessage.media 出站；programmatic 回合与命令回执不装饰。
 
-素材由 owner 投放：memes/{tag}/ 目录放图片（后缀 .png/.jpg/.jpeg/
-.gif/.webp），manifest.json 声明类别（模板见 memes/manifest.example.json）。
+素材投放：memes/{tag}/ 目录放图片（后缀 .png/.jpg/.jpeg/.gif/.webp），
+manifest.json 声明类别（模板见 memes/manifest.example.json）。
 """
 from __future__ import annotations
 
@@ -144,7 +140,7 @@ class MemeCatalog:
             "<example>",
             "对方说：最喜欢你了 → 回复结尾加 <meme:shy>",
             "对方说：我好喜欢你 → 回复结尾加 <meme:shy>",
-            "对方说：isla你真好 → 回复结尾加 <meme:shy>",
+            "对方说：Isla你真好 → 回复结尾加 <meme:shy>",
             "对方说：你真好 → 回复结尾加 <meme:shy>",
             "对方说：你今天好棒 → 回复结尾加 <meme:shy>",
             "对方说：谢谢你今天帮了我好多 → 回复结尾加 <meme:shy> 或 <meme:happy>",

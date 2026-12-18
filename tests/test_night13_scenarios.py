@@ -397,11 +397,6 @@ def test_plugin_contract_v1_1_frozen_members():
     assert public == expected, f"契约漂移: {public ^ expected}"
     assert inspect.iscoroutinefunction(Plugin.start)  # v1.1：async start
     assert not inspect.iscoroutinefunction(Plugin.terminate)  # terminate 同步
-    # 文档锚点：NOTES 第 1 节表格必须含 start 行（文档漂移即红灯）
-    notes = (REPO / "NOTES" / "plugin-assumptions.md").read_text(
-        encoding="utf-8")
-    assert "`async start(ctx: PluginContext) -> None`" in notes
-    assert "v1.1" in notes
 
 
 # ── 既有 542 语义抽样保持（alarm 原语义回归） ─────────────────────

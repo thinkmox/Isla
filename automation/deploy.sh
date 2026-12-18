@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Isla 一键部署（night11 r11-deploy-e2e）：本地 Git Bash 执行。
 #
-# 环境变量可覆盖：ISLA_DEPLOY_HOST（缺省 user@your-server）、
+# 环境变量：ISLA_DEPLOY_HOST（必填，例如 user@your-server）、
 # ISLA_DEPLOY_DIR（缺省 /opt/isla）。
 #
 # 流程：⓪仓库备份推送（backup remote 可用则推全史，失败/未配置仅告警
@@ -11,7 +11,7 @@
 # /tmp/isla-backup-*.tgz）。
 set -euo pipefail
 
-HOST=${ISLA_DEPLOY_HOST:-user@your-server}
+HOST=${ISLA_DEPLOY_HOST:?请先设置环境变量 ISLA_DEPLOY_HOST，例如 user@your-server}
 DIR=${ISLA_DEPLOY_DIR:-/opt/isla}
 SHORT_COMMIT=$(git rev-parse --short HEAD)
 

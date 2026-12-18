@@ -473,7 +473,7 @@ class MemoryGate:
 
     def _render(self, records: list[_Record], terms: set[str], primary_count: int) -> str:
         heading = "# Memory"
-        footer = "（实际使用的 图记忆请标注 <mem:ID>。）"
+        footer = "（实际使用的记忆请标注 <mem:ID>。）"
         parts = [heading]
         remaining = self.inject_max_chars - len(heading) - len(footer) - 2
         reserve = min(max(remaining // 3, 0), 400 * (len(records) - primary_count))

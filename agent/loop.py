@@ -661,7 +661,7 @@ class AgentLoop:
         # （media 不入库——多模态历史挂账）。
         # 历史时间锚（night32-time-anchor）：user 消息进史前做锚判定，
         # 标记写进 content 字符串本体（不引平行结构）——compaction 摘要
-        # 输入与 memory commit 的 user_text 自动继承，落库随读路径回放
+        # 输入与记忆 commit 的 user_text 自动继承，落库随读路径回放
         # 持久；programmatic 注入（wake 任务书/调度播报）同面。空正文
         # （纯图）不加锚不破「[图片]」占位契约。开关关 = 逐字节同旧
         # （基准仍记录，仅内部状态不可见）。

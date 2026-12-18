@@ -1,23 +1,16 @@
-"""图记忆引擎：写路径（turn 提交 + 时间边 + 边级塑性学习）。
+"""长期图记忆引擎：写路径（turn 提交 + 时间边 + 边级塑性学习）与扩散召回。
 
-参照 isla-core plugins/memory/domain/graph.py 移植（保真简化，无 numpy）：
+核心机制（纯 stdlib，无 numpy）：
 - 三态（weight/resource/plasticity_threshold）在边级；每次学习刺激走
   _stimulate_edge：resource·=exp(−activity)、threshold←threshold+(1−threshold)·(−expm1(−activity²))；
 - 资格因子 eligibility=resource·(−expm1(−drive))、drive=activity·max(activity−threshold,0)；
 - commit 按真实间隔推进 plasticity_clock.elapsed_seconds 并 _recover_plasticity
   （resource_tau=exp((short+long)/2)、threshold_tau=exp(long)，由对数间隔在线导出）；
 - retention = 在线双对数正态复发生存函数 recurrence_survival(age)（forgetting 开关）；
-- 出边权重按预算归一：前向 recurrent_budget，反向 reverse_temporal_ratio×recurrent_budget。
-
-Isla 简化（转记 docs/memory.md）：
-- support 集对齐原版 entmax15 自适应稀疏投影（night17 移植，stdlib
-  二分实现，_integrated/_support_set 同源；activity^activation_power
-  ×log1p(活跃数) 后投影）；
-- 事件活动场 = 当前节点 1.0 + 邻居按 effective_weight 峰值归一 max 融合
-  （时间边学习后构造）；时间边写路径上一 turn 延续值由 continuation
-  belief 在线估计（night17 dense-only 移植，首 turn 回退 0.5）；
-- 无扩散/召回（e2-recall-inject 引入）；
-- 负间隔钳制为 0（常规设计 raise；Isla 单进程写路径选择钳制）；
+- 出边权重按预算归一：前向 recurrent_budget，反向 reverse_temporal_ratio×recurrent_budget；
+- support 集采用 entmax15 自适应稀疏投影；
+- 事件活动场 = 当前节点 1.0 + 邻居按 effective_weight 峰值归一 max 融合；
+- 负间隔钳制为 0；
 - 读路径零突变：全部学习只发生在 commit_turn 内。
 """
 from __future__ import annotations
@@ -55,20 +48,13 @@ CONTINUATION_ACTIVITY = 0.5
 # 新颖度回退值（night17 起 SURPRISE_GAIN 退役为首 turn 回退值：非首
 # turn 由 _query_surprise 在线估计；与原版"无可用通道返回 1.0"一致）
 SURPRISE_GAIN = 1.0
-# 注入预算：context block 超长截断（照搬 MemoryConfig.inject_max_chars）
+# 注入预算：context block 默认最大字符数
 INJECT_MAX_CHARS = 12_000
 # 外部种子持久化键（metadata 表，JSON）
 EXTERNAL_SEED_STATE_KEY = "external_seed_state"
-# burst 边界阈值（night19-burst-context，Isla 规则）：相邻 turn 对的
-# dense-only continuation 低于此值即截断 burst 成员向前扩展
-# （原版 burst 推理含 context_dependence 全套，Isla 只取连续区间截断
-# ——完整推理留 night20 评估，偏离记 docs/memory.md #11）
+# burst 边界阈值：相邻 turn 对的 dense-only continuation 低于此值即截断 burst 向前扩展
 BURST_CONTINUATION_THRESHOLD = 0.5
-# hub 序号空间墙（night19-hub-id）：turn 节点 id 连续递增自 [0,1e6)，
-# hub 一律分配在 [1e6,∞) 且按 max(现有 hub)+1 单调续接——新分配的 hub
-# id 与存量/后续 turn id 结构性无撞（常规设计 turn_count+event + 增长时
-# 重映射 hub id；Isla 持久库不重映射，改用 id 空间分段）。存量老 hub
-# id 原样保留不迁移（迁移工具留 night20 评估）。
+# hub 序号空间墙：turn 节点 id 连续递增自 [0,1e6)，hub 分配在 [1e6,∞) 且按 max(现有 hub)+1 递增
 HUB_NODE_BASE = 1_000_000
 
 # ── 扩散预算面（recall-freeze-remediation 阶段1）────────────────
@@ -79,9 +65,8 @@ HUB_NODE_BASE = 1_000_000
 _DIFFUSION_TIME_CHECK_POPS = 256
 _DIFFUSION_TIME_CHECK_PUSHES = 4096
 
-# 优化版扩散（diffusion_impl="optimized"，方案A批量回注）参数：每 N
-# 次 pop 把累积的 scalar 回注池向当前残差 top-K 种子按 π 比例结算一次
-# （近似——动力学偏离与对拍证据记 docs/memory.md）。
+# 优化版扩散（diffusion_impl="optimized"，批量回注）参数：每 N
+# 次 pop 把累积的 scalar 回注池向当前残差 top-K 种子按 π 比例结算一次。
 _OPTIMIZED_RESEED_BATCH_POPS = 64
 _OPTIMIZED_RESEED_TOP_K = 16
 
@@ -223,13 +208,11 @@ def _dense_only_continuation(
 
 
 def _entmax15(values: list[float]) -> tuple[tuple[int, float], ...]:
-    """照搬 graph.py _entmax15（纯 stdlib 改写）：投影到自适应稀疏单纯形。
+    """entmax15 稀疏单纯形投影（纯 stdlib 实现）。
 
     α=1.5、exponent=1/(α−1)=2.0；固定 80 次二分求阈值（无容差循环，
     确定性）；终值 max(0.5·(x−upper),0)**2 后和归一；支持集 = 严格 >0
-    的项（含 ~1e-32 量级数值残差，与原实现一致，不是 bug）。空/全零
-    输入返回 ()（Isla 防御；原版 numpy 输入下全零会得到均匀分布，
-    Isla 写路径不投影空场，偏离记录 docs/memory.md #6）。
+    的项。空/全零输入返回 ()。
     """
 
     if not values or all(value == 0.0 for value in values):
@@ -475,17 +458,12 @@ class MemoryEngine:
         cue_dense: tuple[float, ...],
         cue_terms: dict[str, int] | None = None,
     ) -> float:
-        """continuation_belief 移植（features.py L176-196）。
+        """在线估计 continuation_belief。
 
-        burst_context_enabled=False（关）：night17 dense-only 单史映射
-        原样——context=unit(上一 turn user_dense)，无 BM25 证据项
-        （与 night17/18 逐位一致）。True（开，默认）：上下文升级为
-        burst 成员加权融合（dense=unit(Σwᵢ·user_denseᵢ)、词项面
-        Σwᵢ·termsᵢ，照原版 build_context；边界与权重规则为 Isla 决
-        定，偏离记 docs/memory.md #11），log_evidence 在
-        dense 项外补 bm25_document_score(query_terms, context_terms)
-        项（照原版 L193，背景分布 = 全库 per-turn bm25_scores）。
-        空历史回退 0.5（原版无 cue 回退同语义）。只读已提交状态。"""
+        burst_context_enabled=False（关）：dense-only 单史映射，无 BM25 证据项。
+        True（开，默认）：上下文为 burst 成员加权融合（dense=unit(Σwᵢ·user_denseᵢ)、
+        词项面 Σwᵢ·termsᵢ），log_evidence 在 dense 项外补 bm25_document_score 项。
+        空历史回退 0.5。只读已提交状态。"""
 
         if not turns:
             return CONTINUATION_ACTIVITY
@@ -577,15 +555,11 @@ class MemoryEngine:
     def _query_surprise(
         self, turns: list[Turn], cue_dense: tuple[float, ...]
     ) -> float:
-        """query_surprise dense-only 移植（night17，features.py L88-122）。
+        """query_surprise 在线估计（dense-only）。
 
-        dense_prediction=min(1,max(0,max(dense_scores)))（背景分布与
-        continuation 同源），residual=1−dense_prediction；单通道
-        RMS=残差本身（BM25 残差项无，残余偏离记
-        docs/memory.md #11）。无历史/无 dense → 1.0
-        （原版"无可用通道返回 1.0"一致）。语义：cue 被旧记忆完全预测
-        （residual=0）时写增益归零，原版 write_gain<=0 守卫随之不写
-        新印迹（离线正交语料不触发）。只读已提交状态。
+        dense_prediction=min(1,max(0,max(dense_scores)))，residual=1−dense_prediction；
+        无历史/无 dense 返回 1.0。cue 被旧记忆完全预测（residual=0）时写增益归零，
+        不写新印迹。只读已提交状态。
         """
 
         background = _dense_scores(turns, cue_dense)
@@ -1707,18 +1681,9 @@ class MemoryEngine:
         """种子融合面（night19-sparse-bm25）：dense 通道 + 词项通道的
         融合计算（原 _recall_seeds 主体，top-K 截断移驻出口包装层）。
 
-        sparse_weight=0（关）：seed = _dense_seeds 原始余弦，与 night18
-        逐位一致（零回归基线）。sparse_weight>0（开，默认）：seed =
-        tail_surprisal(dense) + sparse_weight·tail_surprisal(bm25)——
-        原版 readout._evidence_fields 的 current = current_dense +
-        current_bm25 双通道相加语义（tail_surprisal 校准面），通道配比
-        sparse_weight 为 Isla 追加系数（原版恒 1:1）。Isla 追加回退
-        （偏离记 docs/memory.md #7）：融合面全零（单文档
-        无对比/全语料同分的退化均匀语料，tail_surprisal 恒零）时回退
-        _dense_seeds——原版种子空缺由 basin/completion 结构兜底，Isla
-        种子是唯一检索驱动，不允许退化语料空召回。direct 语义
-        （seed>0）不变；T1 排序/_read_frame/_residual_push/
-        _dense_seeds 数值面零突变。"""
+        sparse_weight=0（关）：seed = _dense_seeds 原始余弦。
+        sparse_weight>0（开，默认）：seed = tail_surprisal(dense) +
+        sparse_weight·tail_surprisal(bm25)。融合面全零时回退 _dense_seeds。"""
 
         if self.config.sparse_weight <= 0.0:
             return self._dense_seeds(query)
@@ -1802,11 +1767,9 @@ class MemoryEngine:
           （self.last_diffusion），不抛异常不写库；recall 层照常按
           score 取有限 hits。
 
-        diffusion_impl="optimized"（阶段3方案A近似）：回注不再逐 pop
-        遍历全部种子，累积 scalar 回注池、每 _OPTIMIZED_RESEED_BATCH_POPS
-        次 pop 向当前残差 top-K 种子按 π 比例批量结算一次（动力学近似
-        偏离与对拍证据记 docs/memory.md；默认 "legacy"
-        逐位同旧）。"""
+        diffusion_impl="optimized"：回注不再逐 pop 遍历全部种子，累积 scalar 回注池、
+        每 _OPTIMIZED_RESEED_BATCH_POPS 次 pop 向当前残差 top-K 种子按 π 比例批量结算一次
+        （默认 "legacy"）。"""
 
         restart = self.config.restart if restart is None else restart
         tolerance = self.config.tolerance if tolerance is None else tolerance

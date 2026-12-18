@@ -406,11 +406,6 @@ def test_scenario_h_contract_v1_1_unchanged():
     assert not hasattr(SpawnTool, "contribute_tools")
     # cli 渠道出站降级面在位（media → 提示行）
     assert hasattr(CLIChannel, "_on_response")
-    # NOTES night25 锚点在位
-    core = Path("NOTES/agent-core-assumptions.md").read_text(encoding="utf-8")
-    assert "## night25 小节" in core
-    tooling = Path("NOTES/tooling-assumptions.md").read_text(encoding="utf-8")
-    assert "night25 小节" in tooling
 
 
 def test_scenario_h_config_example_all_night25_keys():

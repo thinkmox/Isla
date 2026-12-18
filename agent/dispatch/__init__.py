@@ -1,6 +1,6 @@
 """agent/dispatch：渠道分发语义（E5）。
 
-语义等价重建（决策 0016/0019/0045），原实现焊在常规设计 mobile WSS 栈。
+语义等价重建（决策 0016/0019/0045），独立于具体传输栈。
 """
 from agent.dispatch.events import (
     RECEIPT_FAILED,

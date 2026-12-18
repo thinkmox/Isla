@@ -86,7 +86,7 @@ class TestValidateSelf:
             validate_self(draft)
 
     def test_heading_changed_rejected(self):
-        draft = VALID_SELF.replace("# Isla 的自我认知", "# Isla 的自我认知")
+        draft = VALID_SELF.replace("# Isla 的自我认知", "# Other 的自我认知")
         with pytest.raises(ValueError, match="SELF"):
             validate_self(draft)
 

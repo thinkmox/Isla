@@ -188,10 +188,10 @@ def _build(tmp_path, provider=None):
 
 
 def _profile_section(system: str) -> str:
-    """取 system 中 '# 长期档案' 段（到 图记忆块之前），排除记忆召回干扰。"""
+    """取 system 中 '# 长期档案' 段（到记忆块之前），排除记忆召回干扰。"""
     if "# 长期档案" not in system:
         return ""
-    return system.split("# 长期档案", 1)[1].split("Memory", 1)[0]
+    return system.split("# 长期档案", 1)[1].split("# Memory", 1)[0]
 
 
 def test_long_conversation_end_to_end(tmp_path):

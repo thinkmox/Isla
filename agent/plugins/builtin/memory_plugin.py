@@ -1,4 +1,4 @@
-"""图记忆读写闭环插件（night12 plug12-memory 自 agent/loop.py 迁入）。
+"""图记忆读写闭环插件。
 
 召回/commit/MemoryBreaker 逐行等价迁移；recall→commit 的 evidence 交接
 是本轮唯一跨钩子状态契约：before_turn 召回 hits 暂存 turn.scratch（按
